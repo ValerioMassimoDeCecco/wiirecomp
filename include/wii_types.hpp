@@ -47,12 +47,13 @@ inline std::string HexStr(uint32_t val) {
     return std::string(buf);
 }
 
+
 inline uint64_t GetTimeBaseTicks() {
     static LARGE_INTEGER freq;
     static bool init = (QueryPerformanceFrequency(&freq), true);
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
-    return (uint64_t)((double)counter.QuadPart * (121500000.0 / (double)freq.QuadPart));
+    return (uint64_t)((double)counter.QuadPart * (60750000.0 / (double)freq.QuadPart));
 }
 
 // Rappresentazione del registro a 64-bit / Paired-Single SIMD (modello Broadway PSE=1)
@@ -102,6 +103,29 @@ struct alignas(64) PPCContext {
     
     GQRRegister  gqr[8];     // Registri di Quantizzazione Grafica (GQR0 - GQR7, SPR 912 - 919)
 
+    // Registri di stato e sistema PowerPC 750CL (Broadway)
+    uint32_t     msr;
+    uint32_t     dar;
+    uint32_t     dsisr;
+    uint32_t     srr0;
+    uint32_t     srr1;
+    uint32_t     sprg[4];
+    uint32_t     dec;
+    uint32_t     ear;
+    uint32_t     hid0;
+    uint32_t     hid1;
+    uint32_t     hid2;
+    uint32_t     hid4;
+    uint32_t     wpar;
+    uint32_t     dmau;
+    uint32_t     dmal;
+    uint32_t     sdr1;
+    uint32_t     l2cr;
+    uint32_t     bat[16];
+    uint32_t     sr[16];
+    uint32_t     reserveAddr;
+    bool         reserved;
+
     // Reset dello stato della CPU
     void Reset() {
         std::memset(r, 0, sizeof(r));
@@ -115,6 +139,27 @@ struct alignas(64) PPCContext {
         for (int i = 0; i < 8; ++i) {
             gqr[i].SetRaw(0);
         }
+        msr = 0x00002030u;
+        dar = 0;
+        dsisr = 0;
+        srr0 = 0;
+        srr1 = 0;
+        std::memset(sprg, 0, sizeof(sprg));
+        dec = 0;
+        ear = 0;
+        hid0 = 0;
+        hid1 = 0;
+        hid2 = 0;
+        hid4 = 0;
+        wpar = 0x0C008000u;
+        dmau = 0;
+        dmal = 0;
+        sdr1 = 0;
+        l2cr = 0;
+        std::memset(bat, 0, sizeof(bat));
+        std::memset(sr, 0, sizeof(sr));
+        reserveAddr = 0;
+        reserved = false;
     }
 
     // Helper per estrarre e impostare campi CR (cr0..cr7)

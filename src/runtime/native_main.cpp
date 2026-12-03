@@ -7,6 +7,7 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <exception>
 #include "wii_runtime.hpp"
 #include "native_renderer_d3d12.hpp"
 #include "audio_xaudio2.hpp"
@@ -46,10 +47,26 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             PostQuitMessage(0);
             return 0;
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) {
+        case WM_SYSKEYDOWN:
+            if (wParam < 256) g_Input.msgKeys[wParam] = true;
+            if (wParam == VK_F10) {
                 g_IsRunning = false;
                 DestroyWindow(hwnd);
             }
+            return 0;
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            if (wParam < 256) g_Input.msgKeys[wParam] = false;
+            return 0;
+        case WM_LBUTTONDOWN: g_Input.msgMouseL = true; return 0;
+        case WM_LBUTTONUP:   g_Input.msgMouseL = false; return 0;
+        case WM_RBUTTONDOWN: g_Input.msgMouseR = true; return 0;
+        case WM_RBUTTONUP:   g_Input.msgMouseR = false; return 0;
+        case WM_MBUTTONDOWN: g_Input.msgMouseM = true; return 0;
+        case WM_MBUTTONUP:   g_Input.msgMouseM = false; return 0;
+        case WM_KILLFOCUS:
+            for (bool& k : g_Input.msgKeys) k = false;
+            g_Input.msgMouseL = g_Input.msgMouseR = g_Input.msgMouseM = false;
             return 0;
         default:
             return DefWindowProc(hwnd, uMsg, wParam, lParam);
@@ -189,12 +206,48 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         // Disegna subito il primo frame scuro per evitare qualsiasi flash bianco
         g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer, nullptr);
     }
-    g_Audio.Initialize(48000);
+    g_Audio.Initialize(32000);
+    g_Memory.onAiDma = [](const int16_t* samples, uint32_t sampleCount) {
+        g_Audio.StreamSamples(samples, sampleCount);
+    };
+
+    // Install unhandled exception / terminate diagnostics so silent thread exits are logged
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* ep) -> LONG {
+        DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+        void* addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+        char buf[256];
+        snprintf(buf, sizeof(buf), "[CRASH] SEH Exception code=0x%08lX hostAddr=%p guestPC=0x%08X sp=0x%08X lr=0x%08X curTh=0x%08X",
+            (unsigned long)code, addr, g_GameContext.pc, g_GameContext.r[1], g_GameContext.lr, g_Memory.activeGuestThread);
+        Log(buf);
+        return EXCEPTION_EXECUTE_HANDLER;
+    });
+    std::set_terminate([]() {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "[CRASH] std::terminate guestPC=0x%08X sp=0x%08X lr=0x%08X curTh=0x%08X",
+            g_GameContext.pc, g_GameContext.r[1], g_GameContext.lr, g_Memory.activeGuestThread);
+        Log(buf);
+        std::abort();
+    });
 
     // 3. Avvio del thread CPU (Gioco Wii Ricompilato)
     std::thread gameThread([]() {
         Log("[NATIVE] Avvio del thread CPU ricompilata...");
-        StartRecompiledGame();
+        try {
+            int rc = StartRecompiledGame();
+            char buf[160];
+            snprintf(buf, sizeof(buf), "[NATIVE] StartRecompiledGame returned rc=%d guestPC=0x%08X lr=0x%08X",
+                rc, g_GameContext.pc, g_GameContext.lr);
+            Log(buf);
+        } catch (const WiiPort::PPCLongJmpException& lj) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "[CRASH] Uncaught PPCLongJmpException target=0x%08X guestPC=0x%08X curTh=0x%08X",
+                lj.targetLr, g_GameContext.pc, g_Memory.activeGuestThread);
+            Log(buf);
+        } catch (const std::exception& ex) {
+            Log(std::string("[CRASH] std::exception in gameThread: ") + ex.what());
+        } catch (...) {
+            Log("[CRASH] Unknown exception in gameThread");
+        }
     });
 
     // 4. Main Event Loop di Windows & Presenter Grafico / Input Polling
@@ -209,8 +262,34 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             DispatchMessage(&msg);
         }
 
-        // Polling Input (Xbox Controller + Mouse IR)
+        // Polling Input (Xbox Controller + Mouse IR/Click + Tastiera)
         g_Input.Poll(hwnd);
+        {
+            const auto& st = g_Input.controllerState[0];
+            uint16_t b = 0;
+            if (st.dpadLeft)  b |= 0x0001u;
+            if (st.dpadRight) b |= 0x0002u;
+            if (st.dpadDown)  b |= 0x0004u;
+            if (st.dpadUp)    b |= 0x0008u;
+            if (st.btnPlus)   b |= 0x0010u;
+            if (st.btn2)      b |= 0x0100u;
+            if (st.btn1)      b |= 0x0200u;
+            if (st.btnB)      b |= 0x0400u;
+            if (st.btnA)      b |= 0x0800u;
+            if (st.btnMinus)  b |= 0x1000u;
+            if (st.btnHome)   b |= 0x8000u;
+            auto& dst = g_Memory.ios.btPadInput[0];
+            dst.buttons  = b;
+            dst.irX      = st.irX;
+            dst.irY      = st.irY;
+            dst.nunchukX = st.nunchukStickX;
+            dst.nunchukY = st.nunchukStickY;
+            dst.nunchukC = st.btnC;
+            dst.nunchukZ = st.btnZ;
+            dst.accelX   = st.accelX;
+            dst.accelY   = st.accelY;
+            dst.accelZ   = st.accelZ;
+        }
 
         // Rendering continuo con D3D12: visualizza geometria GX e framebuffer XFB nativo
         if (g_Renderer.device) {
@@ -227,7 +306,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         Sleep(1);
 
         static uint32_t s_HeartbeatCounter = 0;
-        if (++s_HeartbeatCounter % 60 == 0) {
+        static ULONGLONG s_StartTick = GetTickCount64();
+        if (const char* exMs = std::getenv("WII_EXIT_MS")) {
+            ULONGLONG lim = std::strtoull(exMs, nullptr, 10);
+            if (lim > 0 && (GetTickCount64() - s_StartTick) >= lim) {
+                g_IsRunning = false;
+            }
+        }
+        if (++s_HeartbeatCounter % 30 == 0) {
             const uint8_t* xfbHost = g_Memory.GetXfbHost();
             const uint32_t fbW = g_Memory.xfbWidth;
             const uint32_t fbH = g_Memory.xfbHeight;
@@ -244,31 +330,35 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                     }
                 }
                 SaveXfbBmp(xfbHost, "native_screenshot.bmp", fbW, fbH);
-                {
-                    std::ofstream raw("raw_xfb.bin", std::ios::binary);
-                    if (raw.is_open()) raw.write(reinterpret_cast<const char*>(xfbHost), xfbBytes);
-                }
                 const char* envPath = std::getenv("WII_SCREENSHOT_PATH");
                 if (envPath) {
                     SaveXfbBmp(xfbHost, envPath, fbW, fbH);
                 }
             }
-            Log("[HEARTBEAT] CPU PC: " + HexStr(g_GameContext.pc) + 
-                ", LR: " + HexStr(g_GameContext.lr) + 
-                ", FB: " + HexStr(g_Memory.currentFramebufferAddress) + 
-                ", NonBlackPixels: " + std::to_string(nonBlackPixels));
+            uint32_t curTh = g_Memory.Read32(0x800000E4u);
+            auto WalkStack = [&](uint32_t sp) {
+                std::string stk;
+                for (int f = 0; f < 10 && sp >= 0x80004000u && sp < 0x93400000u; ++f) {
+                    if (sp >= 0x81800000u && sp < 0x90000000u) break;
+                    uint32_t nextSp = g_Memory.Read32(sp);
+                    uint32_t retLr  = ((nextSp >= 0x80004000u && nextSp < 0x81800000u) || (nextSp >= 0x90000000u && nextSp < 0x93400000u)) ? g_Memory.Read32(nextSp + 4u) : 0u;
+                    stk += "->" + HexStr(retLr);
+                    if (nextSp <= sp) break;
+                    sp = nextSp;
+                }
+                return stk;
+            };
+            Log("[HEARTBEAT] PC=" + HexStr(g_GameContext.pc) + " FB=" + HexStr(g_Memory.currentFramebufferAddress) +
+                " nonBlack=" + std::to_string(nonBlackPixels) + " curTh=" + HexStr(curTh) +
+                " fifoSz=" + std::to_string(g_Memory.gx.fifoStream.size()) + " peSr=" + HexStr(g_Memory.gx.peStatus) +
+                " stack=" + WalkStack(g_GameContext.r[1]));
         }
     }
 
     if (g_Memory.GetXfbHost()) {
         const uint32_t fbW = g_Memory.xfbWidth;
         const uint32_t fbH = g_Memory.xfbHeight;
-        const size_t xfbBytes = (size_t)fbW * fbH * 2;
         SaveXfbBmp(g_Memory.GetXfbHost(), "native_screenshot.bmp", fbW, fbH);
-        {
-            std::ofstream raw("raw_xfb.bin", std::ios::binary);
-            if (raw.is_open()) raw.write(reinterpret_cast<const char*>(g_Memory.GetXfbHost()), xfbBytes);
-        }
         const char* envPath = std::getenv("WII_SCREENSHOT_PATH");
         if (envPath) {
             SaveXfbBmp(g_Memory.GetXfbHost(), envPath, fbW, fbH);
@@ -276,10 +366,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     }
 
     if (gameThread.joinable()) {
-        gameThread.detach(); // Termina thread di gioco all'uscita
+        gameThread.detach(); // Termina in sicurezza via _Exit senza distruggere g_Memory sotto il thread CPU
     }
 
     g_Audio.Shutdown();
     Log("[MAIN] Chiusura completata con successo.");
-    return 0;
+    std::cout.flush();
+    std::_Exit(0);
 }

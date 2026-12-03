@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 #include <array>
 #include <unordered_map>
@@ -179,7 +180,7 @@ public:
         SetIdentity(60 * 4);
         for (int i = 0; i < 8; ++i) {
             curTexMtxIdx[i] = 60;
-            xfTexGen[i] = (4 + i) << 7; // GX_TG_TEXi
+            xfTexGen[i] = (5 + i) << 7; // GX_TG_TEXi (hardware XF srcRow 5..12)
         }
     }
 
@@ -189,6 +190,9 @@ public:
         mem2 = m2; mem2Size = m2Sz;
         onXfbCopy = std::move(xfbCb);
     }
+
+    std::function<void(const char*)> onDebugLog;
+    uint32_t dbgUnknownLogs = 0;
 
     void PushData(const uint8_t* data, size_t size) {
         if (!data || size == 0) return;
@@ -333,8 +337,11 @@ private:
                 if (cursor + 9 > sz) break;
                 uint32_t dlAddr = BE32(&stream[cursor + 1]);
                 uint32_t dlSize = BE32(&stream[cursor + 5]);
+                uint32_t phys = dlAddr & 0x1FFFFFFFu;
+                bool validDl = (!inDisplayList && phys >= 0x4000u && (dlAddr & 0x1Fu) == 0u &&
+                                dlSize > 0u && dlSize <= 16u * 1024u * 1024u);
                 cursor += 9;
-                if (!inDisplayList && dlSize > 0 && dlSize <= 16 * 1024 * 1024) {
+                if (validDl) {
                     const uint8_t* ptr = GuestPtr(dlAddr, dlSize);
                     if (ptr) {
                         std::vector<uint8_t> dlBuf(ptr, ptr + dlSize);
@@ -384,6 +391,17 @@ private:
             }
 
             // Altro byte sconosciuto
+            if (onDebugLog && dbgUnknownLogs < 24u) {
+                ++dbgUnknownLogs;
+                char b[256];
+                snprintf(b, sizeof(b), "[GX-UNK #%u] cmd=%02X cursor=%zu sz=%zu dl=%d next4=%02X%02X%02X%02X",
+                    dbgUnknownLogs, (unsigned)cmd, cursor, sz, inDisplayList ? 1 : 0,
+                    (cursor + 1 < sz) ? stream[cursor + 1] : 0u,
+                    (cursor + 2 < sz) ? stream[cursor + 2] : 0u,
+                    (cursor + 3 < sz) ? stream[cursor + 3] : 0u,
+                    (cursor + 4 < sz) ? stream[cursor + 4] : 0u);
+                onDebugLog(b);
+            }
             cursor++;
         }
 
@@ -405,9 +423,9 @@ private:
             curTexMtxIdx[6] = (val >> 12) & 0x3F;
             curTexMtxIdx[7] = (val >> 18) & 0x3F;
         } else if (reg >= 0x50 && reg <= 0x57) {
-            vcdLo[reg - 0x50] = val;
+            for (int i = 0; i < 8; ++i) vcdLo[i] = val;
         } else if (reg >= 0x60 && reg <= 0x67) {
-            vcdHi[reg - 0x60] = val;
+            for (int i = 0; i < 8; ++i) vcdHi[i] = val;
         } else if (reg >= 0x70 && reg <= 0x77) {
             vatA[reg - 0x70] = val;
         } else if (reg >= 0x80 && reg <= 0x87) {
@@ -927,8 +945,8 @@ private:
             float s0 = 0, t0 = 0, r0 = 1.0f;
             if (srcRow == 0) {
                 s0 = v.pos[0]; t0 = v.pos[1]; r0 = v.pos[2];
-            } else if (srcRow >= 4 && srcRow <= 11) {
-                uint32_t idx = srcRow - 4;
+            } else if (srcRow >= 5 && srcRow <= 12) {
+                uint32_t idx = srcRow - 5;
                 s0 = v.tex[idx][0];
                 t0 = v.tex[idx][1];
             }
@@ -1317,9 +1335,44 @@ private:
                 return res;
             };
 
+            auto EvalTevCompare = [&](uint8_t scale, uint8_t op, bool isAlpha) -> uint32_t {
+                // TEV compare mode (colorBias/alphaBias == 3): scale=0:R8, 1:GR16, 2:BGR24, 3:RGB8/A8; op=0:GT, 1:EQ
+                auto cmp = [&](uint32_t a, uint32_t b) -> bool { return (op == 0) ? (a > b) : (a == b); };
+                if (scale == 3 && isAlpha) {
+                    uint32_t a = (uint32_t)(PickAlpha(st.alphaInA) & 0xFF);
+                    uint32_t b = (uint32_t)(PickAlpha(st.alphaInB) & 0xFF);
+                    return cmp(a, b) ? 1u : 0u;
+                }
+                if (scale == 3 && !isAlpha) {
+                    uint32_t mask = 0;
+                    for (int comp = 0; comp < 3; ++comp) {
+                        uint32_t a = (uint32_t)(PickColor(st.colorInA, comp) & 0xFF);
+                        uint32_t b = (uint32_t)(PickColor(st.colorInB, comp) & 0xFF);
+                        if (cmp(a, b)) mask |= (1u << comp);
+                    }
+                    return mask;
+                }
+                uint32_t a = (uint32_t)(PickColor(st.colorInA, 0) & 0xFF);
+                uint32_t b = (uint32_t)(PickColor(st.colorInB, 0) & 0xFF);
+                if (scale >= 1) {
+                    a |= (uint32_t)(PickColor(st.colorInA, 1) & 0xFF) << 8;
+                    b |= (uint32_t)(PickColor(st.colorInB, 1) & 0xFF) << 8;
+                }
+                if (scale >= 2) {
+                    a |= (uint32_t)(PickColor(st.colorInA, 2) & 0xFF) << 16;
+                    b |= (uint32_t)(PickColor(st.colorInB, 2) & 0xFF) << 16;
+                }
+                return cmp(a, b) ? 7u : 0u;
+            };
+
             int32_t nr[4];
             if (st.colorBias == 3) {
-                nr[0] = regs[0][0]; nr[1] = regs[0][1]; nr[2] = regs[0][2];
+                uint32_t cmask = EvalTevCompare(st.colorScale, st.colorOp, false);
+                for (int comp = 0; comp < 3; ++comp) {
+                    int32_t res = PickColor(st.colorInD, comp) + ((cmask & (1u << comp)) ? PickColor(st.colorInC, comp) : 0);
+                    if (st.colorClamp) res = std::clamp(res, 0, 255);
+                    nr[comp] = res;
+                }
             } else {
                 for (int comp = 0; comp < 3; ++comp) {
                     nr[comp] = ApplyStage(PickColor(st.colorInA, comp), PickColor(st.colorInB, comp),
@@ -1328,7 +1381,10 @@ private:
                 }
             }
             if (st.alphaBias == 3) {
-                nr[3] = regs[0][3];
+                uint32_t amask = EvalTevCompare(st.alphaScale, st.alphaOp, true);
+                int32_t res = PickAlpha(st.alphaInD) + ((amask & 1u) ? PickAlpha(st.alphaInC) : 0);
+                if (st.alphaClamp) res = std::clamp(res, 0, 255);
+                nr[3] = res;
             } else {
                 nr[3] = ApplyStage(PickAlpha(st.alphaInA), PickAlpha(st.alphaInB),
                                    PickAlpha(st.alphaInC), PickAlpha(st.alphaInD),
@@ -1424,9 +1480,10 @@ private:
     }
 
     void RasterizeLine(const RasterVertex& a, const RasterVertex& b) {
+        if (!std::isfinite(a.sx) || !std::isfinite(a.sy) || !std::isfinite(b.sx) || !std::isfinite(b.sy)) return;
         int x0 = (int)std::lround(a.sx), y0 = (int)std::lround(a.sy);
         int x1 = (int)std::lround(b.sx), y1 = (int)std::lround(b.sy);
-        int steps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+        int steps = std::min(2048, std::max(std::abs(x1 - x0), std::abs(y1 - y0)));
         int32_t ras[4] = {
             (int32_t)(a.r * 255.0f), (int32_t)(a.g * 255.0f),
             (int32_t)(a.b * 255.0f), (int32_t)(a.a * 255.0f)
@@ -1454,8 +1511,11 @@ private:
     }
 
     void RasterizeTriangle(const RasterVertex& v0, const RasterVertex& v1, const RasterVertex& v2) {
+        if (!std::isfinite(v0.sx) || !std::isfinite(v0.sy) ||
+            !std::isfinite(v1.sx) || !std::isfinite(v1.sy) ||
+            !std::isfinite(v2.sx) || !std::isfinite(v2.sy)) return;
         float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
-        if (std::abs(area) < 1e-4f) return;
+        if (!std::isfinite(area) || std::abs(area) < 1e-4f) return;
         if (cullMode == 3) return;
         if (cullMode == 1 && area < 0.0f) return;
         if (cullMode == 2 && area > 0.0f) return;

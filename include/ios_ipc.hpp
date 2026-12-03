@@ -3,11 +3,15 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <deque>
 #include <memory>
 #include <iostream>
 #include <fstream>
+#include <filesystem>
 #include <cstring>
+#include <algorithm>
 #include "wii_types.hpp"
+#include "wbfs_reader.hpp"
 
 namespace WiiPort {
 
@@ -79,37 +83,1422 @@ public:
     virtual int32_t IOCtlV(int32_t fd, uint32_t cmd, uint32_t inCount, uint32_t outCount, const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) = 0;
 };
 
+/// Driver reale per /dev/di collegato a DiscImageReader (WBFS / ISO Wii).
 class DeviceDiscInterface : public IOSDevice {
 public:
+    DiscImageReader* disc = nullptr;
+    uint32_t lastError = 0;
+    uint64_t openedPartOffset = 0;
+
+    static inline uint32_t BE32(const uint8_t* p) {
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    }
+    static inline void PutBE32(uint8_t* p, uint32_t v) {
+        p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+    }
+
     int32_t Open(const std::string&, uint32_t) override { return 1; }
     int32_t Close(int32_t) override { return 0; }
-    int32_t Read(int32_t, uint8_t*, uint32_t len) override { return (int32_t)len; }
+    int32_t Read(int32_t, uint8_t* dest, uint32_t len) override {
+        if (dest && len > 0) std::memset(dest, 0, len);
+        return (int32_t)len;
+    }
     int32_t Write(int32_t, const uint8_t*, uint32_t) override { return -1; }
     int32_t Seek(int32_t, int32_t offset, int32_t) override { return offset; }
-    int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t*, uint32_t, uint8_t* out, uint32_t outLen) override {
-        if (cmd == 0x12 && out && outLen >= 4) {
-            *reinterpret_cast<uint32_t*>(out) = 0;
+
+    int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
+        if (out && outLen > 0) std::memset(out, 0, outLen);
+        if (!disc || !disc->isOpen) {
+            if (cmd == 0x12 && out && outLen >= 4) PutBE32(out, 0);
+            return 0;
+        }
+        switch (cmd) {
+            case 0x12: { // Inquiry
+                if (out && outLen >= 16) {
+                    PutBE32(out + 0, 0x00000002u);
+                    PutBE32(out + 4, 0x20060526u);
+                    PutBE32(out + 8, 0x41000000u);
+                }
+                return 1;
+            }
+            case 0x70: { // DVDLowReadDiskID
+                if (out && outLen > 0 && !disc->bootAndBi2.empty()) {
+                    uint32_t n = std::min<uint32_t>(outLen, 0x20u);
+                    std::memcpy(out, disc->bootAndBi2.data(), n);
+                }
+                return 1;
+            }
+            case 0x71: { // DVDLowRead (decrittato dentro partizione DATA)
+                if (in && inLen >= 12 && out && outLen > 0) {
+                    uint32_t rdLen = BE32(in + 4);
+                    uint64_t rdOff = (uint64_t)BE32(in + 8) << 2;
+                    uint32_t n = std::min<uint32_t>(rdLen, outLen);
+                    disc->ReadPartition(rdOff, out, n);
+                }
+                return 1;
+            }
+            case 0x8D: { // DVDLowUnencryptedRead (offset disco fisico)
+                if (in && inLen >= 12 && out && outLen > 0) {
+                    uint32_t rdLen = BE32(in + 4);
+                    uint64_t rdOff = (uint64_t)BE32(in + 8) << 2;
+                    uint32_t n = std::min<uint32_t>(rdLen, outLen);
+                    disc->ReadDisc(rdOff, out, n);
+                }
+                return 1;
+            }
+            case 0x88: // DVDLowGetCoverRegister -> 0x02 = disc present, cover closed
+            case 0x7A: { // DVDLowGetStatusRegister
+                if (out && outLen >= 4) PutBE32(out, (cmd == 0x88) ? 0x00000002u : 0x00000000u);
+                return 1;
+            }
+            case 0xE0: { // DVDLowRequestError
+                if (out && outLen >= 4) PutBE32(out, lastError);
+                lastError = 0;
+                return 1;
+            }
+            case 0x86: // DVDLowReset
+            case 0x8A: // WaitForCoverClose
+            case 0x89: // ClearCoverInterrupt
+            case 0x8C: // ClosePartition
+            case 0x8E: // EnableDvdVideo
+            case 0x95: // SetSpinupFlag / StopMotor
+            case 0x96: // Seek
+            case 0xE3: // AudioBufferConfig
+                return 1;
+            default:
+                return 1;
+        }
+    }
+
+    int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        for (uint32_t i = inCount; i < inCount + outCount && i < ptrs.size(); ++i) {
+            if (ptrs[i] && lens[i] > 0) std::memset(ptrs[i], 0, lens[i]);
+        }
+        if (!disc || !disc->isOpen) return 0;
+        if (cmd == 0x8B) { // DVDLowOpenPartition
+            uint64_t reqPartOff = disc->dataPartOffset;
+            if (inCount >= 1 && ptrs.size() >= 1 && ptrs[0] && lens[0] >= 8) {
+                reqPartOff = (uint64_t)BE32(ptrs[0] + 4) << 2;
+            }
+            openedPartOffset = reqPartOff;
+            // Se outVec[0] riceve il TMD, leggiamolo direttamente dalla partizione!
+            if (outCount >= 1 && ptrs.size() > inCount && ptrs[inCount] && lens[inCount] >= 0x1E4) {
+                uint8_t tik[0x2C0] = {};
+                if (disc->ReadDisc(reqPartOff, tik, sizeof(tik))) {
+                    uint32_t tmdSz  = BE32(tik + 0x2A4);
+                    uint64_t tmdOff = (uint64_t)BE32(tik + 0x2A8) << 2;
+                    uint32_t n = std::min<uint32_t>(tmdSz, lens[inCount]);
+                    if (n > 0) disc->ReadDisc(reqPartOff + tmdOff, ptrs[inCount], n);
+                }
+            }
+            return 1;
+        }
+        return 1;
+    }
+};
+
+/// File /shared2/sys/SYSCONF autentico in formato SCv0 (16:9, Italiano, 60Hz/480p, BT paired).
+class DeviceSysconfFile : public IOSDevice {
+    std::vector<uint8_t> data;
+    std::unordered_map<int32_t, uint32_t> pos;
+
+    struct SCItem {
+        uint8_t type; // 1=bigarray, 2=smallarray, 3=byte, 4=short, 5=long, 7=bool
+        std::string name;
+        std::vector<uint8_t> val;
+    };
+
+    void BuildSysconf() {
+        std::vector<SCItem> items;
+        auto AddByte = [&](const char* n, uint8_t v) { items.push_back({ 3, n, { v } }); };
+        auto AddBool = [&](const char* n, bool v) { items.push_back({ 7, n, { (uint8_t)(v ? 1 : 0) } }); };
+        auto AddBE32 = [&](const char* n, uint32_t v) {
+            items.push_back({ 5, n, { (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v } });
+        };
+
+        AddByte("IPL.AR",   1);          // 16:9 Widescreen
+        AddByte("IPL.LNG",  5);          // Italiano (5)
+        AddByte("IPL.PGS",  1);          // Progressive Scan 480p
+        AddByte("IPL.E60",  1);          // PAL 60Hz (EuRGB60)
+        AddByte("IPL.SND",  1);          // Stereo
+        AddBE32("IPL.CB",   0);          // Counter bias
+        AddByte("IPL.SSV",  0);          // Screensaver off
+        AddByte("BT.BAR",   1);          // Sensor Bar Top
+        AddBE32("BT.SENS",  3);          // IR sensitivity = 3
+        AddByte("BT.SPKV",  64);         // Speaker volume
+        AddByte("BT.MOT",   1);          // Rumble on
+
+        // BT.DINF (small array: 1 byte count + 10 * 70 byte BD_ADDR/Name records -> len-1 stored as type+len)
+        // Formato SYSCONF: type = 1 -> big array (2B len-1), type = 2 -> small array (1B len-1)
+        std::vector<uint8_t> btDinf(1 + 16 * 70, 0);
+        btDinf[0] = 1; // 1 Wiimote accoppiato
+        btDinf[1 + 0] = 0x00; btDinf[1 + 1] = 0x17; btDinf[1 + 2] = 0xAB; btDinf[1 + 5] = 0x01;
+        const char* wName = "Nintendo RVL-CNT-01";
+        std::memcpy(&btDinf[1 + 6], wName, std::strlen(wName));
+        items.push_back({ 1, "BT.DINF", std::move(btDinf) });
+
+        // IPL.SADR (small array region info: Italy country code = 0x53)
+        std::vector<uint8_t> sadr(16, 0);
+        sadr[0] = 83; // Italy
+        items.push_back({ 2, "IPL.SADR", std::move(sadr) });
+
+        data.assign(0x4000, 0);
+        data[0] = 'S'; data[1] = 'C'; data[2] = 'v'; data[3] = '0';
+        uint16_t count = (uint16_t)items.size();
+        data[4] = (uint8_t)(count >> 8);
+        data[5] = (uint8_t)(count & 0xFF);
+
+        uint32_t cursor = 6 + (count + 1) * 2;
+        for (uint16_t i = 0; i < count; ++i) {
+            const auto& it = items[i];
+            uint16_t off = (uint16_t)cursor;
+            data[6 + i * 2]     = (uint8_t)(off >> 8);
+            data[6 + i * 2 + 1] = (uint8_t)(off & 0xFF);
+
+            uint8_t nLenM1 = (uint8_t)(it.name.size() - 1);
+            data[cursor++] = (uint8_t)((it.type << 5) | (nLenM1 & 0x1F));
+            std::memcpy(&data[cursor], it.name.data(), it.name.size());
+            cursor += (uint32_t)it.name.size();
+
+            if (it.type == 1) {
+                uint16_t lenM1 = (uint16_t)(it.val.size() - 1);
+                data[cursor++] = (uint8_t)(lenM1 >> 8);
+                data[cursor++] = (uint8_t)(lenM1 & 0xFF);
+            } else if (it.type == 2) {
+                data[cursor++] = (uint8_t)(it.val.size() - 1);
+            }
+            if (!it.val.empty() && cursor + it.val.size() < 0x3FFCu) {
+                std::memcpy(&data[cursor], it.val.data(), it.val.size());
+                cursor += (uint32_t)it.val.size();
+            }
+        }
+        uint16_t endOff = (uint16_t)cursor;
+        data[6 + count * 2]     = (uint8_t)(endOff >> 8);
+        data[6 + count * 2 + 1] = (uint8_t)(endOff & 0xFF);
+
+        data[0x3FFC] = 'S'; data[0x3FFD] = 'C'; data[0x3FFE] = 'e'; data[0x3FFF] = 'd';
+    }
+
+public:
+    DeviceSysconfFile() { BuildSysconf(); }
+    int32_t Open(const std::string&, uint32_t) override { return 4; }
+    int32_t Close(int32_t fd) override { pos.erase(fd); return 0; }
+    int32_t Read(int32_t fd, uint8_t* dest, uint32_t len) override {
+        uint32_t cur = pos[fd];
+        uint32_t avail = (cur < data.size()) ? (uint32_t)(data.size() - cur) : 0;
+        uint32_t n = (len < avail) ? len : avail;
+        if (dest && n > 0) std::memcpy(dest, data.data() + cur, n);
+        pos[fd] = cur + n;
+        return (int32_t)n;
+    }
+    int32_t Write(int32_t, const uint8_t*, uint32_t len) override { return (int32_t)len; }
+    int32_t Seek(int32_t fd, int32_t offset, int32_t origin) override {
+        int64_t np = (origin == 0) ? offset : (origin == 1) ? ((int64_t)pos[fd] + offset) : ((int64_t)data.size() + offset);
+        if (np < 0) np = 0;
+        if (np > (int64_t)data.size()) np = (int64_t)data.size();
+        pos[fd] = (uint32_t)np;
+        return (int32_t)np;
+    }
+    int32_t IOCtl(int32_t fd, uint32_t cmd, const uint8_t*, uint32_t, uint8_t* out, uint32_t outLen) override {
+        if (cmd == 11 && out && outLen >= 8) { // ISFS_IOCTL_GETFILESTATS
+            uint32_t* o = reinterpret_cast<uint32_t*>(out);
+            o[0] = WII_BYTESWAP32((uint32_t)data.size());
+            o[1] = WII_BYTESWAP32(pos[fd]);
         }
         return 0;
     }
     int32_t IOCtlV(int32_t, uint32_t, uint32_t, uint32_t, const std::vector<uint8_t*>&, const std::vector<uint32_t>&) override { return 0; }
 };
 
-class DeviceFileSystem : public IOSDevice {
+/// File virtuale /title/00000001/00000002/data/setting.txt (obbligatorio su RVL_SDK SCInit per regione/video).
+class DeviceSettingFile : public IOSDevice {
+    std::vector<uint8_t> data;
+    std::unordered_map<int32_t, uint32_t> pos;
+
+    void BuildSetting() {
+        const char* plain =
+            "AREA=EUR\r\n"
+            "MODEL=RVL-001(EUR)\r\n"
+            "DVD=0\r\n"
+            "MPCH=0x7FFE\r\n"
+            "CODE=LEH\r\n"
+            "SERNO=123456789\r\n"
+            "VIDEO=PAL\r\n"
+            "GAME=EU\r\n";
+        data.assign(256, 0);
+        uint32_t key = 0x73B5DBFAu;
+        size_t len = std::strlen(plain);
+        for (size_t i = 0; i < len && i < 256; ++i) {
+            data[i] = (uint8_t)plain[i] ^ (uint8_t)(key & 0xFFu);
+            key = (key << 1) | (key >> 31);
+        }
+    }
 public:
-    int32_t Open(const std::string&, uint32_t) override { return 2; }
-    int32_t Close(int32_t) override { return 0; }
-    int32_t Read(int32_t, uint8_t* dest, uint32_t len) override {
-        if (dest && len > 0) std::memset(dest, 0, len);
-        return (int32_t)len;
+    DeviceSettingFile() { BuildSetting(); }
+    int32_t Open(const std::string&, uint32_t) override { return 5; }
+    int32_t Close(int32_t fd) override { pos.erase(fd); return 0; }
+    int32_t Read(int32_t fd, uint8_t* dest, uint32_t len) override {
+        uint32_t cur = pos[fd];
+        uint32_t avail = (cur < data.size()) ? (uint32_t)(data.size() - cur) : 0;
+        uint32_t n = (len < avail) ? len : avail;
+        if (dest && n > 0) std::memcpy(dest, data.data() + cur, n);
+        pos[fd] = cur + n;
+        return (int32_t)n;
     }
     int32_t Write(int32_t, const uint8_t*, uint32_t len) override { return (int32_t)len; }
-    int32_t Seek(int32_t, int32_t offset, int32_t) override { return offset; }
+    int32_t Seek(int32_t fd, int32_t offset, int32_t origin) override {
+        int64_t np = (origin == 0) ? offset : (origin == 1) ? ((int64_t)pos[fd] + offset) : ((int64_t)data.size() + offset);
+        if (np < 0) np = 0;
+        if (np > (int64_t)data.size()) np = (int64_t)data.size();
+        pos[fd] = (uint32_t)np;
+        return (int32_t)np;
+    }
+    int32_t IOCtl(int32_t fd, uint32_t cmd, const uint8_t*, uint32_t, uint8_t* out, uint32_t outLen) override {
+        if (cmd == 11 && out && outLen >= 8) {
+            uint32_t* o = reinterpret_cast<uint32_t*>(out);
+            o[0] = WII_BYTESWAP32((uint32_t)data.size());
+            o[1] = WII_BYTESWAP32(pos[fd]);
+        }
+        return 0;
+    }
+    int32_t IOCtlV(int32_t, uint32_t, uint32_t, uint32_t, const std::vector<uint8_t*>&, const std::vector<uint32_t>&) override { return 0; }
+};
+
+/// Stato snapshot di un Wiimote + Nunchuk da passare al device USB BT virtuale.
+struct WiiBtPadInput {
+    uint16_t buttons = 0; // Bitmask Wiimote standard (DPad, +, Home, -, A, B, 1, 2)
+    float irX = 0.5f;
+    float irY = 0.5f;
+    float nunchukX = 0.0f;
+    float nunchukY = 0.0f;
+    bool nunchukC = false;
+    bool nunchukZ = false;
+    float accelX = 0.0f;
+    float accelY = 0.0f;
+    float accelZ = 1.0f;
+};
+
+/// Emulatore /dev/usb/oh1/57e/305 (Broadcom BCM2045 HCI + L2CAP + Wii Remote HID + Nunchuk).
+class DeviceUsbBt : public IOSDevice {
+public:
+    struct PendingUsbReq {
+        uint32_t reqAddr = 0;
+        uint32_t outGuestAddr = 0;
+        uint32_t outLen = 0;
+    };
+
+    std::deque<PendingUsbReq> pendingIntr;
+    std::deque<PendingUsbReq> pendingAcl;
+    std::deque<std::vector<uint8_t>> hciEventQueue;
+    std::deque<std::vector<uint8_t>> aclInQueue;
+    std::vector<std::string> debugLogs;
+
+    uint8_t pairedMac[6] = { 0x01, 0x00, 0x00, 0xAB, 0x17, 0x00 }; // LE wire for 00:17:AB:00:00:01
+    uint16_t connHandle = 0x0100;
+    uint8_t scanEnable = 0;
+    bool connRequested = false;
+    bool aclConnected = false;
+    uint16_t ctrlScid = 0x0040;
+    uint16_t ctrlDcid = 0;
+    uint16_t intrScid = 0x0041;
+    uint16_t intrDcid = 0;
+    bool ctrlOpen = false;
+    bool ctrlHostCfg = false;
+    bool ctrlDevCfg = false;
+    bool intrOpen = false;
+    bool intrHostCfg = false;
+    bool intrDevCfg = false;
+    bool l2capCtlReqSent = false;
+    bool l2capIntrReqSent = false;
+    bool extNunchukAttached = true;
+    bool extCryptoEnabled = false;
+    bool extCryptoReady = false;
+    uint8_t extKey[16]{};
+    uint16_t extKeyMask = 0;
+    uint8_t extFt[8]{};
+    uint8_t extSb[8]{};
+
+    static inline uint8_t ExtRor8(uint8_t v, uint8_t s) {
+        s &= 7;
+        return s ? (uint8_t)((v >> s) | (v << (8 - s))) : v;
+    }
+
+    static bool TryDeriveExtKeys(const uint8_t key16[16], uint8_t ft[8], uint8_t sb[8]) {
+        static constexpr uint8_t kExtAnsTbl[7][6] = {
+            {0xA8,0x77,0xA6,0xE0,0xF7,0x43},
+            {0x5A,0x35,0x85,0xE2,0x72,0x97},
+            {0x8F,0xB7,0x1A,0x62,0x87,0x38},
+            {0x0D,0x67,0xC7,0xBE,0x4F,0x3E},
+            {0x20,0x76,0x37,0x8F,0x68,0xB7},
+            {0xA9,0x26,0x3F,0x2B,0x10,0xE3},
+            {0x30,0x7E,0x90,0x0E,0x85,0x0A}
+        };
+        static constexpr uint8_t kExtSboxes[9][256] = {
+            {
+                0x70,0x51,0x03,0x86,0x40,0x0D,0x4F,0xEB,0x3E,0xCC,0xD1,0x87,0x35,0xBD,0xF5,0x0B,
+                0x5E,0xD0,0xF8,0xF2,0xD5,0xE2,0x6C,0x31,0x0C,0xAD,0xFC,0x21,0xC3,0x78,0xC1,0x06,
+                0xC2,0x4C,0x55,0xE6,0x4A,0x34,0x48,0x11,0x1E,0xDA,0xE7,0x1A,0x84,0xA0,0x96,0xA7,
+                0xE3,0x7F,0xAF,0x63,0x9C,0xFA,0x23,0x5B,0x79,0xC8,0x9E,0xBA,0xB2,0xC9,0x22,0x12,
+                0x4B,0xB3,0xA1,0xB6,0x32,0x49,0xA2,0xE1,0x89,0x39,0x10,0x66,0xC5,0x07,0x8F,0x54,
+                0xEA,0x91,0xCA,0x3F,0xF9,0x19,0xF0,0xD7,0x46,0xBC,0x28,0x1B,0x61,0xE8,0x2F,0x6A,
+                0xAE,0x9D,0xF6,0x4E,0x09,0x14,0x77,0x4D,0xDB,0x1F,0x2E,0x7B,0x7C,0xF1,0x43,0xA3,
+                0x00,0xB8,0x13,0x8C,0x85,0xB9,0x29,0x75,0x88,0xFD,0xD2,0x56,0x1C,0x50,0x97,0x41,
+                0xE5,0x3B,0x60,0xB5,0xC0,0x64,0xEE,0x98,0xD6,0x2D,0x25,0xA4,0xAA,0xCD,0x7D,0xA8,
+                0x83,0xC6,0xAB,0xBE,0x44,0x99,0x26,0x3C,0xCE,0x9F,0xBF,0xD3,0xCB,0x76,0x7A,0x7E,
+                0x82,0x01,0x8A,0x9A,0x80,0x1D,0x0E,0xB0,0x5C,0xD4,0x38,0x62,0xF4,0x30,0xE0,0x8E,
+                0x53,0xB7,0x02,0x57,0xAC,0xA6,0x52,0x0A,0x6D,0x92,0x65,0x17,0x24,0x33,0x45,0x72,
+                0x74,0xB1,0xB4,0xF7,0x5D,0xED,0x2C,0xFF,0x47,0x37,0x5A,0x90,0xBB,0xDF,0x2A,0x16,
+                0x59,0x95,0xD9,0xC4,0x27,0x67,0x73,0xC7,0x68,0xFE,0xA5,0xDD,0x6B,0x5F,0x93,0xD8,
+                0xEC,0x05,0x3A,0x8D,0x6E,0xFB,0x3D,0xA9,0x69,0x36,0xF3,0x94,0xDE,0xEF,0x15,0x6F,
+                0x8B,0x9B,0x08,0x0F,0xDC,0x81,0x18,0x20,0x04,0xE4,0x71,0xCF,0xE9,0x2B,0x42,0x58
+            },
+            {
+                0x01,0xA0,0xA9,0x62,0xD6,0x3F,0x85,0xA7,0xB6,0xD4,0xFA,0x15,0x66,0x17,0x09,0xBD,
+                0x5D,0x14,0x34,0x26,0x59,0x72,0x91,0x54,0x06,0x4F,0xF8,0xB0,0x5B,0x74,0x93,0x99,
+                0x8C,0xF2,0x45,0xCD,0xEA,0x4E,0xAD,0x10,0x4A,0xE5,0xCA,0xEE,0xDF,0xC6,0x6F,0x9F,
+                0x88,0x8E,0x02,0xCC,0x08,0xA8,0x77,0x94,0x6D,0x21,0xB1,0x28,0xE4,0x39,0x79,0x96,
+                0x60,0x71,0x81,0x16,0x2E,0xE6,0x78,0xB9,0xC4,0x46,0x9A,0x42,0xAE,0xB7,0x7C,0x43,
+                0xB3,0x22,0x1A,0x86,0xC2,0x32,0x3D,0x2D,0x9C,0xD2,0x29,0xE9,0x63,0x9B,0xD1,0x31,
+                0x38,0x5E,0x1E,0x36,0x41,0xBB,0x03,0x18,0x2B,0x3E,0xBF,0x68,0x61,0xFC,0x52,0xC0,
+                0xDE,0xE0,0x0A,0x58,0x13,0x5A,0x00,0xBE,0x1C,0x90,0x0E,0x53,0x12,0xFD,0xE2,0x6E,
+                0xBA,0xCE,0x24,0x27,0x44,0x7F,0x87,0xA3,0xA1,0xD5,0x50,0x40,0xE3,0xF9,0x83,0xF7,
+                0xC7,0xA2,0x35,0xC8,0xDB,0x19,0xAB,0x2F,0x11,0x25,0xED,0x33,0x9E,0x55,0xE1,0x48,
+                0xAF,0x73,0x84,0xDA,0x2A,0xAA,0x51,0xEB,0x9D,0x95,0xB2,0xCB,0xE7,0x70,0x80,0xFE,
+                0x4C,0x65,0x04,0xEF,0xC5,0xF1,0xC3,0x3A,0xB4,0xF5,0x5F,0x23,0x89,0xDD,0x30,0xA5,
+                0x8B,0xD3,0xF6,0xDC,0x4D,0x64,0xD7,0xF0,0x8F,0xEC,0x56,0x37,0x5C,0xA4,0x0D,0x07,
+                0x76,0x8A,0x2C,0x0B,0xB5,0xD8,0xC1,0x1F,0xE8,0x3B,0xF4,0x4B,0x1B,0x47,0x6C,0x49,
+                0x67,0x7B,0x92,0xCF,0x75,0x7E,0x20,0xD9,0x7D,0x3C,0x97,0x7A,0xD0,0x05,0x6B,0x0F,
+                0x1D,0xFB,0x82,0x98,0x57,0x8D,0xF3,0x6A,0xBC,0xAC,0xC9,0xA6,0xFF,0xB8,0x69,0x0C
+            },
+            {
+                0x4C,0x4D,0x72,0x07,0x5A,0x49,0x33,0x8D,0xA2,0xAB,0x46,0x3D,0x63,0x0D,0xA0,0x97,
+                0xFF,0xF0,0xF5,0xFA,0xC0,0xE9,0xDB,0x62,0xE4,0xE1,0x74,0x43,0xDC,0x86,0x18,0x29,
+                0x37,0xF4,0x06,0xE2,0xED,0x6F,0x90,0x48,0x1E,0x2D,0x1D,0xEA,0x73,0x94,0x54,0xDF,
+                0x25,0xF6,0x47,0x27,0xD9,0x11,0x77,0xC9,0x84,0x1C,0x5B,0x5C,0x51,0x81,0xA6,0x22,
+                0x3E,0x24,0x96,0xC8,0x8A,0xEC,0x82,0x7C,0x09,0xB8,0x45,0x4A,0x57,0xBB,0x2F,0x50,
+                0x75,0x8E,0x61,0x70,0x8C,0x6C,0xAF,0xD0,0xFD,0xB4,0x1B,0xAE,0xDE,0xFE,0x3B,0xB5,
+                0x36,0xBD,0x55,0x01,0x0E,0x9C,0x41,0x56,0x5F,0xB3,0x26,0x03,0x83,0xBA,0x13,0x4B,
+                0xCA,0xC5,0x0A,0xF8,0x60,0xA5,0xB9,0xC7,0xC3,0x98,0x32,0xFB,0x12,0xF9,0xA7,0x92,
+                0xAA,0x68,0xF3,0x78,0x7E,0x05,0x20,0x21,0x02,0xE8,0xBF,0xF2,0xB0,0x59,0x8F,0xD2,
+                0xCB,0x87,0x65,0x15,0xF1,0x1A,0xB2,0x30,0xAD,0xEE,0x58,0xA3,0x8B,0x66,0x1F,0x2C,
+                0xD7,0x5D,0x19,0x85,0xA8,0xE6,0xD3,0x6B,0xA1,0x0C,0x91,0x93,0x6A,0x5E,0x0B,0x79,
+                0xE3,0xDD,0x00,0x4F,0x3C,0x89,0x6E,0x71,0x69,0xA9,0xAC,0x40,0xE5,0x99,0x28,0xC6,
+                0x31,0x4E,0x7A,0xCD,0x08,0x9E,0x7D,0xEF,0x17,0xFC,0x88,0xD8,0xA4,0x6D,0x44,0x95,
+                0xD1,0xB7,0xD4,0x9B,0xBE,0x2A,0x34,0x64,0x2B,0xCF,0x2E,0xEB,0x38,0xCE,0x23,0xE0,
+                0x3A,0x3F,0xF7,0x7B,0x9F,0x10,0x53,0xBC,0x52,0x67,0x16,0xE7,0x80,0x76,0x04,0xC4,
+                0xB6,0xC1,0xC2,0x7F,0x9A,0xDA,0xD5,0x39,0x42,0x14,0x9D,0xB1,0x0F,0x35,0xD6,0xCC
+            },
+            {
+                0xB9,0xDA,0x38,0x0C,0xA2,0x9C,0x09,0x1F,0x06,0xB1,0xB6,0xFD,0x1A,0x69,0x23,0x30,
+                0xC4,0xDE,0x01,0xD1,0xF4,0x58,0x29,0x37,0x1C,0x7D,0xD5,0xBF,0xFF,0xBD,0xC8,0xC9,
+                0xCF,0x65,0xBE,0x7B,0x78,0x97,0x98,0x67,0x08,0xB3,0x26,0x57,0xF7,0xFA,0x40,0xAD,
+                0x8E,0x75,0xA6,0x7C,0xDB,0x91,0x8B,0x51,0x99,0xD4,0x17,0x7A,0x90,0x8D,0xCE,0x63,
+                0xCB,0x4E,0xA0,0xAB,0x18,0x3A,0x5B,0x50,0x7F,0x21,0x74,0xC1,0xBB,0xB8,0xB7,0xBA,
+                0x0B,0x35,0x95,0x31,0x59,0x9A,0x4D,0x04,0x07,0x1E,0x5A,0x76,0x13,0xF3,0x71,0x83,
+                0xF0,0x86,0x03,0xA8,0x39,0x42,0xAA,0x28,0xE6,0xE4,0xD8,0x5D,0xD3,0xD0,0x6E,0x6F,
+                0x96,0xFB,0x5E,0xBC,0x56,0xC2,0x5F,0x85,0x9B,0xE7,0xAF,0xD2,0x3B,0x84,0x6A,0xA7,
+                0x53,0xC5,0x44,0x49,0xA5,0xF9,0x36,0x72,0x3D,0x2C,0xD9,0x1B,0xA1,0xF5,0x4F,0x93,
+                0x9D,0x68,0x47,0x41,0x16,0xCA,0x2A,0x4C,0xA3,0x87,0xD6,0xE5,0x19,0x2E,0x77,0x15,
+                0x6D,0x70,0xC0,0xDF,0xB2,0x00,0x46,0xED,0xC6,0x6C,0x43,0x60,0x92,0x2D,0xA9,0x22,
+                0x45,0x8F,0x34,0x55,0xAE,0xA4,0x0A,0x66,0x32,0xE0,0xDC,0x02,0xAC,0xE8,0x20,0x8C,
+                0x89,0x62,0x4A,0xFE,0xEE,0xC3,0xE3,0x3C,0xF1,0x79,0x05,0xE9,0xF6,0x27,0x33,0xCC,
+                0xF2,0x9E,0x11,0x81,0x7E,0x80,0x10,0x8A,0x82,0x9F,0x48,0x0D,0xD7,0xB4,0xFC,0x2F,
+                0xB5,0xC7,0xDD,0x88,0x14,0x6B,0x2B,0x54,0xEA,0x1D,0x94,0x5C,0xB0,0xEF,0x12,0x24,
+                0xCD,0xEB,0xE1,0xE2,0x64,0x73,0x3F,0x0E,0x52,0x61,0x25,0x3E,0xF8,0x0F,0x4B,0xEC
+            },
+            {
+                0xC0,0x00,0x30,0xF6,0x02,0x49,0x3D,0x10,0x6E,0x20,0xC9,0xA6,0x2F,0xFE,0x2C,0x2B,
+                0x75,0x2E,0x45,0x26,0xAB,0x48,0xA9,0x80,0xFC,0x04,0xCC,0xD3,0xB5,0xBA,0xA3,0x38,
+                0x31,0x7D,0x01,0xD9,0xA7,0x7B,0x96,0xB6,0x63,0x69,0x4E,0xF7,0xDE,0xE0,0x78,0xCA,
+                0x50,0xAA,0x41,0x91,0x65,0x88,0xE4,0x21,0x85,0xDA,0x3A,0x27,0xBE,0x1C,0x3E,0x42,
+                0x5E,0x17,0x52,0x7F,0x1F,0x89,0x24,0x6F,0x8F,0x5C,0x67,0x74,0x0E,0x12,0x87,0x8D,
+                0xE9,0x34,0xED,0x73,0xC4,0xF8,0x61,0x5B,0x05,0xDF,0x59,0x4C,0x97,0x79,0x83,0x18,
+                0xA4,0x55,0x95,0xEB,0xBD,0x53,0xF5,0xF1,0x57,0x66,0x46,0x9F,0xB2,0x81,0x09,0x51,
+                0x86,0x22,0x16,0xDD,0x23,0x93,0x76,0x29,0xC2,0xD7,0x1D,0xD4,0xBF,0x36,0x3F,0xEA,
+                0x4B,0x11,0x32,0xB9,0x62,0x54,0x60,0xD6,0x6D,0x43,0x9A,0x0D,0x92,0x9C,0xB0,0xEF,
+                0x58,0x6C,0x9D,0x77,0x2D,0x70,0xFA,0xF3,0xB3,0x0B,0xE2,0x40,0x7E,0xF4,0x8A,0xE5,
+                0x8C,0x3C,0x56,0x71,0xD1,0x64,0xE1,0x82,0x0A,0xCB,0x13,0x15,0x90,0xEC,0x03,0x99,
+                0xAF,0x14,0x5D,0x0F,0x33,0x4A,0x94,0xA5,0xA8,0x35,0x1B,0xE3,0x6A,0xC6,0x28,0xFF,
+                0x4D,0xE7,0x25,0x84,0xAC,0x08,0xAE,0xC5,0xA2,0x2A,0xB8,0x37,0x0C,0x7A,0xA0,0xC3,
+                0xCE,0xAD,0x06,0x1A,0x9E,0x8B,0xFB,0xD5,0xF0,0xC1,0x1E,0xD0,0xB4,0x9B,0xB1,0x44,
+                0xF2,0x47,0xC7,0x68,0xCF,0x72,0xBB,0x4F,0x5A,0xF9,0xDC,0x6B,0xDB,0xD2,0xE8,0x7C,
+                0xC8,0xEE,0x98,0xA1,0xE6,0xD8,0x39,0x07,0x5F,0xFD,0x8E,0x19,0xB7,0x3B,0xBC,0xCD
+            },
+            {
+                0x7C,0xE3,0x81,0x73,0xB2,0x11,0xBF,0x6F,0x20,0x98,0xFE,0x75,0x96,0xEF,0x6C,0xDA,
+                0x50,0xE1,0x09,0x72,0x54,0x45,0xBA,0x34,0x80,0x5B,0xED,0x3E,0x53,0x2C,0x87,0xA4,
+                0x57,0xF3,0x33,0x3F,0x3C,0xB7,0x67,0xB4,0xA3,0x25,0x60,0x4F,0x07,0x6B,0x1B,0x47,
+                0x15,0x0F,0xE4,0x0A,0xEA,0xD1,0x32,0x78,0x36,0x49,0x8D,0x4B,0xD2,0xBC,0xA5,0xDC,
+                0x1D,0x0D,0x4D,0xCD,0x9A,0x82,0x5F,0xFC,0x94,0x65,0xBE,0xE2,0xF4,0xC9,0x1E,0x44,
+                0xCB,0x9E,0x0C,0x64,0x71,0x26,0x63,0xB3,0x14,0xE8,0x40,0x70,0x8A,0x0E,0x19,0x42,
+                0x6D,0xAC,0x88,0x10,0x5C,0xDF,0x41,0xA9,0xAD,0xE5,0xFB,0x74,0xCC,0xD5,0x06,0x8E,
+                0x59,0x86,0xCE,0x1F,0x3D,0x76,0xE0,0x8F,0xB9,0x77,0x27,0x7B,0xA6,0xD8,0x29,0xD3,
+                0xEC,0xB8,0x13,0xF7,0xFA,0xC3,0x51,0x6A,0xDE,0x4A,0x5A,0xEB,0xC2,0x8B,0x23,0x48,
+                0x92,0xCF,0x62,0xA8,0x99,0xF8,0xD0,0x2E,0x85,0x61,0x43,0xC8,0xBD,0xF0,0x05,0x93,
+                0xCA,0x4E,0xF1,0x7D,0x30,0xFD,0xC4,0x69,0x66,0x2F,0x08,0xB1,0x52,0xF9,0x21,0xE6,
+                0x7A,0x2B,0xDD,0x39,0x84,0xFF,0xC0,0x91,0xD6,0x37,0xD4,0x7F,0x2D,0x9B,0x5D,0xA1,
+                0x3B,0x6E,0xB5,0xC5,0x46,0x04,0xF5,0x90,0xEE,0x7E,0x83,0x1C,0x03,0x56,0xB6,0xAA,
+                0x00,0x17,0x01,0x35,0x55,0x79,0x0B,0x12,0xBB,0x1A,0x31,0xE7,0x02,0x28,0x16,0xC1,
+                0xF6,0xA2,0xDB,0x18,0x9C,0x89,0x68,0x38,0x97,0xAB,0xC7,0x2A,0xD7,0x3A,0xF2,0xC6,
+                0x24,0x4C,0xB0,0x58,0xA0,0x22,0x5E,0x9D,0xD9,0xA7,0xE9,0xAE,0xAF,0x8C,0x95,0x9F
+            },
+            {
+                0x28,0xB7,0x20,0xD7,0xB0,0x30,0xC3,0x09,0x19,0xC0,0x67,0xD6,0x00,0x3C,0x7E,0xE7,
+                0xE9,0xF4,0x08,0x5A,0xF8,0xB8,0x2E,0x05,0xA6,0x25,0x9E,0x5C,0xD8,0x15,0x0D,0xE1,
+                0xF6,0x11,0x54,0x6B,0xCD,0x21,0x46,0x66,0x5E,0x84,0xAD,0x06,0x38,0x29,0x44,0xC5,
+                0xA2,0xCE,0xF1,0xAA,0xC1,0x40,0x71,0x86,0xB5,0xEF,0xFC,0x36,0xA8,0xCB,0x0A,0x48,
+                0x27,0x45,0x64,0xA3,0xAF,0x8C,0xB2,0xC6,0x9F,0x07,0x89,0xDC,0x17,0xD3,0x49,0x79,
+                0xFB,0xFE,0x1D,0xD0,0xB9,0x88,0x43,0x52,0xBC,0x01,0x78,0x2B,0x7D,0x94,0xC7,0x0E,
+                0xDE,0xA5,0xD5,0x9B,0xCC,0xF7,0x61,0x7A,0xC2,0x74,0x81,0x39,0x03,0xAB,0x96,0xA0,
+                0x37,0xBD,0x2D,0x72,0x75,0x3F,0xC9,0xD4,0x8E,0x6F,0xF9,0x8D,0xED,0x62,0xDB,0x1C,
+                0xDF,0x04,0xAC,0x1B,0x6C,0x14,0x4B,0x63,0xF0,0xBF,0xB4,0x82,0xEC,0x7B,0x1A,0x59,
+                0x92,0xD2,0x10,0x60,0xB6,0x3D,0x5F,0xE6,0x80,0x6E,0x70,0xC4,0xF2,0x35,0xD9,0x7C,
+                0xEE,0xE5,0x41,0xA4,0x5B,0x50,0xDD,0xBB,0x4C,0xF3,0x1F,0x9D,0x5D,0x57,0x55,0x51,
+                0x97,0xE3,0x58,0x42,0x4D,0x9C,0x73,0xBA,0xC8,0x77,0x31,0x69,0x26,0xAE,0xEA,0x8A,
+                0xDA,0x22,0xB3,0x87,0x56,0xFA,0x93,0x0B,0x34,0x16,0x33,0xE8,0xE4,0x53,0xBE,0xA9,
+                0xB1,0x3A,0x3E,0xF5,0x90,0x6A,0xCF,0x3B,0x12,0xFD,0x8F,0x9A,0xA7,0x47,0x91,0x99,
+                0xEB,0x0F,0x24,0xFF,0x23,0x18,0x85,0x4E,0x7F,0x0C,0xE0,0xA1,0xE2,0xD1,0x2C,0x2A,
+                0x4A,0x02,0x4F,0x1E,0x95,0x68,0x8B,0x98,0x83,0x6D,0x76,0xCA,0x65,0x32,0x13,0x2F
+            },
+            {
+                0xC3,0x82,0x9A,0xA4,0xBA,0x81,0x60,0x37,0x34,0x35,0xFC,0x80,0xA8,0x51,0x65,0x67,
+                0xED,0x30,0x5F,0x10,0xD3,0x4A,0x27,0x2F,0x13,0xB9,0x2A,0xD2,0xCC,0xE1,0xEF,0xAE,
+                0xEB,0xBE,0xF4,0xBD,0xCF,0x43,0xB3,0xC5,0x88,0x84,0xB7,0xDD,0x39,0x40,0xCE,0x48,
+                0x6D,0x9B,0x72,0x61,0x7E,0xE7,0xA1,0x4E,0x53,0x2E,0x77,0x3B,0xE2,0xC9,0x36,0x22,
+                0x1B,0x6E,0x73,0xB1,0x03,0xB2,0x4C,0x87,0xA9,0xD4,0x4D,0x0F,0xD8,0x15,0x6C,0xAA,
+                0x18,0xF6,0x49,0x57,0x5D,0xFB,0x7A,0x14,0x94,0x63,0xA0,0x11,0xB0,0x9E,0xDE,0x05,
+                0x46,0xC8,0xEE,0x47,0xDB,0xDC,0x24,0x89,0x9C,0x91,0x97,0x29,0xE9,0x7B,0xC1,0x07,
+                0x1E,0xB8,0xFD,0xFE,0xAC,0xC6,0x62,0x98,0x4F,0xF1,0x79,0xE0,0xE8,0x6B,0x78,0x56,
+                0xB6,0x8D,0x04,0x50,0x86,0xCA,0x6F,0x20,0xE6,0xEA,0xE5,0x76,0x17,0x1C,0x74,0x7F,
+                0xBC,0x0D,0x2C,0x85,0xF7,0x66,0x96,0xE4,0x8B,0x75,0x3F,0x4B,0xD9,0x38,0xAF,0x7C,
+                0xDA,0x0B,0x83,0x2D,0x31,0x32,0xA2,0xF5,0x1D,0x59,0x41,0x45,0xBF,0x3C,0x1F,0xF8,
+                0xF9,0x8A,0xD0,0x16,0x25,0x69,0x12,0x99,0x9D,0x21,0x95,0xAB,0x01,0xA6,0xD7,0xB5,
+                0xC0,0x7D,0xFF,0x58,0x0E,0x3A,0x92,0xD1,0x55,0xE3,0x08,0x9F,0xD6,0x3E,0x52,0x8E,
+                0xFA,0xA3,0xC7,0x02,0xCD,0xDF,0x8F,0x64,0x19,0x8C,0xF3,0xA7,0x0C,0x5E,0x0A,0x6A,
+                0x09,0xF0,0x93,0x5B,0x42,0xC2,0x06,0x23,0xEC,0x71,0xAD,0xB4,0xCB,0xBB,0x70,0x28,
+                0xD5,0x1A,0x5C,0x33,0x68,0x5A,0x00,0x44,0x90,0xA5,0xC4,0x26,0x3D,0x2B,0xF2,0x54
+            },
+            {
+                0x96,0xAD,0xDA,0x1F,0xED,0x33,0xE1,0x81,0x69,0x08,0x0D,0x0A,0xDB,0x35,0x77,0x9A,
+                0x64,0xD1,0xFC,0x78,0xAA,0x1B,0xD0,0x67,0xA0,0xDD,0xFA,0x6C,0x63,0x71,0x05,0x84,
+                0x17,0x6A,0x89,0x4F,0x66,0x7F,0xC6,0x50,0x55,0x92,0x6F,0xBD,0xE7,0xD2,0x40,0x72,
+                0x8D,0xBB,0xEC,0x06,0x42,0x8A,0xE4,0x88,0x9D,0x7E,0x7A,0x82,0x27,0x13,0x41,0x1A,
+                0xAF,0xC8,0xA4,0x76,0xB4,0xC2,0xFE,0x6D,0x1C,0xD9,0x61,0x30,0xB3,0x7C,0xEA,0xF7,
+                0x29,0x0F,0xF2,0x3B,0x51,0xC1,0xDE,0x5F,0xE5,0x2A,0x2F,0x99,0x0B,0x5D,0xA3,0x2B,
+                0x4A,0xAB,0x95,0xA5,0xD3,0x58,0x56,0xEE,0x28,0x31,0x00,0xCC,0x15,0x46,0xCA,0xE6,
+                0x86,0x38,0x3C,0x65,0xF5,0xE3,0x9F,0xD6,0x5B,0x09,0x49,0x83,0x70,0x2D,0x53,0xA9,
+                0x7D,0xE2,0xC4,0xAC,0x8E,0x5E,0xB8,0x25,0xF4,0xB9,0x57,0xF3,0xF1,0x68,0x47,0xB2,
+                0xA2,0x59,0x20,0xCE,0x34,0x79,0x5C,0x90,0x0E,0x1E,0xBE,0xD5,0x22,0x23,0xB1,0xC9,
+                0x18,0x62,0x16,0x2E,0x91,0x3E,0x07,0x8F,0xD8,0x3F,0x93,0x3D,0xD4,0x9B,0xDF,0x85,
+                0x21,0xFB,0x11,0x74,0x97,0xC7,0xD7,0xDC,0x4C,0x19,0x45,0x98,0xE9,0x43,0x02,0x4B,
+                0xBC,0xC3,0x04,0x9C,0x6B,0xF0,0x75,0x52,0xA7,0x26,0xF6,0xC5,0xBA,0xCF,0xB0,0xB7,
+                0xAE,0x5A,0xA1,0xBF,0x03,0x8B,0x80,0x12,0x6E,0x0C,0xEB,0xF9,0xC0,0x44,0x24,0xEF,
+                0x10,0xF8,0xA8,0x8C,0xE8,0x7B,0xFF,0x9E,0x2C,0xCD,0x60,0x36,0x87,0xB5,0x94,0xA6,
+                0x54,0x73,0x3A,0x14,0x4E,0x01,0x1D,0xB6,0xFD,0x37,0x48,0x4D,0x39,0xCB,0xE0,0x32
+            }
+        };
+        const uint8_t k0 = key16[9], k1 = key16[8], k2 = key16[7], k3 = key16[6], k4 = key16[5];
+        const uint8_t k5 = key16[4], k6 = key16[3], k7 = key16[2], k8 = key16[1], k9 = key16[0];
+        const uint8_t* S0 = kExtSboxes[0];
+        const uint8_t s_k0 = S0[k0], s_k1 = S0[k1], s_k2 = S0[k2], s_k3 = S0[k3], s_k4 = S0[k4];
+        const uint8_t s_k5 = S0[k5], s_k6 = S0[k6], s_k7 = S0[k7], s_k8 = S0[k8], s_k9 = S0[k9];
+
+        for (int idx = 0; idx < 7; ++idx) {
+            const uint8_t* A = kExtAnsTbl[idx];
+            const uint8_t* S1 = kExtSboxes[idx + 1];
+            const uint8_t* S2 = kExtSboxes[idx + 2];
+
+            uint8_t u_b = (uint8_t)(s_k4 ^ (uint8_t)(ExtRor8((uint8_t)(A[0] ^ s_k5), s_k2) - s_k9));
+            uint8_t u_e = (uint8_t)(s_k7 ^ (uint8_t)(ExtRor8((uint8_t)(A[1] ^ s_k1), s_k0) - s_k5));
+            uint8_t u_d = (uint8_t)(s_k0 ^ (uint8_t)(ExtRor8((uint8_t)(A[2] ^ s_k6), s_k8) - s_k2));
+            uint8_t u_c = (uint8_t)(s_k2 ^ (uint8_t)(ExtRor8((uint8_t)(A[3] ^ s_k4), s_k7) - s_k3));
+            uint8_t u_b2 = (uint8_t)(s_k4 ^ (uint8_t)(ExtRor8((uint8_t)(A[4] ^ s_k1), s_k6) - s_k3));
+            uint8_t u_a = (uint8_t)(s_k9 ^ (uint8_t)(ExtRor8((uint8_t)(A[5] ^ s_k7), s_k8) - s_k5));
+
+            if (u_a != key16[10] || u_b2 != key16[11] || u_c != key16[12] ||
+                u_d != key16[13] || u_e != key16[14] || u_b != key16[15]) {
+                continue;
+            }
+            ft[0] = S1[u_b2] ^ S2[k3];
+            ft[1] = S1[u_d]  ^ S2[k5];
+            ft[2] = S1[u_a]  ^ S2[k7];
+            ft[3] = S1[u_b]  ^ S2[k2];
+            ft[4] = S1[u_e]  ^ S2[k4];
+            ft[5] = S1[u_c]  ^ S2[k9];
+            ft[6] = S1[k0]   ^ S2[k6];
+            ft[7] = S1[k1]   ^ S2[k8];
+
+            sb[0] = S1[u_b]  ^ S2[k1];
+            sb[1] = S1[u_a]  ^ S2[k4];
+            sb[2] = S1[u_c]  ^ S2[k0];
+            sb[3] = S1[u_d]  ^ S2[k9];
+            sb[4] = S1[u_b2] ^ S2[k7];
+            sb[5] = S1[u_e]  ^ S2[k8];
+            sb[6] = S1[k3]   ^ S2[k5];
+            sb[7] = S1[k2]   ^ S2[k6];
+            return true;
+        }
+        return false;
+    }
+
+    inline uint8_t EncryptExtByte(uint8_t plain, uint32_t offset) const {
+        if (!extCryptoEnabled || !extCryptoReady) return plain;
+        uint8_t idx = (uint8_t)(offset & 7u);
+        return (uint8_t)(((plain - extFt[idx]) & 0xFFu) ^ extSb[idx]);
+    }
+    uint8_t reportMode = 0x35;
+    uint8_t l2capSigId = 1;
+    uint64_t lastHidTick = 0;
+    int btLogCount = 0;
+    uint64_t aclReportsDelivered = 0;
+
+    void PushLog(const std::string& s) {
+        if (btLogCount < 96) {
+            ++btLogCount;
+            debugLogs.push_back(s);
+        }
+    }
+
+    int32_t Open(const std::string&, uint32_t) override { return 21; }
+    int32_t Close(int32_t) override { return 0; }
+    int32_t Read(int32_t, uint8_t*, uint32_t) override { return 0; }
+    int32_t Write(int32_t, const uint8_t*, uint32_t len) override { return (int32_t)len; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return 0; }
     int32_t IOCtl(int32_t, uint32_t, const uint8_t*, uint32_t, uint8_t* out, uint32_t outLen) override {
         if (out && outLen > 0) std::memset(out, 0, outLen);
         return 0;
     }
     int32_t IOCtlV(int32_t, uint32_t, uint32_t, uint32_t, const std::vector<uint8_t*>&, const std::vector<uint32_t>&) override { return 0; }
+
+    void PushCmdComplete(uint16_t opcode, const std::vector<uint8_t>& extra = {}) {
+        std::vector<uint8_t> ev;
+        ev.push_back(0x0E);
+        ev.push_back((uint8_t)(3 + extra.size()));
+        ev.push_back(0x01); // Num HCI Command Packets
+        ev.push_back((uint8_t)(opcode & 0xFF));
+        ev.push_back((uint8_t)(opcode >> 8));
+        ev.insert(ev.end(), extra.begin(), extra.end());
+        hciEventQueue.push_back(std::move(ev));
+    }
+
+    void PushCmdStatus(uint16_t opcode, uint8_t status = 0x00) {
+        hciEventQueue.push_back({
+            0x0F, 0x04, status, 0x01,
+            (uint8_t)(opcode & 0xFF), (uint8_t)(opcode >> 8)
+        });
+    }
+
+    void PushAclL2cap(uint16_t cid, const std::vector<uint8_t>& payload) {
+        uint16_t l2len = (uint16_t)payload.size();
+        uint16_t aclLen = (uint16_t)(4 + l2len);
+        std::vector<uint8_t> pkt;
+        pkt.reserve(4 + aclLen);
+        uint16_t hf = (connHandle & 0x0FFF) | (0x02 << 12); // PB=10 (first), BC=00
+        pkt.push_back((uint8_t)(hf & 0xFF));
+        pkt.push_back((uint8_t)(hf >> 8));
+        pkt.push_back((uint8_t)(aclLen & 0xFF));
+        pkt.push_back((uint8_t)(aclLen >> 8));
+        pkt.push_back((uint8_t)(l2len & 0xFF));
+        pkt.push_back((uint8_t)(l2len >> 8));
+        pkt.push_back((uint8_t)(cid & 0xFF));
+        pkt.push_back((uint8_t)(cid >> 8));
+        pkt.insert(pkt.end(), payload.begin(), payload.end());
+        aclInQueue.push_back(std::move(pkt));
+    }
+
+    void SendL2capSig(uint8_t code, uint8_t id, const std::vector<uint8_t>& data) {
+        std::vector<uint8_t> p;
+        p.reserve(4 + data.size());
+        p.push_back(code);
+        p.push_back(id);
+        uint16_t l = (uint16_t)data.size();
+        p.push_back((uint8_t)(l & 0xFF));
+        p.push_back((uint8_t)(l >> 8));
+        p.insert(p.end(), data.begin(), data.end());
+        PushAclL2cap(0x0001, p);
+    }
+
+    static uint16_t WiimoteWireButtons(uint16_t b) {
+        return b;
+    }
+
+    std::vector<uint8_t> BuildStatusReport(const WiiBtPadInput& pad) {
+        uint16_t b = WiimoteWireButtons(pad.buttons);
+        uint8_t flags = extNunchukAttached ? 0x02 : 0x00;
+        return { 0xA1, 0x20, (uint8_t)(b & 0xFF), (uint8_t)(b >> 8), flags, 0x00, 0x00, 0xFF };
+    }
+
+    void HandleHciCmd(const uint8_t* data, uint32_t len) {
+        if (!data || len < 3) return;
+        uint16_t opcode = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
+        char hexbuf[64];
+        snprintf(hexbuf, sizeof(hexbuf), "[BT-HCI] op=0x%04X plen=%u", opcode, (len >= 3 ? data[2] : 0u));
+        PushLog(hexbuf);
+
+        switch (opcode) {
+            case 0x0C03: // HCI_Reset
+                scanEnable = 0;
+                connRequested = false;
+                aclConnected = false;
+                ctrlDcid = 0;
+                intrDcid = 0;
+                ctrlOpen = ctrlHostCfg = ctrlDevCfg = false;
+                intrOpen = intrHostCfg = intrDevCfg = false;
+                l2capCtlReqSent = l2capIntrReqSent = false;
+                l2capSigId = 1;
+                extCryptoEnabled = false;
+                extCryptoReady = false;
+                extKeyMask = 0;
+                PushCmdComplete(opcode, { 0x00 });
+                break;
+            case 0x1001: // Read_Local_Version_Information
+                PushCmdComplete(opcode, { 0x00, 0x03, 0x00,0x00, 0x03, 0x0F,0x00, 0x09,0x03 });
+                break;
+            case 0x1002: { // Read_Local_Supported_Commands
+                std::vector<uint8_t> ex(65, 0xFF);
+                ex[0] = 0x00;
+                PushCmdComplete(opcode, ex);
+                break;
+            }
+            case 0x1003: // Read_Local_Supported_Features
+                PushCmdComplete(opcode, { 0x00, 0xFF,0xFF,0x8F,0xFE,0x9B,0xF9,0x00,0x80 });
+                break;
+            case 0x1005: // Read_Buffer_Size
+                PushCmdComplete(opcode, { 0x00, 0x55,0x01, 0x40, 0x0A,0x00, 0x08,0x00 });
+                break;
+            case 0x1009: // Read_BD_ADDR
+                PushCmdComplete(opcode, { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+                break;
+            case 0x0C0D: { // Read_Stored_Link_Key (HCI 0x0C0D: BD_ADDR[6], read_all_flag[1])
+                char lb[96];
+                snprintf(lb, sizeof(lb), "[BT-HCI] 0x0C0D len=%u flag=%u mac=%02X:%02X:%02X:%02X:%02X:%02X",
+                         len, (len >= 10) ? data[9] : 0,
+                         len >= 9 ? data[3] : 0, len >= 9 ? data[4] : 0, len >= 9 ? data[5] : 0,
+                         len >= 9 ? data[6] : 0, len >= 9 ? data[7] : 0, len >= 9 ? data[8] : 0);
+                PushLog(lb);
+                if (len >= 10 && data[9] == 0) {
+                    PushCmdComplete(opcode, { 0x00, 0x10, 0x00, 0x00, 0x00 });
+                } else {
+                    std::vector<uint8_t> lk = {
+                        pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5],
+                        0x77, 0x69, 0x69, 0x72, 0x65, 0x63, 0x6F, 0x6D, 0x70, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37
+                    };
+                    hciEventQueue.push_back({
+                        0x15, (uint8_t)(1 + lk.size()), 0x01,
+                        lk[0], lk[1], lk[2], lk[3], lk[4], lk[5],
+                        lk[6], lk[7], lk[8], lk[9], lk[10], lk[11], lk[12], lk[13],
+                        lk[14], lk[15], lk[16], lk[17], lk[18], lk[19], lk[20], lk[21]
+                    });
+                    PushCmdComplete(opcode, { 0x00, 0x10, 0x00, 0x01, 0x00 });
+                }
+                break;
+            }
+            case 0x0C11: // Write_Stored_Link_Key
+                PushCmdComplete(opcode, { 0x00, (len >= 4) ? data[3] : (uint8_t)1 });
+                break;
+            case 0x0C12: // Delete_Stored_Link_Key
+                PushCmdComplete(opcode, { 0x00, 0x00, 0x00 });
+                break;
+            case 0x0C14: { // Read_Local_Name
+                std::vector<uint8_t> ex(249, 0x00);
+                ex[0] = 0x00;
+                std::memcpy(&ex[1], "Wii", 3);
+                PushCmdComplete(opcode, ex);
+                break;
+            }
+            case 0x0C1A: // Write_Scan_Enable
+                scanEnable = (len >= 4) ? data[3] : 0;
+                PushCmdComplete(opcode, { 0x00 });
+                if ((scanEnable & 0x02) && !connRequested && !aclConnected) {
+                    connRequested = true;
+                    hciEventQueue.push_back({
+                        0x04, 0x0A,
+                        pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5],
+                        0x04, 0x25, 0x00, 0x01
+                    });
+                }
+                break;
+            case 0x0C23: // Read_Class_Of_Device
+                PushCmdComplete(opcode, { 0x00, 0x04, 0x04, 0x00 });
+                break;
+            case 0x0405: // Create_Connection
+                if (len >= 9) std::memcpy(pairedMac, &data[3], 6);
+                PushCmdStatus(opcode, 0x00);
+                aclConnected = true;
+                hciEventQueue.push_back({
+                    0x03, 0x0B, 0x00,
+                    (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
+                    pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5],
+                    0x01, 0x00
+                });
+                break;
+            case 0x0406: { // Disconnect
+                uint16_t discH = (len >= 5) ? (uint16_t)(data[3] | (data[4] << 8)) : 0;
+                uint8_t  discR = (len >= 6) ? data[5] : 0;
+                char lb[64];
+                snprintf(lb, sizeof(lb), "[BT-HCI] 0x0406 Disconnect hdl=0x%04X reason=0x%02X", discH, discR);
+                PushLog(lb);
+                PushCmdStatus(opcode, 0x00);
+                aclConnected = false;
+                ctrlOpen = false;
+                intrOpen = false;
+                hciEventQueue.push_back({
+                    0x05, 0x04, 0x00,
+                    (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
+                    0x16
+                });
+                break;
+            }
+            case 0x0409: // Accept_Connection_Request
+                if (len >= 9) std::memcpy(pairedMac, &data[3], 6);
+                PushCmdStatus(opcode, 0x00);
+                aclConnected = true;
+                hciEventQueue.push_back({
+                    0x03, 0x0B, 0x00,
+                    (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
+                    pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5],
+                    0x01, 0x00
+                });
+                break;
+            case 0x040B: // Link_Key_Request_Reply
+                PushCmdComplete(opcode, { 0x00, pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5] });
+                hciEventQueue.push_back({ 0x06, 0x03, 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8) });
+                break;
+            case 0x040C: // Link_Key_Request_Negative_Reply
+                PushCmdComplete(opcode, { 0x00, pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5] });
+                break;
+            case 0x0411: // Authentication_Requested
+                PushCmdStatus(opcode, 0x00);
+                hciEventQueue.push_back({ 0x17, 0x06, pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5] });
+                break;
+            case 0x0419: { // Remote_Name_Request
+                PushCmdStatus(opcode, 0x00);
+                std::vector<uint8_t> ev(257, 0);
+                ev[0] = 0x07; ev[1] = 0xFF; ev[2] = 0x00;
+                std::memcpy(&ev[3], pairedMac, 6);
+                const char* nm = "Nintendo RVL-CNT-01";
+                std::memcpy(&ev[9], nm, std::strlen(nm));
+                hciEventQueue.push_back(std::move(ev));
+                break;
+            }
+            case 0x041B: // Read_Remote_Supported_Features
+                PushCmdStatus(opcode, 0x00);
+                hciEventQueue.push_back({
+                    0x0B, 0x0B, 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
+                    0xBC, 0x02, 0x04, 0x38, 0x08, 0x00, 0x00, 0x00
+                });
+                break;
+            case 0x041D: // Read_Remote_Version_Information
+                PushCmdStatus(opcode, 0x00);
+                hciEventQueue.push_back({
+                    0x0C, 0x08, 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
+                    0x02, 0x0F, 0x00, 0x00, 0x00
+                });
+                break;
+            case 0x041F: // Read_Clock_Offset
+                PushCmdStatus(opcode, 0x00);
+                hciEventQueue.push_back({ 0x1C, 0x05, 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8), 0x00, 0x00 });
+                break;
+            case 0x080B: // Switch_Role
+                PushCmdStatus(opcode, 0x00);
+                hciEventQueue.push_back({
+                    0x12, 0x08, 0x00,
+                    pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5],
+                    (uint8_t)((len >= 10) ? data[9] : 0x00u)
+                });
+                break;
+            case 0x080C: // Read_Link_Policy_Settings
+                PushCmdComplete(opcode, { 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8), 0x05, 0x00 });
+                break;
+            case 0x040F: // Change_Connection_Packet_Type
+                PushCmdStatus(opcode, 0x00);
+                hciEventQueue.push_back({
+                    0x1D, 0x04, 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8), 0x18, 0xCC
+                });
+                break;
+            case 0x0C37: // Write_Automatic_Flush_Timeout
+                PushCmdComplete(opcode, { 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8) });
+                if (aclConnected && !l2capCtlReqSent) {
+                    l2capCtlReqSent = true;
+                    SendL2capSig(0x02, l2capSigId++, {
+                        0x11, 0x00, (uint8_t)(ctrlScid & 0xFF), (uint8_t)(ctrlScid >> 8)
+                    });
+                }
+                break;
+            case 0x080D: // Write_Link_Policy_Settings
+            case 0x080F: // Write_Link_Supervision_Timeout
+                PushCmdComplete(opcode, { 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8) });
+                break;
+            default:
+                PushCmdComplete(opcode, { 0x00 });
+                break;
+        }
+    }
+
+    void MaybeStartIntrChannel() {
+        if (aclConnected && ctrlOpen && !l2capIntrReqSent) {
+            l2capIntrReqSent = true;
+            SendL2capSig(0x02, l2capSigId++, {
+                0x13, 0x00, (uint8_t)(intrScid & 0xFF), (uint8_t)(intrScid >> 8)
+            });
+        }
+    }
+
+    void HandleAclOut(const uint8_t* data, uint32_t len, const WiiBtPadInput& pad) {
+        if (!data || len < 8) return;
+        uint16_t h = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
+        uint16_t hdl = h & 0x0FFF;
+        hciEventQueue.push_back({
+            0x13, 0x05, 0x01, (uint8_t)(hdl & 0xFF), (uint8_t)(hdl >> 8), 0x01, 0x00
+        });
+
+        uint16_t cid = (uint16_t)data[6] | ((uint16_t)data[7] << 8);
+        if (cid == 0x0001 && len >= 12) { // L2CAP Signaling
+            uint8_t code = data[8];
+            uint8_t id   = data[9];
+            char logbuf[64];
+            snprintf(logbuf, sizeof(logbuf), "[BT-L2CAP] sig code=0x%02X id=%u len=%u", code, id, len);
+            PushLog(logbuf);
+
+            if (code == 0x02 && len >= 16) { // L2CAP_CONN_REQ (Host -> Wiimote)
+                uint16_t psm  = (uint16_t)data[12] | ((uint16_t)data[13] << 8);
+                uint16_t hostCid = (uint16_t)data[14] | ((uint16_t)data[15] << 8);
+                uint16_t localCid = (psm == 0x0011) ? ctrlScid : (psm == 0x0013) ? intrScid : 0x0042;
+                if (psm == 0x0011) { ctrlDcid = hostCid; l2capCtlReqSent = true; }
+                else if (psm == 0x0013) { intrDcid = hostCid; l2capIntrReqSent = true; }
+                SendL2capSig(0x03, id, {
+                    (uint8_t)(localCid & 0xFF), (uint8_t)(localCid >> 8),
+                    (uint8_t)(hostCid & 0xFF), (uint8_t)(hostCid >> 8),
+                    0x00, 0x00, 0x00, 0x00
+                });
+                SendL2capSig(0x04, l2capSigId++, {
+                    (uint8_t)(hostCid & 0xFF), (uint8_t)(hostCid >> 8),
+                    0x00, 0x00,
+                    0x01, 0x02, 0xB9, 0x00
+                });
+            } else if (code == 0x03 && len >= 20) { // L2CAP_CONN_RSP (Host response to Wiimote CONN_REQ)
+                uint16_t hostCid  = (uint16_t)data[12] | ((uint16_t)data[13] << 8);
+                uint16_t localCid = (uint16_t)data[14] | ((uint16_t)data[15] << 8);
+                uint16_t result   = (uint16_t)data[16] | ((uint16_t)data[17] << 8);
+                if (result == 0) {
+                    if (localCid == ctrlScid) ctrlDcid = hostCid;
+                    else if (localCid == intrScid) intrDcid = hostCid;
+                    SendL2capSig(0x04, l2capSigId++, {
+                        (uint8_t)(hostCid & 0xFF), (uint8_t)(hostCid >> 8),
+                        0x00, 0x00,
+                        0x01, 0x02, 0xB9, 0x00
+                    });
+                }
+            } else if (code == 0x04 && len >= 16) { // L2CAP_CONFIG_REQ
+                uint16_t targetLocalCid = (uint16_t)data[12] | ((uint16_t)data[13] << 8);
+                uint16_t hostCid = (targetLocalCid == ctrlScid) ? ctrlDcid : (targetLocalCid == intrScid) ? intrDcid : targetLocalCid;
+                SendL2capSig(0x05, id, {
+                    (uint8_t)(hostCid & 0xFF), (uint8_t)(hostCid >> 8),
+                    0x00, 0x00, 0x00, 0x00
+                });
+                if (targetLocalCid == ctrlScid) {
+                    ctrlHostCfg = true;
+                    if (ctrlHostCfg && ctrlDevCfg) { ctrlOpen = true; MaybeStartIntrChannel(); }
+                } else if (targetLocalCid == intrScid) {
+                    intrHostCfg = true;
+                    if (intrHostCfg && intrDevCfg) { intrOpen = true; PushAclL2cap(intrDcid, BuildStatusReport(pad)); }
+                }
+            } else if (code == 0x05 && len >= 14) { // L2CAP_CONFIG_RSP
+                uint16_t peerLocalCid = (uint16_t)data[12] | ((uint16_t)data[13] << 8);
+                if (peerLocalCid == ctrlScid || peerLocalCid == ctrlDcid) {
+                    ctrlDevCfg = true;
+                    if (ctrlHostCfg && ctrlDevCfg) { ctrlOpen = true; MaybeStartIntrChannel(); }
+                } else if (peerLocalCid == intrScid || peerLocalCid == intrDcid) {
+                    intrDevCfg = true;
+                    if (intrHostCfg && intrDevCfg) { intrOpen = true; PushAclL2cap(intrDcid, BuildStatusReport(pad)); }
+                }
+            } else if (code == 0x06 && len >= 16) { // L2CAP_DISCONN_REQ
+                SendL2capSig(0x07, id, { data[12], data[13], data[14], data[15] });
+            } else if (code == 0x0A && len >= 14) { // L2CAP_INFO_REQ
+                SendL2capSig(0x0B, id, { data[12], data[13], 0x01, 0x00 });
+            }
+        } else if ((cid == ctrlScid || cid == intrScid || cid == ctrlDcid || cid == intrDcid) && len >= 10 && intrDcid != 0) {
+            uint8_t hdr = data[8];
+            uint8_t repId = data[9];
+            char logbuf[64];
+            snprintf(logbuf, sizeof(logbuf), "[BT-HID] cid=0x%04X hdr=0x%02X rep=0x%02X len=%u", cid, hdr, repId, len);
+            PushLog(logbuf);
+            if (repId == 0x12 && len >= 12) { // Set Data Reporting Mode
+                reportMode = data[11];
+                PushAclL2cap(intrDcid, { 0xA1, 0x22, (uint8_t)(pad.buttons & 0xFF), (uint8_t)(pad.buttons >> 8), 0x12, 0x00 });
+            } else if (repId == 0x15) { // Status Request
+                PushAclL2cap(intrDcid, BuildStatusReport(pad));
+            } else if (repId == 0x16) { // Write Mem/Reg
+                uint32_t waddr = (len >= 14) ? (((uint32_t)data[11] << 16) | ((uint32_t)data[12] << 8) | data[13]) : 0;
+                uint8_t wlen = (len >= 15) ? data[14] : 0;
+                uint8_t w0 = (len >= 16) ? data[15] : 0;
+                uint8_t w1 = (len >= 17) ? data[16] : 0;
+                uint8_t w2 = (len >= 18) ? data[17] : 0;
+                uint8_t w3 = (len >= 19) ? data[18] : 0;
+                uint8_t w4 = (len >= 20) ? data[19] : 0;
+                uint8_t w5 = (len >= 21) ? data[20] : 0;
+                char wlog[128];
+                snprintf(wlog, sizeof(wlog), "[BT-HID] W flags=0x%02X addr=0x%06X len=%u d=%02X %02X %02X %02X %02X %02X",
+                    (len >= 11 ? data[10] : 0), waddr, wlen, w0, w1, w2, w3, w4, w5);
+                PushLog(wlog);
+                if (waddr == 0xA400F0u && wlen >= 1) {
+                    if (w0 == 0x55) {
+                        extCryptoEnabled = false;
+                        extCryptoReady = false;
+                        extKeyMask = 0;
+                    } else if (w0 == 0xAA) {
+                        extCryptoEnabled = true;
+                        extCryptoReady = false;
+                        extKeyMask = 0;
+                    }
+                } else if (waddr >= 0xA40040u && waddr <= 0xA4004Fu) {
+                    uint32_t baseOff = waddr - 0xA40040u;
+                    for (uint32_t i = 0; i < wlen && baseOff + i < 16u && (15u + i) < len; ++i) {
+                        extKey[baseOff + i] = data[15 + i];
+                        extKeyMask |= (uint16_t)(1u << (baseOff + i));
+                    }
+                    if (extKeyMask == 0xFFFFu) {
+                        extCryptoReady = TryDeriveExtKeys(extKey, extFt, extSb);
+                        char klog[96];
+                        snprintf(klog, sizeof(klog), "[BT-EXT] Crypto key ready=%d", extCryptoReady ? 1 : 0);
+                        PushLog(klog);
+                    }
+                }
+                PushAclL2cap(intrDcid, { 0xA1, 0x22, (uint8_t)(pad.buttons & 0xFF), (uint8_t)(pad.buttons >> 8), 0x16, 0x00 });
+            } else if (repId == 0x17 && len >= 16) { // Read Mem/Reg
+                uint32_t addr = ((uint32_t)data[11] << 16) | ((uint32_t)data[12] << 8) | data[13];
+                uint16_t rlen = ((uint16_t)data[14] << 8) | data[15];
+                bool isReg = (data[10] & 0x04) != 0;
+                char rlog[96];
+                snprintf(rlog, sizeof(rlog), "[BT-HID] R flags=0x%02X isReg=%d addr=0x%06X rlen=%u", data[10], isReg ? 1 : 0, addr, rlen);
+                PushLog(rlog);
+                uint32_t sent = 0;
+                while (sent < rlen) {
+                    uint32_t curAddr = addr + sent;
+                    uint8_t chunk = (uint8_t)std::min<uint32_t>(16u, rlen - sent);
+                    std::vector<uint8_t> pkt(23, 0);
+                    pkt[0] = 0xA1;
+                    pkt[1] = 0x21;
+                    pkt[2] = (uint8_t)(pad.buttons & 0xFF);
+                    pkt[3] = (uint8_t)(pad.buttons >> 8);
+                    // MotionPlus / non-existent 0xA60000 register space returns HID read error 0x07
+                    if (isReg && (curAddr & 0xFF0000u) == 0xA60000u) {
+                        pkt[4] = (uint8_t)((((chunk - 1) << 4) & 0xF0) | 0x07);
+                        pkt[5] = (uint8_t)((curAddr >> 8) & 0xFF);
+                        pkt[6] = (uint8_t)(curAddr & 0xFF);
+                        PushAclL2cap(intrDcid, pkt);
+                        break;
+                    }
+                    pkt[4] = (uint8_t)(((chunk - 1) << 4) & 0xF0);
+                    pkt[5] = (uint8_t)((curAddr >> 8) & 0xFF);
+                    pkt[6] = (uint8_t)(curAddr & 0xFF);
+                    for (uint8_t k = 0; k < chunk; ++k) {
+                        uint32_t a = curAddr + k;
+                        uint8_t val = 0x00;
+                        if (!isReg) {
+                            if (a >= 0x16 && a < 0x2A) {
+                                static const uint8_t accCal[10] = {
+                                    0x80, 0x80, 0x80, 0x00, 0x99, 0x99, 0x99, 0x00, 0x00, 0xA0
+                                };
+                                val = accCal[(a - 0x16) % 10];
+                            }
+                        } else if ((a & 0xFF0000u) == 0xA40000u) {
+                            uint32_t off = a & 0xFFu;
+                            if (off >= 0xFA && off <= 0xFF) {
+                                static const uint8_t nunchukId[6] = { 0x00, 0x00, 0xA4, 0x20, 0x00, 0x00 };
+                                val = extNunchukAttached ? nunchukId[off - 0xFA] : 0xFF;
+                            } else if (off >= 0x20 && off < 0x40) {
+                                static const uint8_t nCal[16] = {
+                                    0x80,0x80,0x80,0x00, 0xB3,0xB3,0xB3,0x00,
+                                    0xE2,0x1E,0x80, 0xE2,0x1E,0x80, 0xEE,0x31
+                                };
+                                val = nCal[(off - 0x20) % 16];
+                            }
+                            if (extCryptoEnabled && extCryptoReady) {
+                                val = EncryptExtByte(val, off);
+                            }
+                        }
+                        pkt[7 + k] = val;
+                    }
+                    PushAclL2cap(intrDcid, pkt);
+                    sent += chunk;
+                }
+            } else {
+                PushAclL2cap(intrDcid, { 0xA1, 0x22, (uint8_t)(pad.buttons & 0xFF), (uint8_t)(pad.buttons >> 8), repId, 0x00 });
+            }
+        }
+    }
+
+    void PushPeriodicInputReport(const WiiBtPadInput& pad) {
+        if (!aclConnected || !intrOpen || intrDcid == 0) return;
+        std::vector<uint8_t> pkt(23, 0);
+        pkt[0] = 0xA1;
+        pkt[1] = reportMode;
+        pkt[2] = (uint8_t)(pad.buttons & 0xFF);
+        pkt[3] = (uint8_t)(pad.buttons >> 8);
+        size_t totalSize = 4;
+
+        // Byte 4..6 = Accelerometer (center 0x80) when present
+        auto WriteAccel = [&](size_t idx) {
+            pkt[idx + 0] = (uint8_t)std::clamp<int>(128 + (int)(pad.accelX * 26.0f), 0, 255);
+            pkt[idx + 1] = (uint8_t)std::clamp<int>(128 + (int)(pad.accelY * 26.0f), 0, 255);
+            pkt[idx + 2] = (uint8_t)std::clamp<int>(128 + (int)(pad.accelZ * 26.0f), 0, 255);
+        };
+        auto CalcIrDots = [&](int& x1, int& x2, int& cy) {
+            int cx = std::clamp<int>((int)((1.0f - pad.irX) * 800.0f) + 112, 70, 953);
+            cy = std::clamp<int>((int)(pad.irY * 600.0f) + 84, 0, 767);
+            x1 = std::clamp(cx - 70, 0, 1023);
+            x2 = std::clamp(cx + 70, 0, 1023);
+        };
+        // Basic 10B IR (2 points): Wii camera mirrors X (1.0f - irX) and WPAD inverts Y internally (767 - cy)
+        auto WriteIr10 = [&](size_t idx) {
+            int x1, x2, cy;
+            CalcIrDots(x1, x2, cy);
+            pkt[idx + 0] = (uint8_t)(x1 & 0xFF);
+            pkt[idx + 1] = (uint8_t)(cy & 0xFF);
+            pkt[idx + 2] = (uint8_t)(((cy >> 8) << 6) | ((x1 >> 8) << 4) | ((cy >> 8) << 2) | (x2 >> 8));
+            pkt[idx + 3] = (uint8_t)(x2 & 0xFF);
+            pkt[idx + 4] = (uint8_t)(cy & 0xFF);
+            for (size_t i = 5; i < 10; ++i) pkt[idx + i] = 0xFF;
+        };
+        // Extended 12B IR (4 objects x 3 bytes each, used by report 0x33)
+        auto WriteIr12 = [&](size_t idx) {
+            int x1, x2, cy;
+            CalcIrDots(x1, x2, cy);
+            auto WriteDot = [&](size_t off, int x, uint8_t size) {
+                pkt[off + 0] = (uint8_t)(x & 0xFF);
+                pkt[off + 1] = (uint8_t)(cy & 0xFF);
+                pkt[off + 2] = (uint8_t)(((cy >> 8) << 6) | ((x >> 8) << 4) | (size & 0x0F));
+            };
+            WriteDot(idx + 0, x1, 5);
+            WriteDot(idx + 3, x2, 5);
+            for (size_t i = 6; i < 12; ++i) pkt[idx + i] = 0xFF;
+        };
+        auto WriteNunchuk6 = [&](size_t idx) {
+            pkt[idx + 0] = (uint8_t)std::clamp<int>(128 + (int)(pad.nunchukX * 95.0f), 30, 226);
+            pkt[idx + 1] = (uint8_t)std::clamp<int>(128 + (int)(pad.nunchukY * 95.0f), 30, 226);
+            pkt[idx + 2] = 0x80; pkt[idx + 3] = 0x80; pkt[idx + 4] = 0xB3;
+            uint8_t btn = 0x03; // active-low C(bit1) Z(bit0)
+            if (pad.nunchukZ) btn &= ~0x01u;
+            if (pad.nunchukC) btn &= ~0x02u;
+            pkt[idx + 5] = btn;
+            for (uint32_t i = 0; i < 6; ++i) {
+                pkt[idx + i] = EncryptExtByte(pkt[idx + i], i);
+            }
+        };
+
+        switch (reportMode) {
+            case 0x30: totalSize = 4; break;
+            case 0x31: WriteAccel(4); totalSize = 7; break;
+            case 0x32: WriteNunchuk6(4); totalSize = 12; break;
+            case 0x33: WriteAccel(4); WriteIr12(7); totalSize = 19; break;
+            case 0x34: WriteNunchuk6(4); totalSize = 23; break;
+            case 0x35: WriteAccel(4); WriteNunchuk6(7); totalSize = 23; break;
+            case 0x36: WriteIr10(4); WriteNunchuk6(14); totalSize = 23; break;
+            case 0x37: WriteAccel(4); WriteIr10(7); WriteNunchuk6(17); totalSize = 23; break;
+            default:   WriteAccel(4); WriteNunchuk6(7); pkt[1] = 0x35; totalSize = 23; break;
+        }
+        pkt.resize(totalSize);
+        if (aclInQueue.size() < 4) {
+            PushAclL2cap(intrDcid, pkt);
+        }
+    }
+};
+
+/// File system NAND virtuale (/dev/fs e path /title/..., /shared2/...) mappato nella cartella locale `nand/`.
+class DeviceFileSystem : public IOSDevice {
+    struct OpenFile {
+        std::string hostPath;
+        uint32_t offset = 0;
+    };
+    std::unordered_map<int32_t, OpenFile> files;
+    int32_t lastOpenedHandle = 0;
+public:
+    std::string nandRoot = "nand";
+
+    std::string MapNandPath(const std::string& wiiPath) const {
+        std::string rel = wiiPath;
+        for (char& ch : rel) { if (ch == '\\') ch = '/'; }
+        while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+        while (!rel.empty() && rel.back() == '/') rel.pop_back();
+        return rel.empty() ? nandRoot : (nandRoot + "/" + rel);
+    }
+
+    int32_t Open(const std::string& path, uint32_t) override {
+        if (path == "/dev/fs") return 2;
+        std::string hp = MapNandPath(path);
+        std::error_code ec;
+        if (!std::filesystem::exists(hp, ec) || std::filesystem::is_directory(hp, ec)) {
+            return -106; // ISFS_ENOENT
+        }
+        return 2;
+    }
+
+    // Helper chiamato da IOSIPCServer quando Open su /title/.. crea l'associazione fd -> hostPath
+    void BindHandle(int32_t fd, const std::string& wiiPath) {
+        files[fd] = OpenFile{ MapNandPath(wiiPath), 0 };
+    }
+
+    int32_t Close(int32_t fd) override { files.erase(fd); return 0; }
+
+    int32_t Read(int32_t fd, uint8_t* dest, uint32_t len) override {
+        auto it = files.find(fd);
+        if (it != files.end()) {
+            std::ifstream f(it->second.hostPath, std::ios::binary);
+            if (!f.is_open()) return -106;
+            f.seekg(it->second.offset, std::ios::beg);
+            f.read(reinterpret_cast<char*>(dest), len);
+            int32_t got = (int32_t)f.gcount();
+            if (got > 0) it->second.offset += (uint32_t)got;
+            return got;
+        }
+        if (dest && len > 0) std::memset(dest, 0, len);
+        return (int32_t)len;
+    }
+
+    int32_t Write(int32_t fd, const uint8_t* src, uint32_t len) override {
+        auto it = files.find(fd);
+        if (it != files.end() && src) {
+            std::filesystem::path p(it->second.hostPath);
+            std::error_code ec;
+            std::filesystem::create_directories(p.parent_path(), ec);
+            std::fstream f(it->second.hostPath, std::ios::binary | std::ios::in | std::ios::out);
+            if (!f.is_open()) {
+                f.open(it->second.hostPath, std::ios::binary | std::ios::out);
+            }
+            if (!f.is_open()) return -102;
+            f.seekp(it->second.offset, std::ios::beg);
+            f.write(reinterpret_cast<const char*>(src), len);
+            it->second.offset += len;
+        }
+        return (int32_t)len;
+    }
+
+    int32_t Seek(int32_t fd, int32_t offset, int32_t origin) override {
+        auto it = files.find(fd);
+        if (it != files.end()) {
+            std::error_code ec;
+            uint64_t fsz = std::filesystem::file_size(it->second.hostPath, ec);
+            if (ec) fsz = 0;
+            int64_t np = (origin == 0) ? offset : (origin == 1) ? ((int64_t)it->second.offset + offset) : ((int64_t)fsz + offset);
+            if (np < 0) np = 0;
+            it->second.offset = (uint32_t)np;
+            return (int32_t)np;
+        }
+        return offset;
+    }
+
+    int32_t IOCtl(int32_t fd, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
+        if (out && outLen > 0) std::memset(out, 0, outLen);
+        std::error_code ec;
+        auto ReadCStr = [](const uint8_t* p, uint32_t maxLen) {
+            return p ? std::string(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), maxLen)) : std::string();
+        };
+        if (cmd == 1) { // ISFS_IOCTL_FORMAT
+            return 0;
+        }
+        if (cmd == 2 && out && outLen >= 28) { // ISFS_IOCTL_GETSTATS
+            uint32_t* o = reinterpret_cast<uint32_t*>(out);
+            o[0] = WII_BYTESWAP32(16384); // blockSize
+            o[1] = WII_BYTESWAP32(8000);  // freeBlocks
+            o[2] = WII_BYTESWAP32(500);   // usedBlocks
+            o[3] = WII_BYTESWAP32(0);     // badBlocks
+            o[4] = WII_BYTESWAP32(0);     // reservedBlocks
+            o[5] = WII_BYTESWAP32(4000);  // freeInodes
+            o[6] = WII_BYTESWAP32(50);    // usedInodes
+            return 0;
+        }
+        if (cmd == 3 && in && inLen >= 76) { // ISFS_IOCTL_CREATEDIR (FSAttrBlock: path @ +6)
+            std::string path = ReadCStr(in + 6, 64);
+            if (path.empty()) return -101;
+            std::string hp = MapNandPath(path);
+            if (std::filesystem::exists(hp, ec)) return -105; // ISFS_EEXIST
+            std::filesystem::create_directories(hp, ec);
+            return ec ? -102 : 0;
+        }
+        if (cmd == 5 && in && inLen >= 76) { // ISFS_IOCTL_SETATTR (FSAttrBlock: path @ +6)
+            std::string path = ReadCStr(in + 6, 64);
+            if (path.empty()) return -101;
+            return std::filesystem::exists(MapNandPath(path), ec) ? 0 : -106;
+        }
+        if (cmd == 6 && in && inLen >= 64 && out && outLen >= 76) { // ISFS_IOCTL_GETATTR
+            std::string path = ReadCStr(in, 64);
+            if (path.empty()) return -101;
+            std::string hp = MapNandPath(path);
+            if (!std::filesystem::exists(hp, ec)) return -106;
+            out[70] = 3; // ownerPerm (RW)
+            out[71] = 3; // groupPerm (RW)
+            out[72] = 3; // otherPerm (RW)
+            out[73] = 0; // attr
+            return 0;
+        }
+        if (cmd == 7 && in && inLen >= 64) { // ISFS_IOCTL_DELETE
+            std::string path = ReadCStr(in, 64);
+            if (path.empty()) return -101;
+            std::string hp = MapNandPath(path);
+            if (!std::filesystem::exists(hp, ec)) return -106;
+            std::filesystem::remove_all(hp, ec);
+            return ec ? -102 : 0;
+        }
+        if (cmd == 8 && in && inLen >= 128) { // ISFS_IOCTL_RENAME
+            std::string src = ReadCStr(in, 64);
+            std::string dst = ReadCStr(in + 64, 64);
+            if (src.empty() || dst.empty()) return -101;
+            std::string srcHp = MapNandPath(src);
+            std::string dstHp = MapNandPath(dst);
+            if (!std::filesystem::exists(srcHp, ec)) return -106;
+            std::filesystem::create_directories(std::filesystem::path(dstHp).parent_path(), ec);
+            if (std::filesystem::exists(dstHp, ec)) std::filesystem::remove_all(dstHp, ec);
+            std::filesystem::rename(srcHp, dstHp, ec);
+            return ec ? -102 : 0;
+        }
+        if (cmd == 9 && in && inLen >= 76) { // ISFS_IOCTL_CREATEFILE (FSAttrBlock: path @ +6)
+            std::string path = ReadCStr(in + 6, 64);
+            if (path.empty()) return -101;
+            std::string hp = MapNandPath(path);
+            if (std::filesystem::exists(hp, ec)) return -105; // ISFS_EEXIST
+            std::filesystem::create_directories(std::filesystem::path(hp).parent_path(), ec);
+            std::ofstream f(hp, std::ios::binary);
+            return f.is_open() ? 0 : -102;
+        }
+        if (cmd == 11 && out && outLen >= 8) { // ISFS_IOCTL_GETFILESTATS
+            auto it = files.find(fd);
+            if (it == files.end()) return -101;
+            uint32_t fsz = 0;
+            auto s = std::filesystem::file_size(it->second.hostPath, ec);
+            if (!ec) fsz = (uint32_t)s;
+            uint32_t* o = reinterpret_cast<uint32_t*>(out);
+            o[0] = WII_BYTESWAP32(fsz);
+            o[1] = WII_BYTESWAP32(it->second.offset);
+            return 0;
+        }
+        return 0;
+    }
+
+    int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        for (uint32_t i = inCount; i < inCount + outCount && i < ptrs.size(); ++i) {
+            if (ptrs[i] && lens[i] > 0) std::memset(ptrs[i], 0, lens[i]);
+        }
+        std::error_code ec;
+        if (cmd == 2 && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 28) { // ISFS_IOCTL_GETSTATS
+            uint32_t* o = reinterpret_cast<uint32_t*>(ptrs[inCount]);
+            o[0] = WII_BYTESWAP32(16384); // blockSize
+            o[1] = WII_BYTESWAP32(8000);  // freeBlocks
+            o[2] = WII_BYTESWAP32(500);   // usedBlocks
+            o[3] = WII_BYTESWAP32(0);     // badBlocks
+            o[4] = WII_BYTESWAP32(0);     // reservedBlocks
+            o[5] = WII_BYTESWAP32(4000);  // freeInodes
+            o[6] = WII_BYTESWAP32(50);    // usedInodes
+            return 0;
+        }
+        if (cmd == 4 && inCount >= 1 && ptrs[0] && lens[0] >= 64) { // ISFS_IOCTL_READDIR
+            std::string path(reinterpret_cast<const char*>(ptrs[0]), strnlen(reinterpret_cast<const char*>(ptrs[0]), 64));
+            if (path.empty()) return -101;
+            std::string hp = MapNandPath(path);
+            if (!std::filesystem::exists(hp, ec) || !std::filesystem::is_directory(hp, ec)) return -106;
+            std::vector<std::string> names;
+            for (const auto& entry : std::filesystem::directory_iterator(hp, ec)) {
+                names.push_back(entry.path().filename().string());
+            }
+            if (inCount >= 2 && outCount >= 2 && ptrs[1] && lens[1] >= 4 && ptrs[inCount] && ptrs[inCount + 1] && lens[inCount + 1] >= 4) {
+                uint32_t maxCnt = WII_BYTESWAP32(*reinterpret_cast<const uint32_t*>(ptrs[1]));
+                uint32_t off = 0, written = 0;
+                uint8_t* dst = ptrs[inCount];
+                uint32_t dstLen = lens[inCount];
+                for (const auto& nm : names) {
+                    if (written >= maxCnt) break;
+                    uint32_t slen = (uint32_t)nm.size();
+                    if (off + slen + 1 > dstLen) break;
+                    std::memcpy(dst + off, nm.data(), slen);
+                    dst[off + slen] = '\0';
+                    off += slen + 1;
+                    ++written;
+                }
+                *reinterpret_cast<uint32_t*>(ptrs[inCount + 1]) = WII_BYTESWAP32(written);
+            } else if (outCount >= 1 && ptrs[inCount] && lens[inCount] >= 4) {
+                *reinterpret_cast<uint32_t*>(ptrs[inCount]) = WII_BYTESWAP32((uint32_t)names.size());
+            }
+            return 0;
+        }
+        if (cmd == 12 && inCount >= 1 && ptrs[0] && lens[0] >= 64) { // ISFS_IOCTL_GETUSAGE
+            std::string path(reinterpret_cast<const char*>(ptrs[0]), strnlen(reinterpret_cast<const char*>(ptrs[0]), 64));
+            if (path.empty()) return -101;
+            std::string hp = MapNandPath(path);
+            if (!std::filesystem::exists(hp, ec)) return -106;
+            uint64_t bytes = 0;
+            uint32_t inodes = 0;
+            if (std::filesystem::is_directory(hp, ec)) {
+                inodes = 1;
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(hp, ec)) {
+                    ++inodes;
+                    if (entry.is_regular_file(ec)) bytes += entry.file_size(ec);
+                }
+            } else {
+                inodes = 1;
+                bytes = std::filesystem::file_size(hp, ec);
+            }
+            uint32_t blocks = (uint32_t)((bytes + 16383ull) / 16384ull);
+            if (outCount >= 1 && ptrs[inCount] && lens[inCount] >= 4) {
+                *reinterpret_cast<uint32_t*>(ptrs[inCount]) = WII_BYTESWAP32(blocks);
+            }
+            if (outCount >= 2 && ptrs[inCount + 1] && lens[inCount + 1] >= 4) {
+                *reinterpret_cast<uint32_t*>(ptrs[inCount + 1]) = WII_BYTESWAP32(inodes);
+            }
+            return 0;
+        }
+        return 0;
+    }
+};
+
+/// Driver /dev/es per TitleID, Ticket Views e GetDataDir dei giochi Wii retail.
+class DeviceES : public IOSDevice {
+public:
+    DiscImageReader* disc = nullptr;
+    int32_t Open(const std::string&, uint32_t) override { return 5; }
+    int32_t Close(int32_t) override { return 0; }
+    int32_t Read(int32_t, uint8_t*, uint32_t) override { return 0; }
+    int32_t Write(int32_t, const uint8_t*, uint32_t) override { return 0; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return 0; }
+    int32_t IOCtl(int32_t, uint32_t, const uint8_t*, uint32_t, uint8_t* out, uint32_t outLen) override {
+        if (out && outLen > 0) std::memset(out, 0, outLen);
+        return 0;
+    }
+    int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        for (uint32_t i = inCount; i < inCount + outCount && i < ptrs.size(); ++i) {
+            if (ptrs[i] && lens[i] > 0) std::memset(ptrs[i], 0, lens[i]);
+        }
+        uint32_t tidHi = 0x00010000u;
+        uint32_t tidLo = 0x53515658u; // "SQVX" default
+        if (disc && disc->isOpen && disc->gameId.size() >= 4) {
+            tidLo = ((uint32_t)(uint8_t)disc->gameId[0] << 24) |
+                    ((uint32_t)(uint8_t)disc->gameId[1] << 16) |
+                    ((uint32_t)(uint8_t)disc->gameId[2] << 8) |
+                    (uint32_t)(uint8_t)disc->gameId[3];
+        }
+        if ((cmd == 0x20 || cmd == 0x08) && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 8) {
+            uint8_t* o = ptrs[inCount];
+            o[0] = (uint8_t)(tidHi >> 24); o[1] = (uint8_t)(tidHi >> 16); o[2] = (uint8_t)(tidHi >> 8); o[3] = (uint8_t)tidHi;
+            o[4] = (uint8_t)(tidLo >> 24); o[5] = (uint8_t)(tidLo >> 16); o[6] = (uint8_t)(tidLo >> 8); o[7] = (uint8_t)tidLo;
+        } else if (cmd == 0x1D && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 30) { // ES_GetDataDir (30B buffer)
+            char path[64];
+            snprintf(path, sizeof(path), "/title/%08x/%08x/data", tidHi, tidLo);
+            std::strncpy(reinterpret_cast<char*>(ptrs[inCount]), path, lens[inCount] - 1);
+            std::error_code ec;
+            std::filesystem::create_directories(std::string("nand") + path, ec);
+            std::filesystem::create_directories("nand/shared2/sys", ec);
+            std::filesystem::create_directories("nand/tmp", ec);
+        } else if (cmd == 0x12 && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 4) { // ES_GetNumTicketViews
+            uint32_t* o = reinterpret_cast<uint32_t*>(ptrs[inCount]);
+            o[0] = WII_BYTESWAP32(1);
+        } else if (cmd == 0x0B && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 4) { // ES_GetDeviceID
+            uint32_t* o = reinterpret_cast<uint32_t*>(ptrs[inCount]);
+            o[0] = WII_BYTESWAP32(0x04030201u);
+        }
+        return 0;
+    }
 };
 
 class DeviceGenericStub : public IOSDevice {
@@ -135,49 +1524,14 @@ public:
     }
 };
 
-class DeviceSysconfFile : public IOSDevice {
-    std::vector<uint8_t> data;
-    std::unordered_map<int32_t, uint32_t> pos;
-public:
-    DeviceSysconfFile() {
-        // Header SYSCONF minimo valido ("SCv0" + aspect ratio 16:9, lingua inglese, stereo)
-        data.assign(0x4000, 0);
-        data[0] = 'S'; data[1] = 'C'; data[2] = 'v'; data[3] = '0';
-        data[4] = 0; data[5] = 0; // 0 entries nel fallback semplice
-        data[0x3FFC] = 'S'; data[0x3FFD] = 'C'; data[0x3FFE] = 'e'; data[0x3FFF] = 'd';
-    }
-    int32_t Open(const std::string&, uint32_t) override { return 4; }
-    int32_t Close(int32_t fd) override { pos.erase(fd); return 0; }
-    int32_t Read(int32_t fd, uint8_t* dest, uint32_t len) override {
-        uint32_t cur = pos[fd];
-        uint32_t avail = (cur < data.size()) ? (uint32_t)(data.size() - cur) : 0;
-        uint32_t n = (len < avail) ? len : avail;
-        if (dest && n > 0) std::memcpy(dest, data.data() + cur, n);
-        pos[fd] = cur + n;
-        return (int32_t)n;
-    }
-    int32_t Write(int32_t, const uint8_t*, uint32_t len) override { return (int32_t)len; }
-    int32_t Seek(int32_t fd, int32_t offset, int32_t origin) override {
-        int64_t np = (origin == 0) ? offset : (origin == 1) ? ((int64_t)pos[fd] + offset) : ((int64_t)data.size() + offset);
-        if (np < 0) np = 0;
-        if (np > (int64_t)data.size()) np = (int64_t)data.size();
-        pos[fd] = (uint32_t)np;
-        return (int32_t)np;
-    }
-    int32_t IOCtl(int32_t, uint32_t, const uint8_t*, uint32_t, uint8_t* out, uint32_t outLen) override {
-        if (out && outLen >= 8) {
-            // ISFS_IOCTL_GETFILESTATS: len=0x4000, pos=0
-            uint32_t* o = reinterpret_cast<uint32_t*>(out);
-            o[0] = WII_BYTESWAP32((uint32_t)data.size());
-            o[1] = 0;
-        }
-        return 0;
-    }
-    int32_t IOCtlV(int32_t, uint32_t, uint32_t, uint32_t, const std::vector<uint8_t*>&, const std::vector<uint32_t>&) override { return 0; }
-};
-
 class IOSIPCServer {
 private:
+    std::shared_ptr<DeviceDiscInterface> diDevice;
+    std::shared_ptr<DeviceFileSystem> fsDevice;
+    std::shared_ptr<DeviceSysconfFile> sysconfDevice;
+    std::shared_ptr<DeviceSettingFile> settingDevice;
+    std::shared_ptr<DeviceES> esDevice;
+    std::shared_ptr<DeviceUsbBt> usbBtDevice;
     std::unordered_map<std::string, std::shared_ptr<IOSDevice>> devices;
     std::shared_ptr<IOSDevice> fallbackStub;
     std::unordered_map<int32_t, std::shared_ptr<IOSDevice>> openHandles;
@@ -199,28 +1553,89 @@ private:
     }
 
 public:
+    WiiBtPadInput btPadInput[4]{};
+
     IOSIPCServer() {
-        fallbackStub = std::make_shared<DeviceGenericStub>();
-        devices["/dev/di"]            = std::make_shared<DeviceDiscInterface>();
-        devices["/dev/fs"]            = std::make_shared<DeviceFileSystem>();
-        devices["/shared2/sys/SYSCONF"] = std::make_shared<DeviceSysconfFile>();
-        devices["/dev/es"]            = fallbackStub;
-        devices["/dev/stm/immediate"] = fallbackStub;
-        devices["/dev/stm/eventhook"] = fallbackStub;
-        devices["/dev/usb/oh0"]       = fallbackStub;
-        devices["/dev/usb/ven"]       = fallbackStub;
-        devices["/dev/usb/hid"]       = fallbackStub;
-        devices["/dev/net/kd/request"]= fallbackStub;
-        devices["/dev/net/ip/top"]    = fallbackStub;
+        fallbackStub  = std::make_shared<DeviceGenericStub>();
+        diDevice      = std::make_shared<DeviceDiscInterface>();
+        fsDevice      = std::make_shared<DeviceFileSystem>();
+        sysconfDevice = std::make_shared<DeviceSysconfFile>();
+        settingDevice = std::make_shared<DeviceSettingFile>();
+        esDevice      = std::make_shared<DeviceES>();
+        usbBtDevice   = std::make_shared<DeviceUsbBt>();
+
+        devices["/dev/di"]              = diDevice;
+        devices["/dev/fs"]              = fsDevice;
+        devices["/shared2/sys/SYSCONF"] = sysconfDevice;
+        devices["/title/00000001/00000002/data/setting.txt"] = settingDevice;
+        devices["/dev/es"]              = esDevice;
+        devices["/dev/usb/oh1/57e/305"] = usbBtDevice;
+        devices["/dev/usb/oh0/57e/305"] = usbBtDevice;
+        devices["/dev/stm/immediate"]   = fallbackStub;
+        devices["/dev/stm/eventhook"]   = fallbackStub;
+        devices["/dev/usb/oh0"]         = fallbackStub;
+        devices["/dev/usb/ven"]         = fallbackStub;
+        devices["/dev/usb/hid"]         = fallbackStub;
+        devices["/dev/net/kd/request"]  = fallbackStub;
+        devices["/dev/net/ip/top"]      = fallbackStub;
     }
 
-    void ProcessRequest(uint8_t* wiiRam, uint32_t requestPhysicalAddr) {
-        ProcessRequest(wiiRam, 128 * 1024 * 1024, nullptr, 0, requestPhysicalAddr);
+    std::shared_ptr<DeviceUsbBt> GetUsbBt() const { return usbBtDevice; }
+
+    void AttachDisc(DiscImageReader* discReader) {
+        diDevice->disc = discReader;
+        esDevice->disc = discReader;
     }
 
-    void ProcessRequest(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint32_t requestAddr) {
+    void FlushUsbBt(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, std::vector<uint32_t>& outReadyReqs) {
+        if (!usbBtDevice) return;
+        while (!usbBtDevice->hciEventQueue.empty() && !usbBtDevice->pendingIntr.empty()) {
+            auto pkt = std::move(usbBtDevice->hciEventQueue.front());
+            usbBtDevice->hciEventQueue.pop_front();
+            auto preq = usbBtDevice->pendingIntr.front();
+            usbBtDevice->pendingIntr.pop_front();
+            uint8_t* dst = TranslatePtr(mem1, m1Sz, mem2, m2Sz, preq.outGuestAddr, preq.outLen);
+            uint32_t copied = (uint32_t)std::min<size_t>(pkt.size(), preq.outLen);
+            if (dst && copied > 0) std::memcpy(dst, pkt.data(), copied);
+            if (IPCRequest* req = reinterpret_cast<IPCRequest*>(TranslatePtr(mem1, m1Sz, mem2, m2Sz, preq.reqAddr, sizeof(IPCRequest)))) {
+                req->ret = (int32_t)WII_BYTESWAP32(copied);
+                outReadyReqs.push_back(preq.reqAddr);
+                ++usbBtDevice->aclReportsDelivered;
+            }
+        }
+        while (!usbBtDevice->aclInQueue.empty() && !usbBtDevice->pendingAcl.empty()) {
+            auto pkt = std::move(usbBtDevice->aclInQueue.front());
+            usbBtDevice->aclInQueue.pop_front();
+            auto preq = usbBtDevice->pendingAcl.front();
+            usbBtDevice->pendingAcl.pop_front();
+            uint8_t* dst = TranslatePtr(mem1, m1Sz, mem2, m2Sz, preq.outGuestAddr, preq.outLen);
+            uint32_t copied = (uint32_t)std::min<size_t>(pkt.size(), preq.outLen);
+            if (dst && copied > 0) std::memcpy(dst, pkt.data(), copied);
+            if (IPCRequest* req = reinterpret_cast<IPCRequest*>(TranslatePtr(mem1, m1Sz, mem2, m2Sz, preq.reqAddr, sizeof(IPCRequest)))) {
+                req->ret = (int32_t)WII_BYTESWAP32(copied);
+                outReadyReqs.push_back(preq.reqAddr);
+                ++usbBtDevice->aclReportsDelivered;
+            }
+        }
+    }
+
+    void PollUsbBt(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint64_t nowTbTicks, std::vector<uint32_t>& outReadyReqs) {
+        if (!usbBtDevice) return;
+        if (usbBtDevice->aclConnected && usbBtDevice->intrOpen && (nowTbTicks - usbBtDevice->lastHidTick >= 506250ULL)) {
+            usbBtDevice->lastHidTick = nowTbTicks;
+            usbBtDevice->PushPeriodicInputReport(btPadInput[0]);
+        }
+        FlushUsbBt(mem1, m1Sz, mem2, m2Sz, outReadyReqs);
+    }
+
+    bool ProcessRequest(uint8_t* wiiRam, uint32_t requestPhysicalAddr) {
+        return ProcessRequest(wiiRam, 128 * 1024 * 1024, nullptr, 0, requestPhysicalAddr, nullptr);
+    }
+
+    bool ProcessRequest(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint32_t requestAddr,
+                        std::vector<uint32_t>* outExtraCompleted = nullptr) {
         uint8_t* reqBytes = TranslatePtr(mem1, m1Sz, mem2, m2Sz, requestAddr, sizeof(IPCRequest));
-        if (!reqBytes) return;
+        if (!reqBytes) return true;
         IPCRequest* req = reinterpret_cast<IPCRequest*>(reqBytes);
 
         uint32_t cmd = WII_BYTESWAP32(req->cmd);
@@ -233,12 +1648,29 @@ public:
                 uint32_t mode = WII_BYTESWAP32(req->open.mode);
                 std::string path = pathStr ? std::string(pathStr) : "";
                 auto it = devices.find(path);
-                std::shared_ptr<IOSDevice> dev = (it != devices.end()) ? it->second : fallbackStub;
-                int32_t handle = nextFd++;
-                openHandles[handle] = dev;
-                dev->Open(path, mode);
-                req->ret = (int32_t)WII_BYTESWAP32((uint32_t)handle);
-                break;
+                std::shared_ptr<IOSDevice> dev;
+                bool isNandFile = false;
+                if (it != devices.end()) {
+                    dev = it->second;
+                } else if (path.rfind("/title/", 0) == 0 || path.rfind("/shared2/", 0) == 0 ||
+                           path.rfind("/sys/", 0) == 0 || path.rfind("/tmp/", 0) == 0 ||
+                           path.rfind("/meta/", 0) == 0 || path.rfind("/import/", 0) == 0 ||
+                           path.rfind("/ticket/", 0) == 0) {
+                    dev = fsDevice;
+                    isNandFile = true;
+                } else {
+                    dev = fallbackStub;
+                }
+                int32_t openRes = dev->Open(path, mode);
+                if (openRes < 0) {
+                    req->ret = (int32_t)WII_BYTESWAP32((uint32_t)openRes);
+                } else {
+                    int32_t handle = nextFd++;
+                    openHandles[handle] = dev;
+                    if (isNandFile) fsDevice->BindHandle(handle, path);
+                    req->ret = (int32_t)WII_BYTESWAP32((uint32_t)handle);
+                }
+                return true;
             }
             case IOSCommand::Close: {
                 auto it = openHandles.find(fd);
@@ -249,7 +1681,7 @@ public:
                 } else {
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)-1);
                 }
-                break;
+                return true;
             }
             case IOSCommand::Read: {
                 auto it = openHandles.find(fd);
@@ -262,7 +1694,7 @@ public:
                 } else {
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)-1);
                 }
-                break;
+                return true;
             }
             case IOSCommand::Write: {
                 auto it = openHandles.find(fd);
@@ -275,7 +1707,7 @@ public:
                 } else {
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)-1);
                 }
-                break;
+                return true;
             }
             case IOSCommand::Seek: {
                 auto it = openHandles.find(fd);
@@ -287,7 +1719,7 @@ public:
                 } else {
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)-1);
                 }
-                break;
+                return true;
             }
             case IOSCommand::IOCtl: {
                 auto it = openHandles.find(fd);
@@ -304,7 +1736,7 @@ public:
                 } else {
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)-1);
                 }
-                break;
+                return true;
             }
             case IOSCommand::IOCtlV: {
                 auto it = openHandles.find(fd);
@@ -316,15 +1748,57 @@ public:
                     uint32_t tot    = inCnt + outCnt;
                     std::vector<uint8_t*> ptrs;
                     std::vector<uint32_t> lens;
+                    std::vector<uint32_t> addrs;
                     if (tot <= 32) {
                         IOVector* vecs = reinterpret_cast<IOVector*>(TranslatePtr(mem1, m1Sz, mem2, m2Sz, vecPtr, tot * sizeof(IOVector)));
                         if (vecs) {
                             for (uint32_t i = 0; i < tot; ++i) {
                                 uint32_t d = WII_BYTESWAP32(vecs[i].data);
                                 uint32_t l = WII_BYTESWAP32(vecs[i].len);
+                                addrs.push_back(d);
                                 ptrs.push_back(TranslatePtr(mem1, m1Sz, mem2, m2Sz, d, l));
                                 lens.push_back(l);
                             }
+                        }
+                    }
+                    if (it->second == usbBtDevice) {
+                        if (ioctlCode == 2 && inCnt >= 2 && outCnt >= 1 && ptrs.size() >= 3) {
+                            if (usbBtDevice->hciEventQueue.empty()) {
+                                usbBtDevice->pendingIntr.push_back({ requestAddr, addrs[inCnt], lens[inCnt] });
+                                return false;
+                            }
+                            auto pkt = std::move(usbBtDevice->hciEventQueue.front());
+                            usbBtDevice->hciEventQueue.pop_front();
+                            uint32_t copied = (uint32_t)std::min<size_t>(pkt.size(), lens[inCnt]);
+                            if (ptrs[inCnt] && copied > 0) std::memcpy(ptrs[inCnt], pkt.data(), copied);
+                            req->ret = (int32_t)WII_BYTESWAP32(copied);
+                            return true;
+                        }
+                        if (ioctlCode == 1 && inCnt >= 2 && outCnt >= 1 && ptrs.size() >= 3 && ptrs[0]) {
+                            uint8_t ep = ptrs[0][0];
+                            if (ep == 0x82) {
+                                if (usbBtDevice->aclInQueue.empty()) {
+                                    usbBtDevice->pendingAcl.push_back({ requestAddr, addrs[inCnt], lens[inCnt] });
+                                    return false;
+                                }
+                                auto pkt = std::move(usbBtDevice->aclInQueue.front());
+                                usbBtDevice->aclInQueue.pop_front();
+                                uint32_t copied = (uint32_t)std::min<size_t>(pkt.size(), lens[inCnt]);
+                                if (ptrs[inCnt] && copied > 0) std::memcpy(ptrs[inCnt], pkt.data(), copied);
+                                req->ret = (int32_t)WII_BYTESWAP32(copied);
+                                return true;
+                            } else {
+                                usbBtDevice->HandleAclOut(ptrs[inCnt], lens[inCnt], btPadInput[0]);
+                                req->ret = (int32_t)WII_BYTESWAP32(lens[inCnt]);
+                                if (outExtraCompleted) FlushUsbBt(mem1, m1Sz, mem2, m2Sz, *outExtraCompleted);
+                                return true;
+                            }
+                        }
+                        if (ioctlCode == 0 && inCnt >= 6 && outCnt >= 1 && ptrs.size() >= 7) {
+                            usbBtDevice->HandleHciCmd(ptrs[inCnt], lens[inCnt]);
+                            req->ret = (int32_t)WII_BYTESWAP32(lens[inCnt]);
+                            if (outExtraCompleted) FlushUsbBt(mem1, m1Sz, mem2, m2Sz, *outExtraCompleted);
+                            return true;
                         }
                     }
                     int32_t result = it->second->IOCtlV(fd, ioctlCode, inCnt, outCnt, ptrs, lens);
@@ -332,11 +1806,11 @@ public:
                 } else {
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)-1);
                 }
-                break;
+                return true;
             }
             default:
                 req->ret = 0;
-                break;
+                return true;
         }
     }
 };

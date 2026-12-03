@@ -1,0 +1,451 @@
+#pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <deque>
+#include <mutex>
+#include <algorithm>
+#include <iostream>
+#include "wii_types.hpp"
+
+#pragma comment(lib, "bcrypt.lib")
+
+namespace WiiPort {
+
+/// Lettore completo e thread-safe per immagini disco Nintendo Wii (.wbfs e .iso),
+/// con decrittazione AES-128-CBC delle partizioni DATA tramite Windows CNG (bcrypt.dll).
+class DiscImageReader {
+public:
+    static constexpr uint64_t CLUSTER_PHYS_SIZE = 0x8000ULL; // 32 KB fisici
+    static constexpr uint64_t CLUSTER_DATA_SIZE = 0x7C00ULL; // 31 KB payload (dopo 0x400 byte hash H0)
+    static constexpr uint64_t CLUSTER_HASH_SIZE = 0x400ULL;
+    static constexpr size_t   MAX_CACHED_CLUSTERS = 128;     // ~4 MB cache LRU
+
+    bool isOpen = false;
+    bool isWbfs = false;
+    bool isWiiDisc = false;
+    bool isPartitionEncrypted = false;
+    std::string imagePath;
+
+    // Geometria WBFS
+    uint32_t nHdSec = 0;
+    uint64_t hdSecSz = 512;
+    uint64_t wbfsSecSz = 0x200000ULL;
+    std::vector<uint16_t> wlbaTable;
+
+    // Metadati disco e partizione DATA
+    std::string gameId;
+    std::string gameTitle;
+    uint8_t regionByte = 2; // 0=JAP, 1=USA, 2=EUR, 4=KOR
+    uint64_t dataPartOffset = 0;      // offset della partizione nel disco virtuale
+    uint64_t dataPartDataOffset = 0;  // offset dei cluster dati nella partizione (tipicamente 0x20000)
+    uint64_t dataPartDataSize = 0;
+    uint8_t titleKey[16] = {};
+
+    // Header boot, BI2, DOL, FST
+    uint32_t dolOffsetInPart = 0;
+    uint32_t fstOffsetInPart = 0;
+    uint32_t fstSize = 0;
+    std::vector<uint8_t> bootAndBi2; // 0x2440 byte
+    std::vector<uint8_t> fstData;
+
+private:
+    HANDLE fileHandle = INVALID_HANDLE_VALUE;
+    BCRYPT_ALG_HANDLE aesAlg = nullptr;
+    BCRYPT_KEY_HANDLE aesKey = nullptr;
+    mutable std::mutex ioMutex;
+
+    // Cache cluster decifrati (indice cluster -> 0x7C00 byte)
+    mutable std::unordered_map<uint64_t, std::vector<uint8_t>> clusterCache;
+    mutable std::deque<uint64_t> clusterLru;
+
+    static inline uint32_t ReadBE32(const uint8_t* p) {
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    }
+
+    static inline uint16_t ReadBE16(const uint8_t* p) {
+        return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+    }
+
+    bool RawFileRead(uint64_t offset, void* dst, uint32_t size) const {
+        if (fileHandle == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)offset;
+        if (!SetFilePointerEx(fileHandle, li, nullptr, FILE_BEGIN)) return false;
+
+        uint8_t* out = reinterpret_cast<uint8_t*>(dst);
+        uint32_t totalRead = 0;
+        while (totalRead < size) {
+            DWORD chunk = (size - totalRead > 0x10000000u) ? 0x10000000u : (DWORD)(size - totalRead);
+            DWORD got = 0;
+            if (!::ReadFile(fileHandle, out + totalRead, chunk, &got, nullptr) || got == 0) {
+                return false;
+            }
+            totalRead += (uint32_t)got;
+        }
+        return true;
+    }
+
+    static bool AesCbcDecryptOneShot(const uint8_t key[16], const uint8_t ivIn[16], const uint8_t* src, uint8_t* dst, uint32_t len) {
+        BCRYPT_ALG_HANDLE hAlg = nullptr;
+        BCRYPT_KEY_HANDLE hKey = nullptr;
+        if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, nullptr, 0) != 0) return false;
+        bool ok = false;
+        const wchar_t mode[] = BCRYPT_CHAIN_MODE_CBC;
+        if (BCryptSetProperty(hAlg, BCRYPT_CHAINING_MODE, (PUCHAR)mode, sizeof(mode), 0) == 0 &&
+            BCryptGenerateSymmetricKey(hAlg, &hKey, nullptr, 0, const_cast<PUCHAR>(key), 16, 0) == 0) {
+            uint8_t iv[16];
+            std::memcpy(iv, ivIn, 16);
+            ULONG outLen = 0;
+            ok = (BCryptDecrypt(hKey, const_cast<PUCHAR>(src), len, nullptr, iv, 16, dst, len, &outLen, 0) == 0);
+            BCryptDestroyKey(hKey);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return ok;
+    }
+
+    bool InitPersistentAesKey(const uint8_t key[16]) {
+        if (aesKey) { BCryptDestroyKey(aesKey); aesKey = nullptr; }
+        if (aesAlg) { BCryptCloseAlgorithmProvider(aesAlg, 0); aesAlg = nullptr; }
+        if (BCryptOpenAlgorithmProvider(&aesAlg, BCRYPT_AES_ALGORITHM, nullptr, 0) != 0) return false;
+        const wchar_t mode[] = BCRYPT_CHAIN_MODE_CBC;
+        if (BCryptSetProperty(aesAlg, BCRYPT_CHAINING_MODE, (PUCHAR)mode, sizeof(mode), 0) != 0) return false;
+        if (BCryptGenerateSymmetricKey(aesAlg, &aesKey, nullptr, 0, const_cast<PUCHAR>(key), 16, 0) != 0) return false;
+        return true;
+    }
+
+    bool ReadDiscInternal(uint64_t discOffset, void* dst, uint32_t size) const {
+        if (!isWbfs) {
+            return RawFileRead(discOffset, dst, size);
+        }
+        uint8_t* out = reinterpret_cast<uint8_t*>(dst);
+        uint32_t done = 0;
+        while (done < size) {
+            uint64_t cur = discOffset + done;
+            uint64_t secIdx = cur / wbfsSecSz;
+            uint64_t secOff = cur % wbfsSecSz;
+            uint32_t chunk = (uint32_t)std::min<uint64_t>((uint64_t)(size - done), wbfsSecSz - secOff);
+            if (secIdx >= wlbaTable.size() || wlbaTable[(size_t)secIdx] == 0) {
+                std::memset(out + done, 0, chunk);
+            } else {
+                uint64_t physOff = (uint64_t)wlbaTable[(size_t)secIdx] * wbfsSecSz + secOff;
+                if (!RawFileRead(physOff, out + done, chunk)) {
+                    std::memset(out + done, 0, chunk);
+                }
+            }
+            done += chunk;
+        }
+        return true;
+    }
+
+    const std::vector<uint8_t>* GetDecryptedClusterLocked(uint64_t clusterIdx) const {
+        auto it = clusterCache.find(clusterIdx);
+        if (it != clusterCache.end()) {
+            return &it->second;
+        }
+
+        std::vector<uint8_t> raw(CLUSTER_PHYS_SIZE, 0);
+        uint64_t physClusterOff = dataPartOffset + dataPartDataOffset + clusterIdx * CLUSTER_PHYS_SIZE;
+        if (!ReadDiscInternal(physClusterOff, raw.data(), (uint32_t)CLUSTER_PHYS_SIZE)) {
+            return nullptr;
+        }
+
+        std::vector<uint8_t> dec(CLUSTER_DATA_SIZE, 0);
+        if (isPartitionEncrypted && aesKey) {
+            uint8_t iv[16];
+            std::memcpy(iv, raw.data() + 0x3D0, 16);
+            ULONG outLen = 0;
+            if (BCryptDecrypt(aesKey, raw.data() + CLUSTER_HASH_SIZE, (ULONG)CLUSTER_DATA_SIZE,
+                              nullptr, iv, 16, dec.data(), (ULONG)CLUSTER_DATA_SIZE, &outLen, 0) != 0) {
+                return nullptr;
+            }
+        } else {
+            std::memcpy(dec.data(), raw.data() + CLUSTER_HASH_SIZE, (size_t)CLUSTER_DATA_SIZE);
+        }
+
+        if (clusterCache.size() >= MAX_CACHED_CLUSTERS && !clusterLru.empty()) {
+            uint64_t evict = clusterLru.front();
+            clusterLru.pop_front();
+            clusterCache.erase(evict);
+        }
+        clusterLru.push_back(clusterIdx);
+        auto [insIt, _] = clusterCache.emplace(clusterIdx, std::move(dec));
+        return &insIt->second;
+    }
+
+public:
+    DiscImageReader() = default;
+    ~DiscImageReader() { Close(); }
+
+    static bool IsDiscImage(const std::string& path) {
+        std::string low = path;
+        std::transform(low.begin(), low.end(), low.begin(), ::tolower);
+        if (low.size() >= 5 && low.substr(low.size() - 5) == ".wbfs") return true;
+        if (low.size() >= 4 && low.substr(low.size() - 4) == ".iso")  return true;
+
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        uint8_t hdr[0x24] = {};
+        DWORD got = 0;
+        BOOL ok = ::ReadFile(h, hdr, sizeof(hdr), &got, nullptr);
+        CloseHandle(h);
+        if (!ok || got < 0x20) return false;
+        if (std::memcmp(hdr, "WBFS", 4) == 0) return true;
+        if (ReadBE32(hdr + 0x18) == 0x5D1C9EA3u || ReadBE32(hdr + 0x1C) == 0xC2339F3Du) return true;
+        return false;
+    }
+
+    void Close() {
+        std::lock_guard<std::mutex> lock(ioMutex);
+        isOpen = false;
+        isWbfs = false;
+        isWiiDisc = false;
+        isPartitionEncrypted = false;
+        wlbaTable.clear();
+        clusterCache.clear();
+        clusterLru.clear();
+        bootAndBi2.clear();
+        fstData.clear();
+        if (aesKey) { BCryptDestroyKey(aesKey); aesKey = nullptr; }
+        if (aesAlg) { BCryptCloseAlgorithmProvider(aesAlg, 0); aesAlg = nullptr; }
+        if (fileHandle != INVALID_HANDLE_VALUE) { CloseHandle(fileHandle); fileHandle = INVALID_HANDLE_VALUE; }
+    }
+
+    bool Open(const std::string& path) {
+        Close();
+        std::lock_guard<std::mutex> lock(ioMutex);
+
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            std::cerr << "[DISC] Impossibile aprire immagine disco: " << path << "\n";
+            return false;
+        }
+        fileHandle = h;
+        imagePath = path;
+
+        uint8_t hdr[512] = {};
+        if (!RawFileRead(0, hdr, 512)) {
+            Close();
+            return false;
+        }
+
+        if (std::memcmp(hdr, "WBFS", 4) == 0) {
+            isWbfs = true;
+            nHdSec = ReadBE32(hdr + 4);
+            hdSecSz = 1ULL << hdr[8];
+            wbfsSecSz = 1ULL << hdr[9];
+            if (hdSecSz < 512 || wbfsSecSz < 0x8000ULL) { Close(); return false; }
+
+            // Slot 0 attivo: cerchiamo il primo slot != 0 nella disc table a 0x0C
+            int activeSlot = -1;
+            for (int i = 0; i < 500 && (12 + i) < 512; ++i) {
+                if (hdr[12 + i] != 0) { activeSlot = i; break; }
+            }
+            if (activeSlot < 0) { Close(); return false; }
+
+            // Numero di settori WBFS per disco DL Wii (~8.7 GB = 143432*2 settori da 32KB)
+            uint64_t nWbfsPerDisc = (143432ULL * 2ULL * 0x8000ULL) / wbfsSecSz;
+            if (nWbfsPerDisc < 2300) nWbfsPerDisc = 4608;
+            uint64_t discInfoSize = ((0x100ULL + nWbfsPerDisc * 2ULL + hdSecSz - 1ULL) / hdSecSz) * hdSecSz;
+            uint64_t slotOffset = hdSecSz + (uint64_t)activeSlot * discInfoSize;
+
+            std::vector<uint8_t> slotBuf(0x100 + nWbfsPerDisc * 2ULL, 0);
+            if (!RawFileRead(slotOffset, slotBuf.data(), (uint32_t)slotBuf.size())) {
+                // Fallback su file più piccoli (es. header SL corto)
+                slotBuf.assign(0x100 + 4608 * 2, 0);
+                if (!RawFileRead(slotOffset, slotBuf.data(), (uint32_t)slotBuf.size())) { Close(); return false; }
+            }
+
+            wlbaTable.resize((slotBuf.size() - 0x100) / 2);
+            for (size_t i = 0; i < wlbaTable.size(); ++i) {
+                wlbaTable[i] = ReadBE16(slotBuf.data() + 0x100 + i * 2);
+            }
+        } else {
+            isWbfs = false;
+        }
+
+        // Lettura disc header (virtual offset 0)
+        uint8_t discHdr[0x100] = {};
+        if (!ReadDiscInternal(0, discHdr, sizeof(discHdr))) { Close(); return false; }
+
+        gameId = std::string(reinterpret_cast<const char*>(discHdr), 6);
+        const char* titlePtr = reinterpret_cast<const char*>(discHdr + 0x20);
+        gameTitle = std::string(titlePtr, strnlen(titlePtr, 64));
+        regionByte = (uint8_t)((gameId.size() >= 4 && gameId[3] == 'E') ? 1 : (gameId.size() >= 4 && gameId[3] == 'J') ? 0 : (gameId.size() >= 4 && gameId[3] == 'K') ? 4 : 2);
+
+        uint32_t wiiMagic = ReadBE32(discHdr + 0x18);
+        uint32_t gcMagic  = ReadBE32(discHdr + 0x1C);
+        isWiiDisc = (wiiMagic == 0x5D1C9EA3u);
+
+        if (!isWiiDisc && gcMagic != 0xC2339F3Du) {
+            std::cerr << "[DISC] Magic disco non riconosciuto (" << gameId << ").\n";
+            Close();
+            return false;
+        }
+
+        if (isWiiDisc) {
+            // Cerca la partizione DATA (tipo 0) nella partition table @ 0x40000
+            uint8_t ptbl[32] = {};
+            if (!ReadDiscInternal(0x40000ULL, ptbl, sizeof(ptbl))) { Close(); return false; }
+            bool foundDataPart = false;
+            for (int t = 0; t < 4 && !foundDataPart; ++t) {
+                uint32_t cnt = ReadBE32(ptbl + t * 8);
+                uint32_t tblOff4 = ReadBE32(ptbl + t * 8 + 4);
+                if (cnt > 0 && cnt < 64 && tblOff4 > 0) {
+                    std::vector<uint8_t> entries(cnt * 8);
+                    if (ReadDiscInternal((uint64_t)tblOff4 << 2, entries.data(), (uint32_t)entries.size())) {
+                        for (uint32_t j = 0; j < cnt; ++j) {
+                            uint32_t pOff4 = ReadBE32(entries.data() + j * 8);
+                            uint32_t pType = ReadBE32(entries.data() + j * 8 + 4);
+                            if (pType == 0) {
+                                dataPartOffset = (uint64_t)pOff4 << 2;
+                                foundDataPart = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!foundDataPart) { Close(); return false; }
+
+            // Ticket & TMD offsets all'inizio della partizione
+            uint8_t tik[0x2C0] = {};
+            if (!ReadDiscInternal(dataPartOffset, tik, sizeof(tik))) { Close(); return false; }
+            dataPartDataOffset = (uint64_t)ReadBE32(tik + 0x2B8) << 2;
+            dataPartDataSize   = (uint64_t)ReadBE32(tik + 0x2BC) << 2;
+
+            static const uint8_t kWiiCommonKey[16]   = { 0xEB,0xE4,0x2A,0x22,0x5E,0x85,0x93,0xE4,0x48,0xD9,0xC5,0x45,0x73,0x81,0xAA,0xF7 };
+            static const uint8_t kKoreanCommonKey[16]= { 0x63,0xB8,0x2B,0xB4,0xF4,0x61,0x4E,0x2E,0x13,0xF2,0xFE,0xFB,0xBA,0x4C,0x9B,0x7E };
+            const uint8_t* commonKey = (tik[0x1F1] == 1) ? kKoreanCommonKey : kWiiCommonKey;
+
+            uint8_t iv[16] = {};
+            std::memcpy(iv, tik + 0x1DC, 8);
+            if (!AesCbcDecryptOneShot(commonKey, iv, tik + 0x1BF, titleKey, 16)) { Close(); return false; }
+
+            // Verifica se il cluster 0 e' cifrato o in chiaro (scrubbed/unencrypted)
+            uint8_t cl0[CLUSTER_PHYS_SIZE] = {};
+            if (!ReadDiscInternal(dataPartOffset + dataPartDataOffset, cl0, (uint32_t)CLUSTER_PHYS_SIZE)) { Close(); return false; }
+            if (ReadBE32(cl0 + CLUSTER_HASH_SIZE + 0x18) == 0x5D1C9EA3u) {
+                isPartitionEncrypted = false;
+            } else {
+                isPartitionEncrypted = true;
+                if (!InitPersistentAesKey(titleKey)) { Close(); return false; }
+            }
+        } else {
+            // GameCube ISO: non cifrato, nessun offset partizione
+            isPartitionEncrypted = false;
+            dataPartOffset = 0;
+            dataPartDataOffset = 0;
+            dataPartDataSize = 1459978240ULL;
+        }
+
+        // Leggi boot.bin + bi2.bin (0x2440 byte) dalla partizione decifrata
+        bootAndBi2.resize(0x2440);
+        isOpen = true;
+        // Bypassiamo il lock esterno usando lettura cluster/diretta interna
+        auto ReadPartInternal = [&](uint64_t relOff, uint8_t* dst, uint32_t sz) -> bool {
+            uint32_t done = 0;
+            while (done < sz) {
+                if (!isWiiDisc) {
+                    if (!ReadDiscInternal(relOff + done, dst + done, sz - done)) return false;
+                    done = sz;
+                    break;
+                }
+                uint64_t cur = relOff + done;
+                uint64_t blk = cur / CLUSTER_DATA_SIZE;
+                uint64_t boff = cur % CLUSTER_DATA_SIZE;
+                uint32_t chunk = (uint32_t)std::min<uint64_t>((uint64_t)(sz - done), CLUSTER_DATA_SIZE - boff);
+                const auto* cl = GetDecryptedClusterLocked(blk);
+                if (!cl) return false;
+                std::memcpy(dst + done, cl->data() + boff, chunk);
+                done += chunk;
+            }
+            return true;
+        };
+
+        if (!ReadPartInternal(0, bootAndBi2.data(), 0x2440)) { Close(); return false; }
+        if (isWiiDisc && ReadBE32(bootAndBi2.data() + 0x18) != 0x5D1C9EA3u) {
+            std::cerr << "[DISC] Decrittazione partizione Wii fallita (magic invalido).\n";
+            Close();
+            return false;
+        }
+
+        uint32_t shift = isWiiDisc ? 2u : 0u;
+        dolOffsetInPart = ReadBE32(bootAndBi2.data() + 0x420) << shift;
+        fstOffsetInPart = ReadBE32(bootAndBi2.data() + 0x424) << shift;
+        fstSize         = ReadBE32(bootAndBi2.data() + 0x428) << shift;
+
+        if (fstOffsetInPart > 0 && fstSize > 0 && fstSize <= 16 * 1024 * 1024) {
+            fstData.resize(fstSize);
+            if (!ReadPartInternal(fstOffsetInPart, fstData.data(), fstSize)) {
+                fstData.clear();
+            }
+        }
+
+        std::cout << "[DISC] Montato disco " << (isWbfs ? "WBFS" : "ISO") << ": " << gameId
+                  << " '" << gameTitle << "' (DOL @ 0x" << std::hex << dolOffsetInPart
+                  << ", FST @ 0x" << fstOffsetInPart << ", sz 0x" << fstSize << std::dec << ")\n";
+        return true;
+    }
+
+    bool ReadDisc(uint64_t discOffset, void* dst, uint32_t size) const {
+        std::lock_guard<std::mutex> lock(ioMutex);
+        if (!isOpen) return false;
+        return ReadDiscInternal(discOffset, dst, size);
+    }
+
+    /// Legge byte decifrati dalla partizione DATA partendo da `relOffset` (usato da /dev/di e DVDRead).
+    bool ReadPartition(uint64_t relOffset, void* dst, uint32_t size) const {
+        std::lock_guard<std::mutex> lock(ioMutex);
+        if (!isOpen) return false;
+        if (!isWiiDisc) {
+            return ReadDiscInternal(relOffset, dst, size);
+        }
+        uint8_t* out = reinterpret_cast<uint8_t*>(dst);
+        uint32_t done = 0;
+        while (done < size) {
+            uint64_t cur = relOffset + done;
+            uint64_t blk = cur / CLUSTER_DATA_SIZE;
+            uint64_t boff = cur % CLUSTER_DATA_SIZE;
+            uint32_t chunk = (uint32_t)std::min<uint64_t>((uint64_t)(size - done), CLUSTER_DATA_SIZE - boff);
+            const auto* cl = GetDecryptedClusterLocked(blk);
+            if (!cl) {
+                std::memset(out + done, 0, size - done);
+                return false;
+            }
+            std::memcpy(out + done, cl->data() + boff, chunk);
+            done += chunk;
+        }
+        return true;
+    }
+
+    bool ExtractMainDol(std::vector<uint8_t>& outDol) const {
+        if (!isOpen || dolOffsetInPart == 0) return false;
+        uint8_t hdr[0x100] = {};
+        if (!ReadPartition(dolOffsetInPart, hdr, sizeof(hdr))) return false;
+        uint32_t maxEnd = 0x100;
+        for (int i = 0; i < 18; ++i) {
+            uint32_t off = ReadBE32(hdr + i * 4);
+            uint32_t sz  = ReadBE32(hdr + 144 + i * 4);
+            if (sz > 0 && off >= 0x100 && off + sz > maxEnd) {
+                maxEnd = off + sz;
+            }
+        }
+        if (maxEnd <= 0x100 || maxEnd > 64 * 1024 * 1024) return false;
+        outDol.resize(maxEnd);
+        std::memcpy(outDol.data(), hdr, 0x100);
+        if (maxEnd > 0x100) {
+            return ReadPartition(dolOffsetInPart + 0x100, outDol.data() + 0x100, maxEnd - 0x100);
+        }
+        return true;
+    }
+};
+
+} // namespace WiiPort

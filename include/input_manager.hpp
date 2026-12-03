@@ -35,16 +35,38 @@ struct VirtualWiimoteState {
 
     // Dati accelerometro / inclinazione (G-Sensor)
     float accelX = 0.0f;
-    float accelY = 1.0f; // 1G verso il basso a riposo
-    float accelZ = 0.0f;
+    float accelY = 0.0f;
+    float accelZ = 1.0f; // +1G (0x99) verticale in piano a riposo (asse Z Wiimote)
 };
 
 class InputManager {
 public:
     VirtualWiimoteState controllerState[4];
 
-    // Aggiorna lo stato combinando Controller Xbox (XInput) e Mouse di Windows
+    bool msgKeys[256]{};
+    bool msgMouseL = false;
+    bool msgMouseR = false;
+    bool msgMouseM = false;
+
+    // Aggiorna lo stato combinando Controller Xbox (XInput), Tastiera e Mouse di Windows
     void Poll(HWND hwnd) {
+        auto& st = controllerState[0];
+        st.btnA = false;
+        st.btnB = false;
+        st.btn1 = false;
+        st.btn2 = false;
+        st.btnPlus = false;
+        st.btnMinus = false;
+        st.btnHome = false;
+        st.dpadUp = false;
+        st.dpadDown = false;
+        st.dpadLeft = false;
+        st.dpadRight = false;
+        st.nunchukStickX = 0.0f;
+        st.nunchukStickY = 0.0f;
+        st.btnC = false;
+        st.btnZ = false;
+
         // 1. Controller 0 (Giocatore 1) via XInput
         XINPUT_STATE xstate;
         ZeroMemory(&xstate, sizeof(XINPUT_STATE));
@@ -52,58 +74,109 @@ public:
         if (XInputGetState(0, &xstate) == ERROR_SUCCESS) {
             WORD buttons = xstate.Gamepad.wButtons;
 
-            controllerState[0].btnA     = (buttons & XINPUT_GAMEPAD_A) != 0;
-            controllerState[0].btnB     = (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0 || (xstate.Gamepad.bRightTrigger > 30);
-            controllerState[0].btn1     = (buttons & XINPUT_GAMEPAD_X) != 0;
-            controllerState[0].btn2     = (buttons & XINPUT_GAMEPAD_Y) != 0;
-            controllerState[0].btnPlus  = (buttons & XINPUT_GAMEPAD_START) != 0;
-            controllerState[0].btnMinus = (buttons & XINPUT_GAMEPAD_BACK) != 0;
+            st.btnA      = (buttons & XINPUT_GAMEPAD_A) != 0;
+            st.btnB      = (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0 || (buttons & XINPUT_GAMEPAD_B) != 0 || (xstate.Gamepad.bRightTrigger > 30);
+            st.btn1      = (buttons & XINPUT_GAMEPAD_X) != 0;
+            st.btn2      = (buttons & XINPUT_GAMEPAD_Y) != 0;
+            st.btnPlus   = (buttons & XINPUT_GAMEPAD_START) != 0;
+            st.btnMinus  = (buttons & XINPUT_GAMEPAD_BACK) != 0;
+            st.btnHome   = ((buttons & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) == (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER));
 
-            controllerState[0].dpadUp   = (buttons & XINPUT_GAMEPAD_DPAD_UP) != 0;
-            controllerState[0].dpadDown = (buttons & XINPUT_GAMEPAD_DPAD_DOWN) != 0;
-            controllerState[0].dpadLeft = (buttons & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
-            controllerState[0].dpadRight= (buttons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0;
+            st.dpadUp    = (buttons & XINPUT_GAMEPAD_DPAD_UP) != 0;
+            st.dpadDown  = (buttons & XINPUT_GAMEPAD_DPAD_DOWN) != 0;
+            st.dpadLeft  = (buttons & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
+            st.dpadRight = (buttons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0;
 
-            // Stick sinistro -> Nunchuk Stick
-            float lx = xstate.Gamepad.sThumbLX;
-            float ly = xstate.Gamepad.sThumbLY;
-            controllerState[0].nunchukStickX = (lx >= 0 ? lx / 32767.0f : lx / 32768.0f);
-            controllerState[0].nunchukStickY = (ly >= 0 ? ly / 32767.0f : ly / 32768.0f);
+            // Stick sinistro -> Nunchuk Stick (con deadzone 12%)
+            float lx = (xstate.Gamepad.sThumbLX >= 0) ? (xstate.Gamepad.sThumbLX / 32767.0f) : (xstate.Gamepad.sThumbLX / 32768.0f);
+            float ly = (xstate.Gamepad.sThumbLY >= 0) ? (xstate.Gamepad.sThumbLY / 32767.0f) : (xstate.Gamepad.sThumbLY / 32768.0f);
+            if (fabs(lx) > 0.12f) st.nunchukStickX = lx;
+            if (fabs(ly) > 0.12f) st.nunchukStickY = ly;
 
-            controllerState[0].btnC = (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
-            controllerState[0].btnZ = (xstate.Gamepad.bLeftTrigger > 30);
+            st.btnC = (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+            st.btnZ = (xstate.Gamepad.bLeftTrigger > 30);
 
             // Stick destro -> Simulazione puntatore IR con gamepad
             float rx = (float)xstate.Gamepad.sThumbRX / 32768.0f;
             float ry = (float)xstate.Gamepad.sThumbRY / 32768.0f;
             if (fabs(rx) > 0.2f || fabs(ry) > 0.2f) {
-                controllerState[0].irX += rx * 0.02f;
-                controllerState[0].irY -= ry * 0.02f; // Inversione asse Y
+                st.irX += rx * 0.02f;
+                st.irY -= ry * 0.02f;
             }
         }
 
-        // 2. Mouse di Windows per il puntamento di precisione IR
+        // 2. Tastiera (quando la finestra ha il focus o tramite messaggi finestra)
+        const bool hasFocus = (hwnd == nullptr) || (GetForegroundWindow() == hwnd);
+        auto keyDown = [&](int vk) -> bool {
+            if (vk >= 0 && vk < 256 && msgKeys[vk]) return true;
+            return hasFocus && ((GetAsyncKeyState(vk) & 0x8000) != 0);
+        };
+
+        if (keyDown(VK_RETURN) || keyDown(VK_SPACE) || keyDown('K')) st.btnA = true;
+        if (keyDown(VK_BACK) || keyDown(VK_RSHIFT) || keyDown('L') || keyDown('B')) st.btnB = true;
+        if (keyDown('Q') || keyDown('U') || keyDown('1')) st.btn1 = true;
+        if (keyDown('E') || keyDown('I') || keyDown('2')) st.btn2 = true;
+        if (keyDown('P') || keyDown('M') || keyDown(VK_F1)) st.btnPlus = true;
+        if (keyDown(VK_TAB)) st.btnMinus = true;
+        if (keyDown(VK_ESCAPE) || keyDown('H')) st.btnHome = true;
+
+        if (keyDown(VK_UP))    st.dpadUp = true;
+        if (keyDown(VK_DOWN))  st.dpadDown = true;
+        if (keyDown(VK_LEFT))  st.dpadLeft = true;
+        if (keyDown(VK_RIGHT)) st.dpadRight = true;
+
+        if (keyDown('A')) st.nunchukStickX = -1.0f;
+        if (keyDown('D')) st.nunchukStickX =  1.0f;
+        if (keyDown('W')) st.nunchukStickY =  1.0f;
+        if (keyDown('S')) st.nunchukStickY = -1.0f;
+
+        if (keyDown(VK_LSHIFT) || keyDown('C')) st.btnC = true;
+        if (keyDown(VK_CONTROL) || keyDown('Z')) st.btnZ = true;
+
+        // 3. Mouse di Windows per il puntamento di precisione IR (solo se mosso/cliccato) + Click A/B
+        static LONG prevMouseX = LONG_MIN, prevMouseY = LONG_MIN;
         POINT mousePos;
-        if (GetCursorPos(&mousePos) && ScreenToClient(hwnd, &mousePos)) {
+        bool mouseInside = false;
+        if (hwnd && GetCursorPos(&mousePos) && ScreenToClient(hwnd, &mousePos)) {
             RECT rect;
             GetClientRect(hwnd, &rect);
             if (rect.right > 0 && rect.bottom > 0) {
                 float mx = (float)mousePos.x / (float)rect.right;
                 float my = (float)mousePos.y / (float)rect.bottom;
 
-                // Se il mouse è all'interno della finestra di gioco, sovrascrive il puntatore IR
                 if (mx >= 0.0f && mx <= 1.0f && my >= 0.0f && my <= 1.0f) {
-                    controllerState[0].irX = mx;
-                    controllerState[0].irY = my;
+                    mouseInside = true;
+                    if (prevMouseX == LONG_MIN) {
+                        prevMouseX = mousePos.x;
+                        prevMouseY = mousePos.y;
+                    } else if (mousePos.x != prevMouseX || mousePos.y != prevMouseY ||
+                               msgMouseL || msgMouseR) {
+                        prevMouseX = mousePos.x;
+                        prevMouseY = mousePos.y;
+                        st.irX = mx;
+                        st.irY = my;
+                    }
+                } else {
+                    prevMouseX = mousePos.x;
+                    prevMouseY = mousePos.y;
                 }
             }
         }
+        if (msgMouseL || (hasFocus && mouseInside && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) st.btnA = true;
+        if (msgMouseR || (hasFocus && mouseInside && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0)) st.btnB = true;
+        if (msgMouseM || (hasFocus && mouseInside && (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0)) st.btnPlus = true;
+        if (hasFocus && mouseInside && (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0) st.btnZ = true;
+        if (hasFocus && mouseInside && (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0) st.btnC = true;
 
-        // Clamp del puntatore su schermo [0.0f, 1.0f]
-        if (controllerState[0].irX < 0.0f) controllerState[0].irX = 0.0f;
-        if (controllerState[0].irX > 1.0f) controllerState[0].irX = 1.0f;
-        if (controllerState[0].irY < 0.0f) controllerState[0].irY = 0.0f;
-        if (controllerState[0].irY > 1.0f) controllerState[0].irY = 1.0f;
+        // Clamp del puntatore su schermo [0.0f, 1.0f] e stick
+        if (st.nunchukStickX < -1.0f) st.nunchukStickX = -1.0f;
+        if (st.nunchukStickX >  1.0f) st.nunchukStickX =  1.0f;
+        if (st.nunchukStickY < -1.0f) st.nunchukStickY = -1.0f;
+        if (st.nunchukStickY >  1.0f) st.nunchukStickY =  1.0f;
+        if (st.irX < 0.0f) st.irX = 0.0f;
+        if (st.irX > 1.0f) st.irX = 1.0f;
+        if (st.irY < 0.0f) st.irY = 0.0f;
+        if (st.irY > 1.0f) st.irY = 1.0f;
     }
 };
 

@@ -10,10 +10,15 @@ include_directories(include)
 add_executable(wiirecomp
     src/recompiler/main.cpp
 )
+target_link_libraries(wiirecomp PRIVATE bcrypt)
+if(MSVC)
+    target_compile_options(wiirecomp PRIVATE /MP)
+endif()
 
 # 2. Libreria Runtime Nativo Windows
 add_library(WiiNativeRuntime INTERFACE)
 target_include_directories(WiiNativeRuntime INTERFACE include)
+target_link_libraries(WiiNativeRuntime INTERFACE bcrypt)
 
 # 3. Target del Gioco Finale Nativo (Windows Win32 / DirectX 12)
 # Quando 'recompiled_game.cpp' viene generato da wiirecomp, questo target produce Game_Native.exe
@@ -23,6 +28,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
         recompiled_game.cpp
     )
 
+    if(MSVC)
+        target_compile_options(Game_Native PRIVATE /bigobj /MP)
+    endif()
+
     target_link_libraries(Game_Native PRIVATE 
         WiiNativeRuntime 
         d3d12 
@@ -30,6 +39,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
         d3dcompiler 
         xaudio2 
         xinput
+        bcrypt
     )
 endif()
 

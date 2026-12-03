@@ -3,8 +3,11 @@
 #include <vector>
 #include <fstream>
 #include <cstdint>
+#include <cstring>
+#include <algorithm>
 #include <iostream>
 #include "wii_types.hpp"
+#include "wbfs_reader.hpp"
 
 namespace WiiPort {
 
@@ -39,29 +42,48 @@ public:
     std::vector<DolSection> sections;
 
     bool Load(const std::string& filePath) {
-        std::ifstream file(filePath, std::ios::binary);
+        if (DiscImageReader::IsDiscImage(filePath)) {
+            DiscImageReader disc;
+            if (!disc.Open(filePath)) {
+                std::cerr << "[DOL] Errore: impossibile aprire l'immagine disco " << filePath << std::endl;
+                return false;
+            }
+            std::vector<uint8_t> dolBytes;
+            if (!disc.ExtractMainDol(dolBytes)) {
+                std::cerr << "[DOL] Errore: impossibile estrarre main.dol da " << filePath << std::endl;
+                return false;
+            }
+            return LoadFromMemory(dolBytes.data(), dolBytes.size(), filePath + " [main.dol]");
+        }
+
+        std::ifstream file(filePath, std::ios::binary | std::ios::ate);
         if (!file.is_open()) {
             std::cerr << "[DOL] Errore: impossibile aprire il file " << filePath << std::endl;
             return false;
         }
+        size_t fileSize = (size_t)file.tellg();
+        file.seekg(0, std::ios::beg);
+        std::vector<uint8_t> bytes(fileSize);
+        if (fileSize > 0) {
+            file.read(reinterpret_cast<char*>(bytes.data()), fileSize);
+        }
+        return LoadFromMemory(bytes.data(), fileSize, filePath);
+    }
 
-        DolHeaderRaw rawHeader;
-        file.read(reinterpret_cast<char*>(&rawHeader), sizeof(DolHeaderRaw));
-        if (file.gcount() != sizeof(DolHeaderRaw)) {
+    bool LoadFromMemory(const uint8_t* rawBytes, size_t fileSize, const std::string& filePath = "<memory>") {
+        if (!rawBytes || fileSize < sizeof(DolHeaderRaw)) {
             std::cerr << "[DOL] Errore: header corrotto o incompleto.\n";
             return false;
         }
 
         // Rifiuta esplicitamente file eseguibili Windows (MZ / PE)
-        const uint8_t* rawBytes = reinterpret_cast<const uint8_t*>(&rawHeader);
         if (rawBytes[0] == 'M' && rawBytes[1] == 'Z') {
             std::cerr << "[DOL] Errore: il file selezionato e' un eseguibile Windows (.exe), non un file .dol per GameCube/Wii!\n";
             return false;
         }
 
-        file.seekg(0, std::ios::end);
-        size_t fileSize = (size_t)file.tellg();
-        file.seekg(sizeof(DolHeaderRaw), std::ios::beg);
+        DolHeaderRaw rawHeader;
+        std::memcpy(&rawHeader, rawBytes, sizeof(DolHeaderRaw));
 
         entryPoint = WII_BYTESWAP32(rawHeader.entryPoint);
         bssAddress = WII_BYTESWAP32(rawHeader.bssAddress);
@@ -77,44 +99,29 @@ public:
 
         sections.clear();
 
-        // 7 sezioni di codice (.text0 - .text6)
+        // 7 sezioni di codice (.text0 - .text6) e 11 di dati (.data0 - .data10)
+        auto AddSection = [&](uint32_t offset, uint32_t addr, uint32_t size, bool isText) {
+            if (offset >= 0x100 && size > 0 && (uint64_t)offset + size <= fileSize) {
+                DolSection sec;
+                sec.offset = offset;
+                sec.address = addr;
+                sec.size = size;
+                sec.isText = isText;
+                sec.data.resize(size);
+                std::memcpy(sec.data.data(), rawBytes + offset, size);
+                sections.push_back(std::move(sec));
+            }
+        };
+
         for (int i = 0; i < 7; ++i) {
-            uint32_t offset = WII_BYTESWAP32(rawHeader.textOffset[i]);
-            uint32_t addr   = WII_BYTESWAP32(rawHeader.textAddress[i]);
-            uint32_t size   = WII_BYTESWAP32(rawHeader.textSize[i]);
-
-            if (offset >= 0x100 && size > 0 && (uint64_t)offset + size <= fileSize) {
-                DolSection sec;
-                sec.offset = offset;
-                sec.address = addr;
-                sec.size = size;
-                sec.isText = true;
-                sec.data.resize(size);
-
-                file.seekg(offset, std::ios::beg);
-                file.read(reinterpret_cast<char*>(sec.data.data()), size);
-                sections.push_back(std::move(sec));
-            }
+            AddSection(WII_BYTESWAP32(rawHeader.textOffset[i]),
+                       WII_BYTESWAP32(rawHeader.textAddress[i]),
+                       WII_BYTESWAP32(rawHeader.textSize[i]), true);
         }
-
-        // 11 sezioni di dati (.data0 - .data10)
         for (int i = 0; i < 11; ++i) {
-            uint32_t offset = WII_BYTESWAP32(rawHeader.dataOffset[i]);
-            uint32_t addr   = WII_BYTESWAP32(rawHeader.dataAddress[i]);
-            uint32_t size   = WII_BYTESWAP32(rawHeader.dataSize[i]);
-
-            if (offset >= 0x100 && size > 0 && (uint64_t)offset + size <= fileSize) {
-                DolSection sec;
-                sec.offset = offset;
-                sec.address = addr;
-                sec.size = size;
-                sec.isText = false;
-                sec.data.resize(size);
-
-                file.seekg(offset, std::ios::beg);
-                file.read(reinterpret_cast<char*>(sec.data.data()), size);
-                sections.push_back(std::move(sec));
-            }
+            AddSection(WII_BYTESWAP32(rawHeader.dataOffset[i]),
+                       WII_BYTESWAP32(rawHeader.dataAddress[i]),
+                       WII_BYTESWAP32(rawHeader.dataSize[i]), false);
         }
 
         if (sections.empty()) {
@@ -123,9 +130,20 @@ public:
         }
 
         char logBuf[256];
-        snprintf(logBuf, sizeof(logBuf), "[DOL] Caricato con successo: %zu sezioni, EntryPoint: 0x%08X", sections.size(), entryPoint);
+        snprintf(logBuf, sizeof(logBuf), "[DOL] Caricato (%s): %zu sezioni, EntryPoint: 0x%08X", filePath.c_str(), sections.size(), entryPoint);
         Log(logBuf);
         return true;
+    }
+
+    bool ContainsAsciiTag(const char* tag) const {
+        if (!tag || !*tag) return false;
+        size_t len = std::strlen(tag);
+        for (const auto& sec : sections) {
+            if (sec.data.size() < len) continue;
+            auto it = std::search(sec.data.begin(), sec.data.end(), tag, tag + len);
+            if (it != sec.data.end()) return true;
+        }
+        return false;
     }
 
     // Verifica se un indirizzo ricade in una sezione di codice eseguibile

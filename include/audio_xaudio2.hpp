@@ -1,7 +1,12 @@
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <xaudio2.h>
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <iostream>
 #include "wii_types.hpp"
@@ -19,7 +24,10 @@ private:
     WAVEFORMATEX waveFormat = {};
 
     static constexpr size_t AUDIO_BUFFER_SIZE = 4096;
-    uint8_t doubleBuffer[2][AUDIO_BUFFER_SIZE];
+    static constexpr size_t NUM_AUDIO_BUFFERS = 8;
+    uint8_t doubleBuffer[NUM_AUDIO_BUFFERS][AUDIO_BUFFER_SIZE];
+    int16_t stagingBuffer[AUDIO_BUFFER_SIZE / sizeof(int16_t)]{};
+    size_t stagingSamples = 0;
     uint32_t currentBufferIndex = 0;
 
 public:
@@ -55,28 +63,39 @@ public:
 
     // Invia un blocco di campioni PCM letti dall'Audio Interface DMA in MEM1
     void StreamSamples(const int16_t* samples, size_t sampleCount) {
-        if (!sourceVoice) return;
+        if (!sourceVoice || !samples || sampleCount == 0) return;
 
-        XAUDIO2_VOICE_STATE state;
-        sourceVoice->GetState(&state);
-        if (state.BuffersQueued >= 2) return; // Evita latenza eccessiva se il buffer è già pieno
+        const size_t maxSamples = AUDIO_BUFFER_SIZE / sizeof(int16_t);
+        const size_t batchTarget = 768; // ~12 ms @ 32 kHz stereo
 
-        size_t bytesToCopy = sampleCount * sizeof(int16_t);
-        if (bytesToCopy > AUDIO_BUFFER_SIZE) bytesToCopy = AUDIO_BUFFER_SIZE;
+        size_t offset = 0;
+        while (offset < sampleCount) {
+            size_t room = maxSamples - stagingSamples;
+            size_t take = std::min(sampleCount - offset, room);
+            for (size_t i = 0; i < take; ++i) {
+                stagingBuffer[stagingSamples + i] = (int16_t)WII_BYTESWAP16((uint16_t)samples[offset + i]);
+            }
+            stagingSamples += take;
+            offset += take;
 
-        // I campioni audio della Wii sono Big-Endian -> swap a 16-bit per x86
-        int16_t* dest = reinterpret_cast<int16_t*>(doubleBuffer[currentBufferIndex]);
-        for (size_t i = 0; i < sampleCount; ++i) {
-            dest[i] = (int16_t)WII_BYTESWAP16((uint16_t)samples[i]);
+            if (stagingSamples >= batchTarget) {
+                XAUDIO2_VOICE_STATE state;
+                sourceVoice->GetState(&state);
+                if (state.BuffersQueued < NUM_AUDIO_BUFFERS - 2) {
+                    size_t bytesToCopy = stagingSamples * sizeof(int16_t);
+                    std::memcpy(doubleBuffer[currentBufferIndex], stagingBuffer, bytesToCopy);
+
+                    XAUDIO2_BUFFER buffer = {};
+                    buffer.AudioBytes = (UINT32)bytesToCopy;
+                    buffer.pAudioData = doubleBuffer[currentBufferIndex];
+                    buffer.Flags = 0;
+
+                    sourceVoice->SubmitSourceBuffer(&buffer);
+                    currentBufferIndex = (currentBufferIndex + 1) % NUM_AUDIO_BUFFERS;
+                }
+                stagingSamples = 0;
+            }
         }
-
-        XAUDIO2_BUFFER buffer = {};
-        buffer.AudioBytes = (UINT32)bytesToCopy;
-        buffer.pAudioData = doubleBuffer[currentBufferIndex];
-        buffer.Flags = 0;
-
-        sourceVoice->SubmitSourceBuffer(&buffer);
-        currentBufferIndex ^= 1; // Alterna double buffer
     }
 
     void Shutdown() {

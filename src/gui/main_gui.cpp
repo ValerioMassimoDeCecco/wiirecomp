@@ -177,6 +177,12 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
     return (exitCode == 0);
 }
 
+static bool IsSupportedWiiInput(const std::filesystem::path& p) {
+    std::wstring ext = p.extension().wstring();
+    for (auto& ch : ext) ch = (wchar_t)towlower(ch);
+    return ext == L".dol" || ext == L".wbfs" || ext == L".iso";
+}
+
 // Procedura di compilazione asincrona
 void CompilationTask(std::wstring dolPathStr) {
     std::filesystem::path dolPath(dolPathStr);
@@ -185,7 +191,7 @@ void CompilationTask(std::wstring dolPathStr) {
     AppendConsoleLog(L"============================================================");
     AppendConsoleLog(L"  AVVIO PIPELINE DI RICOMPILAZIONE WIIRECOMP");
     AppendConsoleLog(L"============================================================");
-    AppendConsoleLog(L"[INFO] File DOL selezionato: " + dolPath.filename().wstring());
+    AppendConsoleLog(L"[INFO] File selezionato: " + dolPath.filename().wstring());
     AppendConsoleLog(L"[INFO] Directory radice progetto: " + root.wstring());
 
     // 1. Aggiornamento di wiirecomp.exe. Si ricompila SEMPRE (build incrementale, istantanea se gia' aggiornato):
@@ -220,16 +226,33 @@ void CompilationTask(std::wstring dolPathStr) {
     }
     AppendConsoleLog(L"[STEP 1/3] OK! File recompiled_game.cpp generato con successo.");
 
-    // 3. Copia del file DOL in build/Release/boot.dol
+    // 3. Collegamento risorse disco (game_path.txt per .wbfs/.iso oppure copia in boot.dol per .dol)
     AppendConsoleLog(L"");
-    AppendConsoleLog(L"[STEP 2/3] Copia delle sezioni statiche in build/Release/boot.dol...");
+    std::wstring extLower = dolPath.extension().wstring();
+    for (auto& ch : extLower) ch = (wchar_t)towlower(ch);
     try {
-        std::filesystem::path destDol = root / "build" / "Release" / "boot.dol";
-        std::filesystem::create_directories(destDol.parent_path());
-        std::filesystem::copy_file(dolPath, destDol, std::filesystem::copy_options::overwrite_existing);
-        AppendConsoleLog(L"[STEP 2/3] OK! File DOL aggiornato per il runtime.");
+        std::filesystem::create_directories(root / "build" / "Release");
+        auto WriteGamePathFile = [&](const std::filesystem::path& txtPath) {
+            HANDLE hf = CreateFileW(txtPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                std::string u8 = dolPath.string();
+                DWORD written = 0;
+                WriteFile(hf, u8.data(), (DWORD)u8.size(), &written, nullptr);
+                CloseHandle(hf);
+            }
+        };
+        WriteGamePathFile(root / "game_path.txt");
+        WriteGamePathFile(root / "build" / "Release" / "game_path.txt");
+        if (extLower == L".dol") {
+            AppendConsoleLog(L"[STEP 2/3] Copia delle sezioni statiche in build/Release/boot.dol...");
+            std::filesystem::path destDol = root / "build" / "Release" / "boot.dol";
+            std::filesystem::copy_file(dolPath, destDol, std::filesystem::copy_options::overwrite_existing);
+            AppendConsoleLog(L"[STEP 2/3] OK! File DOL aggiornato per il runtime.");
+        } else {
+            AppendConsoleLog(L"[STEP 2/3] Immagine disco WBFS/ISO collegata direttamente a Game_Native.");
+        }
     } catch (const std::exception& e) {
-        AppendConsoleLog(L"[ATTENZIONE] Copia boot.dol: " + std::wstring(e.what(), e.what() + strlen(e.what())));
+        AppendConsoleLog(L"[ATTENZIONE] Preparazione percorso gioco: " + std::wstring(e.what(), e.what() + strlen(e.what())));
     }
 
     // 4. Compilazione C++ con CMake / MSBuild in Release
@@ -270,9 +293,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             g_hConsoleBgBrush = CreateSolidBrush(RGB(18, 20, 24));
 
-            // Label File DOL
-            HWND hLbl = CreateWindowW(L"STATIC", L"File Eseguibile Wii (.dol):",
-                WS_CHILD | WS_VISIBLE, 20, 18, 200, 22, hwnd, nullptr, g_hInstance, nullptr);
+            // Label File DOL / WBFS / ISO
+            HWND hLbl = CreateWindowW(L"STATIC", L"File Gioco Wii (.wbfs, .iso, .dol):",
+                WS_CHILD | WS_VISIBLE, 20, 18, 280, 22, hwnd, nullptr, g_hInstance, nullptr);
             SendMessageW(hLbl, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
 
             // Edit Path DOL
@@ -297,7 +320,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             EnableWindow(g_hBtnRun, FALSE);
 
             // Label Stato
-            g_hStaticStatus = CreateWindowW(L"STATIC", L"Stato: Pronto. Seleziona o trascina un file .dol nella finestra.",
+            g_hStaticStatus = CreateWindowW(L"STATIC", L"Stato: Pronto. Seleziona o trascina un file .wbfs, .iso o .dol.",
                 WS_CHILD | WS_VISIBLE, 540, 95, 270, 24, hwnd, (HMENU)IDC_STATIC_STATUS, g_hInstance, nullptr);
             SendMessageW(g_hStaticStatus, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
 
@@ -353,8 +376,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             wchar_t filePath[MAX_PATH];
             if (DragQueryFileW(hDrop, 0, filePath, MAX_PATH)) {
                 std::filesystem::path dropPath(filePath);
-                if (dropPath.extension() != L".dol" && dropPath.extension() != L".DOL") {
-                    MessageBoxW(hwnd, L"Puoi trascinare solo file eseguibili Nintendo Wii / GameCube (.dol)!\nNon trascinare eseguibili Windows (.exe).", L"File non valido", MB_OK | MB_ICONWARNING);
+                if (!IsSupportedWiiInput(dropPath)) {
+                    MessageBoxW(hwnd, L"Puoi trascinare solo file Nintendo Wii / GameCube (.wbfs, .iso, .dol)!\nNon trascinare eseguibili Windows (.exe).", L"File non valido", MB_OK | MB_ICONWARNING);
                 } else {
                     g_SelectedDolPath = filePath;
                     SetWindowTextW(g_hEditDol, filePath);
@@ -383,7 +406,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 OPENFILENAMEW ofn = {};
                 ofn.lStructSize = sizeof(OPENFILENAMEW);
                 ofn.hwndOwner = hwnd;
-                ofn.lpstrFilter = L"File Nintendo Wii (*.dol)\0*.dol\0Tutti i file (*.*)\0*.*\0";
+                ofn.lpstrFilter = L"Giochi Wii (*.wbfs;*.iso;*.dol)\0*.wbfs;*.iso;*.dol\0Immagini WBFS/ISO (*.wbfs;*.iso)\0*.wbfs;*.iso\0Eseguibili DOL (*.dol)\0*.dol\0Tutti i file (*.*)\0*.*\0";
                 ofn.lpstrFile = szFile;
                 ofn.nMaxFile = MAX_PATH;
                 ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_EXPLORER;
@@ -391,7 +414,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (GetOpenFileNameW(&ofn)) {
                     g_SelectedDolPath = szFile;
                     SetWindowTextW(g_hEditDol, szFile);
-                    SetWindowTextW(g_hStaticStatus, L"Stato: File DOL pronto per la compilazione.");
+                    SetWindowTextW(g_hStaticStatus, L"Stato: File pronto per la compilazione.");
                 }
             } else if (id == IDC_BTN_COMPILE) {
                 wchar_t curPath[MAX_PATH] = L"";
@@ -399,13 +422,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_SelectedDolPath = curPath;
 
                 if (g_SelectedDolPath.empty() || !std::filesystem::exists(g_SelectedDolPath)) {
-                    MessageBoxW(hwnd, L"Seleziona un file .dol valido prima di avviare la compilazione!", L"Attenzione", MB_OK | MB_ICONWARNING);
+                    MessageBoxW(hwnd, L"Seleziona un file .wbfs, .iso o .dol valido prima di avviare la compilazione!", L"Attenzione", MB_OK | MB_ICONWARNING);
                     return 0;
                 }
 
                 std::filesystem::path checkPath(g_SelectedDolPath);
-                if (checkPath.extension() != L".dol" && checkPath.extension() != L".DOL") {
-                    MessageBoxW(hwnd, L"Il file selezionato non e' un file .dol valido!\nAssicurati di selezionare un file .dol di un gioco Nintendo Wii / GameCube (es. boot.dol), non un eseguibile Windows (.exe).", L"File non valido", MB_OK | MB_ICONERROR);
+                if (!IsSupportedWiiInput(checkPath)) {
+                    MessageBoxW(hwnd, L"Il file selezionato non e' supportato!\nSeleziona un file .wbfs, .iso o .dol di un gioco Nintendo Wii / GameCube, non un eseguibile Windows (.exe).", L"File non valido", MB_OK | MB_ICONERROR);
                     return 0;
                 }
 

@@ -1,22 +1,30 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <string>
+#include <deque>
 #include <iostream>
 #include <mutex>
 #include "wii_types.hpp"
 #include "gx_fifo.hpp"
 #include "ios_ipc.hpp"
 #include "dol_loader.hpp"
+#include "wbfs_reader.hpp"
 #include "ppc_bitops.hpp"
 
 namespace WiiPort {
 
 constexpr size_t MEM1_SIZE = 128 * 1024 * 1024; // 128 MB (espanso per grandi homebrew e buffer XFB)
 constexpr size_t MEM2_SIZE = 64 * 1024 * 1024; // 64 MB
+constexpr uint32_t MAGIC_IRQ_RETURN = 0x80002FF0u;
+
+inline void PPC_SetMSR(PPCContext* ctx, uint32_t newMsr);
+inline void PPC_SystemCall(PPCContext* ctx, uint32_t nextPc);
+inline void PPC_HandleRfi(PPCContext* ctx);
 
 class NativeWiiRuntime {
 public:
@@ -26,6 +34,7 @@ public:
 
     GXCommandProcessor gx;
     IOSIPCServer ios;
+    DiscImageReader disc;
 
     // Indirizzo FISICO dell'XFB corrente (0 = nessun framebuffer valido ancora registrato)
     uint32_t currentFramebufferAddress = 0;
@@ -42,11 +51,114 @@ public:
     uint16_t dspCsr = 0x0020;
     bool dspDmaDone = false;
     bool dspMailReady = false;
+    std::deque<uint32_t> dspOutMails;
+    uint16_t dspInHi = 0;
+    bool dspBootExpectVec = false;
+    bool dspTaskBooted = false;
+    bool dspIromBootPending = false;
+    bool dspAxCmdListNext = false;
+    bool dspInitMailArmed = false;
+    uint64_t dspInitReadyTb = 0;
+    bool dspResumeArmed = false;
+    uint64_t dspResumeReadyTb = 0;
+    bool aiDmaArmed = false;
+    uint64_t aiDmaStartTb = 0;
+    uint64_t aiDmaReadyTb = 0;
+    uint64_t aiDmaPeriodTb = 182250ULL;
+    std::function<void(const int16_t*, uint32_t)> onAiDma;
     uint32_t ipcPpcMsg = 0;
     uint32_t ipcArmMsg = 0;
-    uint32_t ipcCtrl = 0x00000036;
+    uint32_t ipcCtrl = 0;
     uint32_t ipcProcessedMsg = 0;
+    std::deque<uint32_t> pendingIpcReplies;
+    uint32_t piIntSr = 0;
+    uint32_t piIntMr = 0;
+    uint32_t hwIrqFlag = 0;
+    uint32_t hwIrqMask = 0;
+    uint64_t lastViTbTicks = 0;
+    uint64_t decStartTb = 0;
+    uint32_t decStartVal = 0xFFFFFFFFu;
+    bool     decArmed = false;
+    uint32_t pollCounter = 0;
+    uint32_t diagLogCount = 0;
+    int32_t  diFd = -1;
+    struct DelayedIpcReply { uint32_t msgAddr; uint64_t readyTb; };
+    std::deque<DelayedIpcReply> delayedIpcReplies;
+    uint16_t cpSr = 0x000Cu;
+    uint16_t cpCr = 0x0000u;
+    uint32_t piCpWrtExact = 0;
+    uint8_t  wparBuf[32] = {};
+    uint32_t wparCount = 0;
+    bool     cpBpArmed = false;
+    uint64_t cpBpReadyTb = 0;
+    uint32_t aiCtrl = 0;
+    uint32_t aiVol = 0;
+    uint32_t aiSampleCnt = 0;
+    uint32_t aiItTarget = 0;
     uint32_t mmioStore[0x8000] = {};
+
+    inline uint32_t GetCp32(uint32_t offLo) const {
+        return ((mmioStore[(offLo + 2u) >> 1] & 0xFFFFu) << 16) | (mmioStore[offLo >> 1] & 0xFFFFu);
+    }
+    inline void SetCp32(uint32_t offLo, uint32_t val) {
+        mmioStore[offLo >> 1] = val & 0xFFFFu;
+        mmioStore[(offLo + 2u) >> 1] = (val >> 16) & 0xFFFFu;
+    }
+
+    inline uint32_t ComputePiIntSr() const {
+        uint32_t sr = piIntSr;
+        if ((hwIrqFlag & hwIrqMask) != 0) sr |= 0x00004000u;
+        if (gx.peStatus & 0x0004u) sr |= 0x00000200u; // PE_TOKEN
+        if (gx.peStatus & 0x0008u) sr |= 0x00000400u; // PE_FINISH
+        if ((cpSr & 0x0010u) && (cpCr & 0x0020u)) sr |= 0x00000800u; // PI_CP (BPINT)
+        if (disc.isOpen && ((dspCsr & 0x0088u) || ((dspCsr & 0x0060u) == 0x0060u))) sr |= 0x00000040u; // PI_DSP (AIDINT/DSPINT/masked ARINT)
+        return sr;
+    }
+
+    // Supporto multi-threading OSThread cooperativo tramite Win32 Fibers
+    struct GuestFiber {
+        LPVOID handle = nullptr;
+        uint32_t startPc = 0;
+        bool parkedInIdle = false;
+        uint32_t resumePc = 0;
+        bool hasSavedFpu = false;
+        PairedSingle fpr[32]{};
+        uint32_t fpscr = 0;
+    };
+    void SaveFiberFpu(uint32_t tid, const PPCContext* c) {
+        if (tid == 0 || !c) return;
+        auto& f = fibers[tid];
+        std::memcpy(f.fpr, c->f, sizeof(f.fpr));
+        f.fpscr = c->fpscr;
+        f.hasSavedFpu = true;
+    }
+    void RestoreFiberFpu(uint32_t tid, PPCContext* c) {
+        if (tid == 0 || !c) return;
+        auto it = fibers.find(tid);
+        if (it != fibers.end() && it->second.hasSavedFpu) {
+            std::memcpy(c->f, it->second.fpr, sizeof(c->f));
+            c->fpscr = it->second.fpscr;
+        }
+    }
+    LPVOID bootFiber = nullptr;
+    LPVOID idleFiber = nullptr;
+    uint32_t activeGuestThread = 0;
+    uint32_t pendingFiberStartPc = 0;
+    bool deliveringIrq = false;
+    bool rfiUnwind = false;
+    bool wokeFromIdle = false;
+    uint32_t wokeResumePc = 0;
+    uint32_t idleResumePc = 0;
+    std::unordered_map<uint32_t, GuestFiber> fibers;
+
+    void EnsureBootFiber() {
+        if (!bootFiber) {
+            bootFiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
+        }
+    }
+    void EnsureIdleFiber();
+    inline bool ConsumeWokeFromIdle(PPCContext* ctx);
+    inline bool ShouldUnwindRfi(PPCContext* ctx);
 
     NativeWiiRuntime() {
         mem1 = (uint8_t*)malloc(MEM1_SIZE);
@@ -58,6 +170,9 @@ public:
         gx.BindMemory(mem1, MEM1_SIZE, mem2, MEM2_SIZE, [this](uint32_t xfbAddr, const char* src) {
             this->SetXfbAddress(xfbAddr, src);
         });
+        gx.onDebugLog = [](const char* msg) {
+            if (msg) Log(msg);
+        };
     }
 
     ~NativeWiiRuntime() {
@@ -78,21 +193,47 @@ public:
 
     bool LoadDol(const std::string& filePath) {
         DolExecutable dol;
-        std::vector<std::string> searchPaths = { filePath, "boot.dol", "./boot.dol", "../boot.dol", "../../boot.dol", "C:/Users/Valerio/Desktop/wiirecomp/boot.dol" };
+        std::vector<std::string> searchPaths = { filePath };
+        {
+            std::ifstream gp("game_path.txt");
+            std::string savedPath;
+            if (gp.is_open() && std::getline(gp, savedPath) && !savedPath.empty()) {
+                searchPaths.push_back(savedPath);
+            }
+        }
+        searchPaths.push_back("boot.dol");
+        searchPaths.push_back("./boot.dol");
+        searchPaths.push_back("../boot.dol");
+        searchPaths.push_back("../../boot.dol");
+        searchPaths.push_back("C:/Users/Valerio/Desktop/wiirecomp/boot.dol");
+
+        disc.Close();
+        ios.AttachDisc(nullptr);
         bool loaded = false;
         for (const auto& p : searchPaths) {
-            if (dol.Load(p)) {
+            if (p.empty()) continue;
+            if (DiscImageReader::IsDiscImage(p)) {
+                if (disc.Open(p)) {
+                    std::vector<uint8_t> dolBytes;
+                    if (disc.ExtractMainDol(dolBytes) && dol.LoadFromMemory(dolBytes.data(), dolBytes.size(), p)) {
+                        ios.AttachDisc(&disc);
+                        loaded = true;
+                        break;
+                    }
+                    disc.Close();
+                }
+            } else if (dol.Load(p)) {
                 loaded = true;
                 break;
             }
         }
         if (!loaded) {
-            Log(std::string("[RUNTIME] Impossibile caricare il file DOL: ") + filePath);
+            Log(std::string("[RUNTIME] Impossibile caricare il file DOL/WBFS: ") + filePath);
             return false;
         }
 
         char buf[256];
-        snprintf(buf, sizeof(buf), "[RUNTIME] DOL caricato da disco, allocazione memoria e copia sezioni... mem1=%p", (void*)mem1);
+        snprintf(buf, sizeof(buf), "[RUNTIME] Caricato %s in memoria... mem1=%p", disc.isOpen ? disc.gameId.c_str() : "DOL", (void*)mem1);
         Log(buf);
         std::memset(mem1, 0, MEM1_SIZE);
         std::memset(mem2, 0, MEM2_SIZE);
@@ -102,14 +243,61 @@ public:
         xfbWidth = 640;
         xfbHeight = 480;
         xfbChangeLogCount = 0;
-        dspCsr = 0x0020;
+        dspCsr = disc.isOpen ? 0x0004u : 0x0020u;
         dspDmaDone = false;
         dspMailReady = false;
+        dspOutMails.clear();
+        dspInHi = 0;
+        dspBootExpectVec = false;
+        dspTaskBooted = false;
+        dspIromBootPending = false;
+        dspAxCmdListNext = false;
+        dspInitMailArmed = false;
+        dspInitReadyTb = 0;
+        dspResumeArmed = false;
+        dspResumeReadyTb = 0;
+        aiDmaArmed = false;
+        aiDmaStartTb = 0;
+        aiDmaReadyTb = 0;
+        aiDmaPeriodTb = 182250ULL;
         ipcPpcMsg = 0;
         ipcArmMsg = 0;
-        ipcCtrl = 0x00000036;
+        ipcCtrl = disc.isOpen ? 0u : 0x00000036u;
         ipcProcessedMsg = 0;
+        pendingIpcReplies.clear();
+        delayedIpcReplies.clear();
+        cpSr = 0x000Cu;
+        cpCr = 0x0000u;
+        piCpWrtExact = 0;
+        std::memset(wparBuf, 0, sizeof(wparBuf));
+        wparCount = 0;
+        cpBpArmed = false;
+        cpBpReadyTb = 0;
+        aiCtrl = 0;
+        aiVol = 0;
+        aiSampleCnt = 0;
+        aiItTarget = 0;
+        piIntSr = 0;
+        piIntMr = 0;
+        hwIrqFlag = 0;
+        hwIrqMask = 0;
+        lastViTbTicks = GetTimeBaseTicks();
+        pollCounter = 0;
+        activeGuestThread = 0;
+        deliveringIrq = false;
+        fibers.clear();
         gx.ResetState();
+
+        // Zero BSS prima di copiare le sezioni: nei DOL CodeWarrior bss spanna anche .sdata/.sdata2!
+        if (dol.bssAddress && dol.bssSize) {
+            uint8_t top = (dol.bssAddress >> 24) & 0xF8;
+            if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
+                uint32_t offset = dol.bssAddress & (MEM1_SIZE - 1);
+                if (offset + dol.bssSize <= MEM1_SIZE) {
+                    std::memset(mem1 + offset, 0, dol.bssSize);
+                }
+            }
+        }
 
         for (const auto& sec : dol.sections) {
             snprintf(buf, sizeof(buf), "[RUNTIME] Copia sezione @ 0x%08X (size: %u)", sec.address, sec.size);
@@ -128,32 +316,9 @@ public:
             }
         }
 
-        if (dol.bssAddress && dol.bssSize) {
-            uint8_t top = (dol.bssAddress >> 24) & 0xF8;
-            if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-                uint32_t offset = dol.bssAddress & (MEM1_SIZE - 1);
-                if (offset + dol.bssSize <= MEM1_SIZE) {
-                    std::memset(mem1 + offset, 0, dol.bssSize);
-                }
-            }
-        }
-
-        // Setup Low Memory OS Globals per compatibilità Broadway / libogc / RVL SDK
-        Write32(0x80000020, 0x0D15EA5Eu);          // DVD / OS Boot magic
-        Write32(0x80000024, 0x00000001u);          // Version
-        Write32(0x80000028, (uint32_t)MEM1_SIZE);  // 128 MB RAM fisica
-        Write32(0x8000002C, 0x00000002u);          // Wii retail
-        Write32(0x80000030, (uint32_t)MEM1_SIZE);  // Arena / Physical Mem Size
         arenaLo = dol.bssAddress + dol.bssSize;
         if (arenaLo == 0) arenaLo = 0x80130000;
         arenaLo = (arenaLo + 0x1F) & ~0x1Fu;
-        Write32(0x80000034, arenaLo);
-        Write32(0x80000038, 0x80000000 + (uint32_t)MEM1_SIZE - 0x1000); // 128 MB ArenaHi
-        Write32(0x800000CC, 0);                    // NTSC
-        Write32(0x800000E4, 0);
-        Write32(0x800000F0, (uint32_t)MEM1_SIZE);  // SimulatedMemSize
-        Write32(0x800000F8, 0x0E7BE2C0u);          // Bus Clock 243 MHz
-        Write32(0x800000FC, 0x2B73A840u);          // CPU Clock 729 MHz
 
         auto OverlapsDol = [&](uint32_t addr, uint32_t size) {
             for (const auto& s : dol.sections) {
@@ -162,20 +327,95 @@ public:
             }
             return false;
         };
-        if (!OverlapsDol(0x80003100, 0x40)) {
-            Write32(0x80003100, 0x01800000u);      // MEM1 physical 24 MB
-            Write32(0x80003104, 0x01800000u);
-            Write32(0x80003108, 0x01800000u);
-            Write32(0x80003118, 0x04000000u);      // MEM2 physical 64 MB
-            Write32(0x8000311C, 0x04000000u);
-            Write32(0x80003120, 0x90000000u);      // MEM2 cached base
-            Write32(0x80003124, 0x93400000u);
-            Write32(0x80003128, 0x933E0000u);
-            Write32(0x80003130, 0x933E0000u);
+
+        if (disc.isOpen && disc.isWiiDisc) {
+            // Layout fedele Apploader/BS2 Wii (24 MB MEM1 + BI2 + FST + MEM2 64 MB)
+            if (disc.bootAndBi2.size() >= 0x440) {
+                std::memcpy(mem1, disc.bootAndBi2.data(), 0x40);
+            }
+            uint32_t bi2Addr = 0x817FE000u;
+            if (disc.bootAndBi2.size() >= 0x2440) {
+                std::memcpy(mem1 + (bi2Addr & 0x01FFFFFFu), disc.bootAndBi2.data() + 0x440, 0x2000);
+                Write32(0x800000F4u, bi2Addr);
+            }
+            uint32_t fstBase = bi2Addr;
+            if (!disc.fstData.empty() && disc.fstData.size() < 0x400000u) {
+                fstBase = (bi2Addr - (uint32_t)disc.fstData.size()) & ~0x1Fu;
+                std::memcpy(mem1 + (fstBase & 0x01FFFFFFu), disc.fstData.data(), disc.fstData.size());
+                Write32(0x80000038u, fstBase);
+                Write32(0x8000003Cu, (uint32_t)disc.fstData.size());
+            } else {
+                Write32(0x80000038u, 0);
+            }
+            Write32(0x80000020u, 0x0D15EA5Eu);
+            Write32(0x80000024u, 0x00000001u);
+            Write32(0x80000028u, 0x01800000u);      // 24 MB MEM1
+            Write32(0x8000002Cu, 0x00000023u);      // Wii retail board
+            Write32(0x80000030u, 0x00000000u);
+            Write32(0x80000034u, fstBase);          // MEM1 ArenaHi = fondo FST
+            Write32(0x800000CCu, (disc.regionByte == 2) ? 1u : 0u); // PAL vs NTSC
+            Write32(0x800000E4u, 0);
+            Write32(0x800000ECu, fstBase);
+            Write32(0x800000F0u, 0x01800000u);
+            Write32(0x800000F8u, 0x0E7BE2C0u);      // Bus Clock 243 MHz
+            Write32(0x800000FCu, 0x2B73A840u);      // CPU Clock 729 MHz
+
+            if (!OverlapsDol(0x80003100u, 0x94u)) {
+                Write32(0x800030E4u, 0x00000002u);
+                Write32(0x800030E8u, 0x00000002u);
+                Write32(0x80003100u, 0x01800000u);  // MEM1 phys 24 MB
+                Write32(0x80003104u, 0x01800000u);  // MEM1 sim
+                Write32(0x80003108u, 0x81800000u);  // MEM1 end
+                Write32(0x8000310Cu, arenaLo + 0x10000u);
+                Write32(0x80003110u, fstBase);      // MEM1 ArenaHi
+                Write32(0x80003118u, 0x04000000u);  // MEM2 phys 64 MB
+                Write32(0x8000311Cu, 0x04000000u);  // MEM2 sim
+                Write32(0x80003120u, 0x90000000u);  // MEM2 usable start
+                Write32(0x80003124u, 0x90000800u);  // MEM2 ArenaLo
+                Write32(0x80003128u, 0x933E0000u);  // MEM2 ArenaHi
+                Write32(0x8000312Cu, 0x935E0000u);  // MEM2 usable end
+                Write32(0x80003130u, 0x933E0000u);  // IPCBufferLo
+                Write32(0x80003134u, 0x93400000u);  // IPCBufferHi (128 KB IPC buffer)
+                Write32(0x80003138u, 0x00000011u);  // Hollywood board flags
+                Write32(0x80003140u, 0x00381600u);  // IOS56
+                Write32(0x80003144u, 0x00091124u);
+                Write32(0x8000315Cu, 0x80800000u);
+                if (disc.gameId.size() >= 4) {
+                    std::memcpy(mem1 + 0x3180u, disc.gameId.data(), 4);
+                }
+                Write32(0x80003184u, 0x00000080u);
+                Write32(0x80003188u, 0x00381600u);
+            }
+        } else {
+            // Setup Low Memory OS Globals per homebrew libogc
+            Write32(0x80000020, 0x0D15EA5Eu);
+            Write32(0x80000024, 0x00000001u);
+            Write32(0x80000028, (uint32_t)MEM1_SIZE);
+            Write32(0x8000002C, 0x00000002u);
+            Write32(0x80000030, (uint32_t)MEM1_SIZE);
+            Write32(0x80000034, arenaLo);
+            Write32(0x80000038, 0x80000000 + (uint32_t)MEM1_SIZE - 0x1000);
+            Write32(0x800000CC, 0);
+            Write32(0x800000E4, 0);
+            Write32(0x800000F0, (uint32_t)MEM1_SIZE);
+            Write32(0x800000F8, 0x0E7BE2C0u);
+            Write32(0x800000FC, 0x2B73A840u);
+
+            if (!OverlapsDol(0x80003100, 0x40)) {
+                Write32(0x80003100, 0x01800000u);
+                Write32(0x80003104, 0x01800000u);
+                Write32(0x80003108, 0x01800000u);
+                Write32(0x80003118, 0x04000000u);
+                Write32(0x8000311C, 0x04000000u);
+                Write32(0x80003120, 0x90000000u);
+                Write32(0x80003124, 0x93400000u);
+                Write32(0x80003128, 0x933E0000u);
+                Write32(0x80003130, 0x933E0000u);
+            }
         }
 
         entryPoint = dol.entryPoint;
-        snprintf(buf, sizeof(buf), "[RUNTIME] DOL caricato in memoria nativa con successo! EntryPoint: 0x%08X", entryPoint);
+        snprintf(buf, sizeof(buf), "[RUNTIME] Pronto in memoria! EntryPoint: 0x%08X", entryPoint);
         Log(buf);
         return true;
     }
@@ -253,16 +493,23 @@ public:
 
     inline void Write32(uint32_t addr, uint32_t val) {
         if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
-            gx.WriteWord(val);
+            HandleWgPipeWrite(4u, val);
             return;
         }
         if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
-            HandleMMIO_Write(addr, val);
+            HandleMMIO_Write(addr, val, 4u);
             return;
         }
         uint8_t top = (addr >> 24) & 0xF8;
         if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
             uint32_t offset = addr & (MEM1_SIZE - 1);
+            if (offset == 0x000000E4u) {
+                if (val != 0 && fibers.empty() && GetCurrentFiber() != idleFiber) {
+                    EnsureBootFiber();
+                    activeGuestThread = val;
+                    fibers[val] = GuestFiber{ bootFiber, 0, false, 0 };
+                }
+            }
             *reinterpret_cast<uint32_t*>(mem1 + offset) = WII_BYTESWAP32(val);
             return;
         }
@@ -293,11 +540,11 @@ public:
 
     inline void Write16(uint32_t addr, uint16_t val) {
         if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
-            gx.WriteHalf(val);
+            HandleWgPipeWrite(2u, val);
             return;
         }
         if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
-            HandleMMIO_Write(addr, val);
+            HandleMMIO_Write(addr, val, 2u);
             return;
         }
         uint8_t top = (addr >> 24) & 0xF8;
@@ -331,11 +578,11 @@ public:
 
     inline void Write8(uint32_t addr, uint8_t val) {
         if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
-            gx.WriteByte(val);
+            HandleWgPipeWrite(1u, val);
             return;
         }
         if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
-            HandleMMIO_Write(addr, val);
+            HandleMMIO_Write(addr, val, 1u);
             return;
         }
         uint8_t top = (addr >> 24) & 0xF8;
@@ -351,10 +598,12 @@ public:
     }
 
     uint32_t HandleMMIO_Read(uint32_t addr) {
-        // CP Status Register: GP read idle + cmd idle (bits 2 & 3 = 0x0C), nessun underflow/overflow
-        if (addr == 0xCC000000 || addr == 0xCC000002) return 0x0000000C;
+        // CP Status / Control / Clear Registers
+        if (addr == 0xCC000000) return disc.isOpen ? (uint32_t)cpSr : 0x0000000Cu;
+        if (addr == 0xCC000002) return disc.isOpen ? (uint32_t)cpCr : 0x0000000Cu;
+        if (addr == 0xCC000004) return 0;
         // PE Status / Token (GX_SetDrawSync / GX_DrawDone)
-        if (addr == 0xCC00100A) return (uint32_t)(gx.peStatus | 0x000Cu);
+        if (addr == 0xCC00100A) return (uint32_t)(disc.isOpen ? gx.peStatus : (gx.peStatus | 0x000Cu));
         if (addr == 0xCC00100E) return (uint32_t)gx.peToken;
         // VI Vertical / Horizontal Beam Position (stabile su letture consecutive, avanza in polling)
         if (addr == 0xCC00202C) {
@@ -373,30 +622,66 @@ public:
         if (addr == 0xCC002002) return mmioStore[0x2002 >> 1] ? (mmioStore[0x2002 >> 1] & 0xFFFFu) : 0x00000001u;
         // DSP Control/Status & Mailbox: modella handshake reale CPU->DSP (0xCC005000) e DSP->CPU (0xCC005004/6)
         if (addr == 0xCC005000 || addr == 0xCC005002) return 0x0000;
-        if (addr == 0xCC00500A) return (dspCsr & ~0x0601u) | 0x0020u;
+        if (addr == 0xCC00500A) return disc.isOpen ? (dspCsr & ~0x0601u) : ((dspCsr & ~0x0601u) | 0x0020u);
         if (addr == 0xCC005004) {
+            if (disc.isOpen) return dspOutMails.empty() ? 0x0000u : ((dspOutMails.front() >> 16) & 0xFFFFu);
             return dspMailReady ? 0x8071u : 0x0000u;
         }
         if (addr == 0xCC005006) {
+            if (disc.isOpen) {
+                if (dspOutMails.empty()) return 0x0000u;
+                uint32_t ret = dspOutMails.front() & 0xFFFFu;
+                dspOutMails.pop_front();
+                return ret;
+            }
             uint32_t ret = dspMailReady ? 0xFEEDu : 0x0000u;
             dspMailReady = false;
             dspDmaDone = false;
             return ret;
         }
+        if (disc.isOpen && addr == 0xCC00503Au) {
+            uint16_t lenCtrl = (uint16_t)(mmioStore[0x5036u >> 1] & 0xFFFFu);
+            if (!(lenCtrl & 0x8000u) || !aiDmaArmed || aiDmaPeriodTb == 0) return 0;
+            uint64_t nowTb = GetTimeBaseTicks();
+            if (nowTb >= aiDmaReadyTb) return 0;
+            uint32_t blocks = (lenCtrl & 0x7FFFu);
+            uint64_t rem = ((aiDmaReadyTb - nowTb) * blocks) / aiDmaPeriodTb;
+            return (uint32_t)std::min<uint64_t>(blocks, rem);
+        }
         if (addr == 0xCC005012 || addr == 0xCC005020) return 0;
         if (addr == 0xCD8000C8 || addr == 0xCD8000C4 || addr == 0xCD8000C0 ||
             addr == 0xCD0000C8 || addr == 0xCD0000C4 || addr == 0xCD0000C0) return 0x00008000; // VI I2C ready/ACK
         if (addr == 0xCC006800 || (addr & 0xFFFFFF00) == 0xCD006800) return 0x00000000; // EXI channel ready
-        // Hollywood IPC Registers (0xCD000000..0C, 0xCD800000..0C, legacy 0xCD006C00..0C)
-        if (addr == 0xCD000000 || addr == 0xCD800000 || addr == 0xCD006C00) return ipcPpcMsg;
-        if (addr == 0xCD000004 || addr == 0xCD800004 || addr == 0xCD006C04) return (ipcCtrl & ~0x09u) | 0x00000036u;
-        if (addr == 0xCD000008 || addr == 0xCD800008 || addr == 0xCD006C08) {
+        // PI Interrupt Cause / Mask Registers (0xCC003000 / 0xCC003004)
+        if (addr == 0xCC003000) return ComputePiIntSr();
+        if (addr == 0xCC003004) return piIntMr;
+
+        // Audio Interface Registers (0xCD006C00..0C on Wii)
+        if (disc.isOpen && (addr & 0xFFFFFFF0u) == 0xCD006C00u) {
+            if (addr == 0xCD006C00u) return aiCtrl;
+            if (addr == 0xCD006C04u) return aiVol;
+            if (addr == 0xCD006C08u) {
+                if (aiCtrl & 0x01u) aiSampleCnt += 64u;
+                return aiSampleCnt & 0x7FFFFFFFu;
+            }
+            if (addr == 0xCD006C0Cu) return aiItTarget;
+            return 0;
+        }
+
+        // Hollywood IPC Registers (0xCD000000..0C, 0xCD800000..0C, legacy 0xCD006C00..0C per !disc.isOpen)
+        if (addr == 0xCD000000 || addr == 0xCD800000 || (!disc.isOpen && addr == 0xCD006C00)) return ipcPpcMsg;
+        if (addr == 0xCD000004 || addr == 0xCD800004 || (!disc.isOpen && addr == 0xCD006C04)) {
+            return disc.isOpen ? ipcCtrl : ((ipcCtrl & ~0x09u) | 0x00000036u);
+        }
+        if (addr == 0xCD000008 || addr == 0xCD800008 || (!disc.isOpen && addr == 0xCD006C08)) {
             if (ipcArmMsg != 0) return ipcArmMsg;
             static uint32_t s_ipc_ack = 0;
             s_ipc_ack ^= 0x00000001u;
             return s_ipc_ack;
         }
-        if (addr == 0xCD00000C || addr == 0xCD80000C || addr == 0xCD006C0C || addr == 0xCD00640C) return 0x00000036u;
+        if (addr == 0xCD000030 || addr == 0xCD800030) return hwIrqFlag;
+        if (addr == 0xCD000034 || addr == 0xCD800034) return hwIrqMask;
+        if (addr == 0xCD00000C || addr == 0xCD80000C || (!disc.isOpen && addr == 0xCD006C0C) || addr == 0xCD00640C) return 0x00000036u;
         if (addr == 0xCD006404) return 0x00000030u; // HW Revision
         if (addr == 0xCD006434 || addr == 0xCC006434) return mmioStore[(addr & 0xFFFF) >> 1] & ~0x00000001; // DI command not busy (bit 0 = 0)
         if ((addr & 0xFFFFFF00) == 0xCD006400) {
@@ -405,56 +690,677 @@ public:
         return mmioStore[(addr & 0xFFFF) >> 1];
     }
 
-    void HandleMMIO_Write(uint32_t addr, uint32_t val) {
+    inline void DrainSplitCpFifo() {
+        if (!disc.isOpen || !(cpCr & 0x0001u)) return;
+        uint32_t base = GetCp32(0x20u) & 0x1FFFFFFFu;
+        uint32_t end  = GetCp32(0x24u) & 0x1FFFFFFFu;
+        uint32_t wptr = GetCp32(0x34u) & 0x1FFFFFFFu;
+        uint32_t rptr = GetCp32(0x38u) & 0x1FFFFFFFu;
+        uint32_t brk  = GetCp32(0x3Cu) & 0x1FFFFFFFu;
+        if (base == 0u || end <= base || rptr < base || rptr > end + 3u || wptr < base || wptr > end + 3u) return;
+        if (rptr == wptr) return;
+        uint32_t limit = (end - base) + 4u;
+        for (uint32_t n = 0; n < limit && rptr != wptr; ++n) {
+            uint32_t va = (rptr >= 0x10000000u) ? (0x90000000u | (rptr & 0x03FFFFFFu)) : (0x80000000u | (rptr & 0x01FFFFFFu));
+            gx.WriteByte(Read8(va));
+            ++rptr;
+            if (rptr > end + 3u) rptr = base;
+            if ((cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed && rptr == brk) {
+                cpBpArmed = true;
+                cpBpReadyTb = GetTimeBaseTicks() + 12000ULL;
+                break;
+            }
+        }
+        SetCp32(0x38u, rptr);
+        uint32_t dist = (wptr >= rptr) ? (wptr - rptr) : ((end + 4u - rptr) + (wptr - base));
+        SetCp32(0x30u, dist);
+    }
+
+    inline void HandleWgPipeWrite(uint32_t sizeBytes, uint32_t val) {
+        if (!disc.isOpen) {
+            if (sizeBytes == 4u) gx.WriteWord(val);
+            else if (sizeBytes == 2u) gx.WriteHalf((uint16_t)val);
+            else gx.WriteByte((uint8_t)val);
+            return;
+        }
+        uint32_t piBas = mmioStore[0x300Cu >> 1] & 0x1FFFFFFFu;
+        uint32_t piTop = mmioStore[0x3010 >> 1] & 0x1FFFFFFFu;
+        uint32_t cpBas = GetCp32(0x20u) & 0x1FFFFFFFu;
+        uint32_t cpEnd = GetCp32(0x24u) & 0x1FFFFFFFu;
+        bool isWparRedirect = (piBas == 0u && piTop == 0x04000000u);
+        bool redirected = (piTop > piBas && (piBas != cpBas || piTop != cpEnd));
+        if (redirected) {
+            auto PushWparByte = [&](uint8_t b) {
+                wparBuf[wparCount++] = b;
+                if (wparCount == 32u) {
+                    uint32_t p = piCpWrtExact & 0x1FFFFFE0u;
+                    uint32_t va = (p >= 0x10000000u && p < 0x14000000u)
+                        ? (0x90000000u | (p & 0x03FFFFFFu))
+                        : (0x80000000u | (p & (uint32_t)(MEM1_SIZE - 1u)));
+                    for (uint32_t i = 0; i < 32u; i += 4u) {
+                        uint32_t w = ((uint32_t)wparBuf[i] << 24) |
+                                     ((uint32_t)wparBuf[i + 1u] << 16) |
+                                     ((uint32_t)wparBuf[i + 2u] << 8) |
+                                     (uint32_t)wparBuf[i + 3u];
+                        Write32(va + i, w);
+                    }
+                    piCpWrtExact = p + 32u;
+                    uint32_t wrapBit = mmioStore[0x3014 >> 1] & 0x20000000u;
+                    if (!isWparRedirect && piCpWrtExact > piTop + 3u) {
+                        piCpWrtExact = piBas + (piCpWrtExact - (piTop + 4u));
+                        wrapBit = 0x20000000u;
+                    }
+                    mmioStore[0x3014 >> 1] = (piCpWrtExact & 0x1FFFFFE0u) | wrapBit;
+                    wparCount = 0u;
+                }
+            };
+            if (sizeBytes == 4u) {
+                PushWparByte((uint8_t)(val >> 24));
+                PushWparByte((uint8_t)(val >> 16));
+                PushWparByte((uint8_t)(val >> 8));
+                PushWparByte((uint8_t)(val & 0xFFu));
+            } else if (sizeBytes == 2u) {
+                PushWparByte((uint8_t)((val >> 8) & 0xFFu));
+                PushWparByte((uint8_t)(val & 0xFFu));
+            } else {
+                PushWparByte((uint8_t)(val & 0xFFu));
+            }
+            return;
+        }
+        if (sizeBytes == 4u) gx.WriteWord(val);
+        else if (sizeBytes == 2u) gx.WriteHalf((uint16_t)val);
+        else gx.WriteByte((uint8_t)val);
+        if (piTop > piBas) {
+            uint32_t oldW = GetCp32(0x34u) & 0x1FFFFFFFu;
+            piCpWrtExact += sizeBytes;
+            uint32_t wrapBit = mmioStore[0x3014 >> 1] & 0x20000000u;
+            if (piCpWrtExact > piTop + 3u) {
+                piCpWrtExact = piBas + (piCpWrtExact - (piTop + 4u));
+                wrapBit = 0x20000000u;
+            }
+            uint32_t newW = piCpWrtExact & 0x1FFFFFE0u;
+            mmioStore[0x3014 >> 1] = newW | wrapBit;
+            if (cpCr & 0x0010u) {
+                SetCp32(0x34u, newW);
+                SetCp32(0x38u, newW);
+                SetCp32(0x30u, 0u);
+                if ((cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed) {
+                    uint32_t brk = GetCp32(0x3Cu) & 0x1FFFFFFFu;
+                    if (newW == brk && oldW != newW) {
+                        cpBpArmed = true;
+                        cpBpReadyTb = GetTimeBaseTicks() + 12000ULL;
+                    }
+                }
+            }
+        }
+    }
+
+    inline void ProcessAxCommandList(uint32_t listAddr) {
+        if (!disc.isOpen || listAddr == 0u) return;
+
+        auto readU8P = [&](uint32_t phys) -> uint8_t {
+            const uint8_t* p = GuestToHost(phys, 1u);
+            return p ? *p : 0u;
+        };
+        auto readU16P = [&](uint32_t phys) -> uint16_t {
+            const uint8_t* p = GuestToHost(phys, 2u);
+            return p ? (uint16_t)(((uint16_t)p[0] << 8) | p[1]) : 0u;
+        };
+        auto readU32P = [&](uint32_t phys) -> uint32_t {
+            const uint8_t* p = GuestToHost(phys, 4u);
+            return p ? (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) : 0u;
+        };
+        auto writeU16V = [&](uint32_t va, uint16_t v) {
+            uint8_t* p = const_cast<uint8_t*>(GuestToHost(va & 0x1FFFFFFFu, 2u));
+            if (p) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xFFu); }
+        };
+        auto writeU32V = [&](uint32_t va, uint32_t v) {
+            uint8_t* p = const_cast<uint8_t*>(GuestToHost(va & 0x1FFFFFFFu, 4u));
+            if (p) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)((v >> 16) & 0xFFu); p[2] = (uint8_t)((v >> 8) & 0xFFu); p[3] = (uint8_t)(v & 0xFFu); }
+        };
+        auto readU8V  = [&](uint32_t va) -> uint8_t  { return readU8P(va & 0x1FFFFFFFu); };
+        auto readU16V = [&](uint32_t va) -> uint16_t { return readU16P(va & 0x1FFFFFFFu); };
+        auto readU32V = [&](uint32_t va) -> uint32_t { return readU32P(va & 0x1FFFFFFFu); };
+
+        struct AuxCmd { uint16_t gain; uint32_t writeAddr; uint32_t readAddr; };
+        AuxCmd auxCmds[4]{};
+        int numAuxCmds = 0;
+
+        uint32_t pbBase = 0u;
+        uint32_t outAddr = 0u;
+        uint32_t pos = listAddr;
+        for (int cmdIdx = 0; cmdIdx < 64; ++cmdIdx) {
+            uint16_t op = readU16V(pos);
+            pos += 2u;
+            if (op == 0x000Eu) break;
+            if (op <= 0x0004u) {
+                uint32_t arg = readU32V(pos);
+                pos += 4u;
+                if (op == 0x0004u) pbBase = arg;
+            } else if (op <= 0x0007u) {
+                if (numAuxCmds < 4) {
+                    auxCmds[numAuxCmds++] = { readU16V(pos), readU32V(pos + 2u), readU32V(pos + 6u) };
+                }
+                pos += 10u;
+            } else if (op == 0x0008u || op == 0x0009u) {
+                pos += 12u;
+            } else if (op == 0x000Au) {
+                pos += 8u;
+            } else if (op == 0x000Bu || op == 0x000Cu) {
+                pos += 6u;
+                outAddr = readU32V(pos);
+                pos += 4u;
+            } else if (op == 0x000Du) {
+                pos += 16u;
+            } else {
+                break;
+            }
+        }
+        if (outAddr == 0u) return;
+
+        int32_t mixL[96]{};
+        int32_t mixR[96]{};
+        uint32_t activeVoices = 0u;
+
+        if (pbBase != 0u) {
+            for (uint32_t vi = 0u; vi < 96u; ++vi) {
+                uint32_t pb = pbBase + vi * 320u;
+                if (readU16V(pb + 16u) != 1u) continue;
+
+                uint16_t loopFlag = readU16V(pb + 110u);
+                uint16_t fmt      = readU16V(pb + 112u);
+                uint32_t loopAddr = readU32V(pb + 114u);
+                uint32_t endAddr  = readU32V(pb + 118u);
+                uint32_t curAddr  = readU32V(pb + 122u);
+                if (endAddr == 0u) continue;
+
+                uint16_t vL = readU16V(pb + 20u);
+                uint16_t vR = readU16V(pb + 24u);
+                uint16_t vAuxAL = readU16V(pb + 28u);
+                uint16_t vAuxAR = readU16V(pb + 32u);
+                uint16_t vS = readU16V(pb + 52u);
+                int32_t gL = (int32_t)vL + ((int32_t)vAuxAL >> 1) + ((int32_t)vS >> 1);
+                int32_t gR = (int32_t)vR + ((int32_t)vAuxAR >> 1) + ((int32_t)vS >> 1);
+                if (gL > 0x8000) gL = 0x8000;
+                if (gR > 0x8000) gR = 0x8000;
+
+                int32_t veVol   = (int32_t)readU16V(pb + 180u);
+                int32_t veDelta = (int16_t)readU16V(pb + 182u);
+                uint32_t ratio  = ((uint32_t)readU16V(pb + 166u) << 16) | readU16V(pb + 168u);
+                uint32_t frac   = readU16V(pb + 170u);
+                if (ratio > 0x00100000u) ratio = 0x00080000u;
+
+                int16_t prevSmp = (int16_t)readU16V(pb + 176u);
+                int16_t curSmp  = (int16_t)readU16V(pb + 178u);
+
+                int16_t coefs[16]{};
+                if (fmt == 0u) {
+                    for (int c = 0; c < 16; ++c) coefs[c] = (int16_t)readU16V(pb + 126u + (uint32_t)c * 2u);
+                }
+                uint8_t predScale = readU8V(pb + 161u);
+                int16_t yn1 = (int16_t)readU16V(pb + 162u);
+                int16_t yn2 = (int16_t)readU16V(pb + 164u);
+
+                auto nextSample = [&](bool& stopped) -> int16_t {
+                    if (curAddr > endAddr) {
+                        if (loopFlag) {
+                            curAddr = loopAddr;
+                            if (fmt == 0u) {
+                                uint8_t lps = readU8V(pb + 191u);
+                                int16_t lyn1 = (int16_t)readU16V(pb + 192u);
+                                int16_t lyn2 = (int16_t)readU16V(pb + 194u);
+                                if (lps != 0u || lyn1 != 0 || lyn2 != 0) {
+                                    predScale = lps;
+                                    yn1 = lyn1;
+                                    yn2 = lyn2;
+                                } else if ((curAddr & 0xFu) < 2u) {
+                                    predScale = readU8P(((curAddr & ~0xFu) >> 1) & 0x1FFFFFFFu);
+                                    curAddr = (curAddr & ~0xFu) + 2u;
+                                }
+                            }
+                        } else {
+                            stopped = true;
+                            return 0;
+                        }
+                    }
+                    if (fmt == 10u) {
+                        int16_t smp = (int16_t)readU16P((curAddr << 1) & 0x1FFFFFFFu);
+                        ++curAddr;
+                        return smp;
+                    }
+                    if (fmt == 25u) {
+                        int16_t smp = (int16_t)((int8_t)readU8P(curAddr & 0x1FFFFFFFu) << 8);
+                        ++curAddr;
+                        return smp;
+                    }
+                    if (fmt == 0u) {
+                        if ((curAddr & 0xFu) < 2u) {
+                            predScale = readU8P(((curAddr & ~0xFu) >> 1) & 0x1FFFFFFFu);
+                            curAddr = (curAddr & ~0xFu) + 2u;
+                        }
+                        uint8_t b = readU8P((curAddr >> 1) & 0x1FFFFFFFu);
+                        int32_t nib = (curAddr & 1u) ? (int32_t)(b & 0x0Fu) : (int32_t)((b >> 4) & 0x0Fu);
+                        if (nib >= 8) nib -= 16;
+                        int32_t scale = 1 << (predScale & 0x0Fu);
+                        int32_t pred  = (predScale >> 4) & 0x07u;
+                        int32_t c1 = coefs[pred * 2], c2 = coefs[pred * 2 + 1];
+                        int32_t val = (((nib * scale) << 11) + 1024 + (c1 * (int32_t)yn1 + c2 * (int32_t)yn2)) >> 11;
+                        if (val > 32767) val = 32767;
+                        else if (val < -32768) val = -32768;
+                        yn2 = yn1;
+                        yn1 = (int16_t)val;
+                        ++curAddr;
+                        if ((curAddr & 0xFu) == 0u) {
+                            predScale = readU8P((curAddr >> 1) & 0x1FFFFFFFu);
+                            curAddr += 2u;
+                        }
+                        return (int16_t)val;
+                    }
+                    return 0;
+                };
+
+                bool stopped = false;
+                for (int s = 0; s < 96; ++s) {
+                    uint32_t f = frac + ratio;
+                    uint32_t adv = f >> 16;
+                    frac = f & 0xFFFFu;
+                    if (adv > 16u) adv = 16u;
+                    for (uint32_t step = 0u; step < adv && !stopped; ++step) {
+                        prevSmp = curSmp;
+                        curSmp = nextSample(stopped);
+                    }
+                    if (stopped) break;
+                    int32_t interp = (int32_t)prevSmp + ((((int32_t)curSmp - (int32_t)prevSmp) * (int32_t)frac) >> 16);
+                    int32_t amp = (interp * veVol) >> 15;
+                    mixL[s] += (amp * gL) >> 15;
+                    mixR[s] += (amp * gR) >> 15;
+                    veVol += veDelta;
+                    if (veVol < 0) veVol = 0;
+                    else if (veVol > 0x8000) veVol = 0x8000;
+                }
+
+                writeU32V(pb + 122u, curAddr);
+                writeU16V(pb + 160u, (uint16_t)((readU16V(pb + 160u) & 0xFF00u) | predScale));
+                writeU16V(pb + 162u, (uint16_t)yn1);
+                writeU16V(pb + 164u, (uint16_t)yn2);
+                writeU16V(pb + 170u, (uint16_t)frac);
+                writeU16V(pb + 176u, (uint16_t)prevSmp);
+                writeU16V(pb + 178u, (uint16_t)curSmp);
+                writeU16V(pb + 180u, (uint16_t)veVol);
+                static uint32_t s_axVoiceLogs = 0;
+                if (s_axVoiceLogs < 4u) {
+                    ++s_axVoiceLogs;
+                    Log("[AX-VOICE #" + std::to_string(s_axVoiceLogs) + "] idx=" + std::to_string(vi) +
+                        " fmt=" + std::to_string(fmt) + " vL=" + HexStr(vL) + " vR=" + HexStr(vR) +
+                        " auxL=" + HexStr(vAuxAL) + " ve=" + HexStr(veVol) + " ratio=" + HexStr(ratio) +
+                        " cur=" + HexStr(curAddr) + " end=" + HexStr(endAddr));
+                }
+                if (stopped) writeU16V(pb + 16u, 0u);
+                ++activeVoices;
+            }
+        }
+
+        for (int a = 0; a < numAuxCmds; ++a) {
+            if (auxCmds[a].writeAddr != 0u) {
+                uint8_t* wPtr = const_cast<uint8_t*>(GuestToHost(auxCmds[a].writeAddr & 0x1FFFFFFFu, 1536u));
+                if (wPtr) std::memset(wPtr, 0, 1536u);
+            }
+            if (auxCmds[a].readAddr != 0u) {
+                const uint8_t* rPtr = GuestToHost(auxCmds[a].readAddr & 0x1FFFFFFFu, 1152u);
+                if (rPtr) {
+                    auto readS32At = [&](size_t byteOff) -> int32_t {
+                        uint32_t u = ((uint32_t)rPtr[byteOff] << 24) | ((uint32_t)rPtr[byteOff + 1] << 16) |
+                                     ((uint32_t)rPtr[byteOff + 2] << 8) | (uint32_t)rPtr[byteOff + 3];
+                        return (int32_t)u;
+                    };
+                    int32_t auxPeak = 0;
+                    for (int s = 0; s < 96; ++s) {
+                        int32_t vl = std::abs(readS32At((size_t)s * 4u));
+                        int32_t vr = std::abs(readS32At(384u + (size_t)s * 4u));
+                        int32_t vs = std::abs(readS32At(768u + (size_t)s * 4u));
+                        auxPeak = std::max(auxPeak, std::max(vl, std::max(vr, vs)));
+                    }
+                    if (auxPeak > 0) {
+                        int shift = (auxPeak > 0x00FFFFFF) ? 16 : ((auxPeak > 0x0001FFFF) ? 8 : 0);
+                        int32_t g = (int32_t)auxCmds[a].gain;
+                        if (g == 0) g = 0x8000;
+                        for (int s = 0; s < 96; ++s) {
+                            int32_t al = readS32At((size_t)s * 4u) >> shift;
+                            int32_t ar = readS32At(384u + (size_t)s * 4u) >> shift;
+                            int32_t as = readS32At(768u + (size_t)s * 4u) >> shift;
+                            int32_t sl = al + ((as * 2) / 3);
+                            int32_t sr = ar + ((as * 2) / 3);
+                            mixL[s] += (sl * g) >> 15;
+                            mixR[s] += (sr * g) >> 15;
+                        }
+                    }
+                }
+            }
+        }
+
+        uint8_t* outPtr = const_cast<uint8_t*>(GuestToHost(outAddr & 0x1FFFFFFFu, 384u));
+        if (outPtr) {
+            int32_t peak = 0;
+            for (int s = 0; s < 96; ++s) {
+                int32_t l = std::clamp(mixL[s], -32768, 32767);
+                int32_t r = std::clamp(mixR[s], -32768, 32767);
+                peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
+                uint16_t ul = (uint16_t)(int16_t)l;
+                uint16_t ur = (uint16_t)(int16_t)r;
+                outPtr[s * 4 + 0] = (uint8_t)(ul >> 8);
+                outPtr[s * 4 + 1] = (uint8_t)(ul & 0xFFu);
+                outPtr[s * 4 + 2] = (uint8_t)(ur >> 8);
+                outPtr[s * 4 + 3] = (uint8_t)(ur & 0xFFu);
+            }
+        }
+    }
+
+    void HandleMMIO_Write(uint32_t addr, uint32_t val, uint8_t width = 4u) {
         if (addr == 0xCC00100A) {
+            gx.peStatus = (uint16_t)((gx.peStatus & ~0x0003u) | (val & 0x0003u));
             if (val & 0x04u) gx.peStatus &= ~0x0004u;
             if (val & 0x08u) gx.peStatus &= ~0x0008u;
             return;
         }
         if (addr == 0xCC00500A) {
-            dspCsr = (uint16_t)(val & ~0x0601u);
-            if (val & 0x0001u) {
-                dspMailReady = false;
-                dspDmaDone = false;
+            if (!disc.isOpen) {
+                dspCsr = (uint16_t)(val & ~0x0601u);
+                if (val & 0x0001u) {
+                    dspMailReady = false;
+                    dspDmaDone = false;
+                }
+                if ((val & 0x0800u) && !(val & 0x0004u) && !(val & 0x0001u)) {
+                    dspMailReady = true;
+                }
+                return;
             }
-            if ((val & 0x0800u) && !(val & 0x0004u) && !(val & 0x0001u)) {
-                dspMailReady = true;
+            uint16_t curInt = (dspCsr & 0x00A8u) & ~(uint16_t)(val & 0x00A8u);
+            bool reset = (val & 0x0001u) != 0;
+            bool piInt = (val & 0x0002u) != 0;
+            bool halt  = (val & 0x0004u) != 0;
+            dspCsr = (uint16_t)((val & ~0x06ABu) | curInt);
+            if (reset) {
+                dspOutMails.clear();
+                dspTaskBooted = false;
+                dspBootExpectVec = false;
+                dspAxCmdListNext = false;
+                dspIromBootPending = ((val & 0x0800u) != 0);
+                dspInitMailArmed = false;
+                dspResumeArmed = false;
+            } else {
+                if (val & 0x0800u) dspIromBootPending = true;
+                if (!halt && dspIromBootPending && !dspTaskBooted) {
+                    dspIromBootPending = false;
+                    dspOutMails.push_back(0x8071FEEDu);
+                }
+                if (piInt && dspTaskBooted) {
+                    dspResumeArmed = true;
+                    dspResumeReadyTb = GetTimeBaseTicks() + 1500ULL;
+                }
             }
             return;
         }
         if (addr == 0xCC005028) {
             dspDmaDone = true;   // Segnala completamento DMA ARAM
             dspMailReady = true; // Segnala mail di risposta DSP disponibile
+            if (disc.isOpen) dspCsr |= 0x0020u; // ARINT
             return;
         }
         if (addr == 0xCC005004 || addr == 0xCC005000 || addr == 0xCC005002) {
-            dspDmaDone = false;
-            dspMailReady = false;
+            if (!disc.isOpen) {
+                dspDmaDone = false;
+                dspMailReady = false;
+                return;
+            }
+            if (addr == 0xCC005004) return;
+            auto HandleMailWord = [&](uint32_t w) {
+                if (!dspTaskBooted) {
+                    if (dspBootExpectVec) {
+                        dspBootExpectVec = false;
+                        dspTaskBooted = true;
+                        dspInitMailArmed = true;
+                        dspInitReadyTb = GetTimeBaseTicks() + 4000ULL;
+                    } else if (w == 0x80F3D001u || w == 0x80F4D001u) {
+                        dspBootExpectVec = true;
+                    }
+                } else {
+                    if (dspAxCmdListNext) {
+                        dspAxCmdListNext = false;
+                        ProcessAxCommandList(w);
+                        dspResumeArmed = true;
+                        dspResumeReadyTb = GetTimeBaseTicks() + 1500ULL;
+                    } else if ((w & 0xFFFF0000u) == 0xBABE0000u) {
+                        dspAxCmdListNext = true;
+                    }
+                }
+            };
+            if (addr == 0xCC005000) {
+                if (width == 4u || val > 0xFFFFu) HandleMailWord(val);
+                else dspInHi = (uint16_t)val;
+            } else {
+                HandleMailWord(((uint32_t)dspInHi << 16) | (val & 0xFFFFu));
+            }
+            return;
+        }
+        if (disc.isOpen && addr == 0xCC005036u) {
+            mmioStore[0x5036u >> 1] = (uint16_t)val;
+            if (val & 0x8000u) {
+                uint32_t dmaLen = (val & 0x7FFFu) << 5;
+                uint64_t ticks = std::max<uint64_t>(45000ULL, (uint64_t)dmaLen * 474ULL);
+                aiDmaPeriodTb = ticks;
+                if (!aiDmaArmed) {
+                    aiDmaArmed = true;
+                    aiDmaStartTb = GetTimeBaseTicks();
+                    aiDmaReadyTb = aiDmaStartTb + ticks;
+                }
+            } else {
+                aiDmaArmed = false;
+            }
             return;
         }
         // 1. WGPIPE: invio diretto di dati grafici al command processor
         if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
-            gx.WriteWord(val);
+            HandleWgPipeWrite(4u, val);
             return;
         }
 
-        // 2. Hollywood Mailbox IPC (Starlet/IOS): supporto completo a specchio 0xCD000000, 0xCD800000 e 0xCD006C00
-        if (addr == 0xCD000000 || addr == 0xCD800000 || addr == 0xCD006C00) {
+        // CP Control / Clear / FIFO Registers (0xCC000002..0xCC00003E)
+        if (addr == 0xCC000002u) {
+            cpCr = (uint16_t)val;
+            mmioStore[0x0002u >> 1] = cpCr;
+            if (!(cpCr & 0x0002u)) {
+                cpSr &= ~0x0010u;
+                cpBpArmed = false;
+            } else if (disc.isOpen) {
+                DrainSplitCpFifo();
+                uint32_t rptr = GetCp32(0x38u) & 0x1FFFFFFFu;
+                uint32_t brk  = GetCp32(0x3Cu) & 0x1FFFFFFFu;
+                if ((cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed && rptr == brk) {
+                    cpBpArmed = true;
+                    cpBpReadyTb = GetTimeBaseTicks() + 12000ULL;
+                }
+            }
+            return;
+        }
+        if (addr == 0xCC000004u) {
+            if (val & 0x0001u) cpSr &= ~0x0001u;
+            if (val & 0x0002u) cpSr &= ~0x0002u;
+            mmioStore[0x0004u >> 1] = (uint16_t)val;
+            return;
+        }
+        if (disc.isOpen && addr >= 0xCC000020u && addr <= 0xCC00003Eu) {
+            mmioStore[(addr & 0xFFFFu) >> 1] = val & 0xFFFFu;
+            DrainSplitCpFifo();
+            if ((addr == 0xCC00003Cu || addr == 0xCC00003Eu) && (cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed) {
+                uint32_t rptr = GetCp32(0x38u) & 0x1FFFFFFFu;
+                uint32_t brk  = GetCp32(0x3Cu) & 0x1FFFFFFFu;
+                if (rptr == brk) {
+                    cpBpArmed = true;
+                    cpBpReadyTb = GetTimeBaseTicks() + 12000ULL;
+                }
+            }
+            return;
+        }
+
+        // PI Interrupt Cause / Mask & PI CPU FIFO (0xCC003000..0xCC003016)
+        if (addr == 0xCC003000) {
+            piIntSr &= ~val;
+            return;
+        }
+        if (addr == 0xCC003004) {
+            piIntMr = val;
+            return;
+        }
+        if (addr == 0xCC003014u) {
+            mmioStore[0x3014u >> 1] = val;
+            piCpWrtExact = val & 0x1FFFFFFFu;
+            wparCount = 0u;
+            return;
+        }
+        // Hollywood PPCIRQFLAG / PPCIRQMASK (0xCD000030 / 0xCD000034)
+        if (addr == 0xCD000030 || addr == 0xCD800030) {
+            hwIrqFlag &= ~val;
+            if (disc.isOpen && (((ipcCtrl & 0x14u) == 0x14u) || ((ipcCtrl & 0x22u) == 0x22u))) {
+                hwIrqFlag |= 0x40000000u;
+            }
+            if ((hwIrqFlag & hwIrqMask) == 0) piIntSr &= ~0x00004000u;
+            else piIntSr |= 0x00004000u;
+            return;
+        }
+        if (addr == 0xCD000034 || addr == 0xCD800034) {
+            hwIrqMask = val;
+            if ((hwIrqFlag & hwIrqMask) != 0) piIntSr |= 0x00004000u;
+            return;
+        }
+
+        // 2. Audio Interface Registers (0xCD006C00..0C su Wii) e Hollywood Mailbox IPC
+        if (disc.isOpen && (addr & 0xFFFFFFF0u) == 0xCD006C00u) {
+            if (addr == 0xCD006C00u) {
+                if (val & 0x08u) aiCtrl &= ~0x08u;
+                if (val & 0x20u) aiSampleCnt = 0;
+                aiCtrl = (val & ~0x28u) | (aiCtrl & 0x08u);
+                if ((aiCtrl & 0x0Cu) == 0x0Cu) piIntSr |= 0x00000020u;
+                else piIntSr &= ~0x00000020u;
+            } else if (addr == 0xCD006C04u) {
+                aiVol = val;
+            } else if (addr == 0xCD006C0Cu) {
+                aiItTarget = val;
+            }
+            return;
+        }
+        if (addr == 0xCD000000 || addr == 0xCD800000 || (!disc.isOpen && addr == 0xCD006C00)) {
             ipcPpcMsg = val;
-            if (val != 0 && (val >= 0x80000000u || (val >= 0x00010000u && val < MEM1_SIZE) || ((val >> 24) == 0x10))) {
+            if (!disc.isOpen && val != 0 && (val >= 0x80000000u || (val >= 0x00010000u && val < MEM1_SIZE) || ((val >> 24) == 0x10))) {
                 ios.ProcessRequest(mem1, MEM1_SIZE, mem2, MEM2_SIZE, val);
                 ipcArmMsg = val;
                 ipcProcessedMsg = val;
             }
             return;
         }
-        if (addr == 0xCD000004 || addr == 0xCD800004 || addr == 0xCD006C04) {
-            if ((val & 0x01u) && ipcPpcMsg != 0 && ipcProcessedMsg != ipcPpcMsg) {
-                ios.ProcessRequest(mem1, MEM1_SIZE, mem2, MEM2_SIZE, ipcPpcMsg);
-                ipcArmMsg = ipcPpcMsg;
-                ipcProcessedMsg = ipcPpcMsg;
+        if (addr == 0xCD000004 || addr == 0xCD800004 || (!disc.isOpen && addr == 0xCD006C04)) {
+            uint32_t nextCtrl = ipcCtrl;
+            nextCtrl = (nextCtrl & ~0x30u) | (val & 0x30u); // preserva IY1 (0x10) e IY2 (0x20)
+            if (val & 0x02u) nextCtrl &= ~0x02u;             // Y2 clear on write 1
+            if (val & 0x04u) nextCtrl &= ~0x04u;             // Y1 clear on write 1
+            if (val & 0x08u) nextCtrl &= ~0x01u;             // X2 clear X1
+            auto FlushIpcQueue = [&]() {
+                if (!disc.isOpen) return;
+                if ((ipcCtrl & 0x04u) == 0 && !pendingIpcReplies.empty()) {
+                    uint32_t replyAddr = pendingIpcReplies.front();
+                    pendingIpcReplies.pop_front();
+                    ipcArmMsg = replyAddr;
+                    ipcCtrl |= 0x04u;
+                    if (ipcCtrl & 0x30u) {
+                        hwIrqFlag |= 0x40000000u;
+                        if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
+                    }
+                }
+            };
+            if ((val & 0x01u) && ipcPpcMsg != 0) {
+                bool readyNow = true;
+                std::vector<uint32_t> extraReady;
+                if (disc.isOpen || ipcProcessedMsg != ipcPpcMsg) {
+                    readyNow = ios.ProcessRequest(mem1, MEM1_SIZE, mem2, MEM2_SIZE, ipcPpcMsg, &extraReady);
+                    ipcProcessedMsg = ipcPpcMsg;
+                }
+                uint32_t ipcCmd = Read32(ipcPpcMsg);
+                int32_t  ipcRet = (int32_t)Read32(ipcPpcMsg + 4);
+                uint32_t ipcFd  = Read32(ipcPpcMsg + 8);
+                uint32_t ipcArg = Read32(ipcPpcMsg + 12);
+                std::string extra;
+                if (ipcCmd == 1 && ipcArg != 0) {
+                    for (int k = 0; k < 48; ++k) {
+                        uint8_t ch = Read8(ipcArg + k);
+                        if (ch == 0) break;
+                        extra.push_back((ch >= 0x20 && ch < 0x7F) ? (char)ch : '?');
+                    }
+                    if (extra == "/dev/di" && ipcRet >= 0) diFd = ipcRet;
+                } else if (ipcCmd == 7) {
+                    uint32_t inCnt = Read32(ipcPpcMsg + 16), outCnt = Read32(ipcPpcMsg + 20);
+                    extra = " in=" + std::to_string(inCnt) + " out=" + std::to_string(outCnt) +
+                            (readyNow ? "" : " DEFERRED");
+                }
+                bool deferDi = (disc.isOpen && ipcCmd == 6 && (int32_t)ipcFd == diFd && diFd >= 0 &&
+                                (ipcArg == 0x71u || ipcArg == 0x8Du || ipcArg == 0x70u));
+                nextCtrl = (nextCtrl & ~0x01u) | 0x02u;      // imposta Y2 (ACK X1)
+                if (!disc.isOpen) {
+                    ipcArmMsg = ipcPpcMsg;
+                    nextCtrl |= 0x06u;
+                    if (nextCtrl & 0x30u) {
+                        hwIrqFlag |= 0x40000000u;
+                        if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
+                    }
+                }
+                ipcCtrl = disc.isOpen ? nextCtrl : ((nextCtrl & ~0x09u) | 0x36u);
+                if (disc.isOpen) {
+                    if (readyNow) {
+                        if (deferDi) {
+                            delayedIpcReplies.push_back({ ipcPpcMsg, GetTimeBaseTicks() + 12000ULL });
+                        } else {
+                            pendingIpcReplies.push_back(ipcPpcMsg);
+                        }
+                    }
+                    for (uint32_t r : extraReady) {
+                        if (r != 0) pendingIpcReplies.push_back(r);
+                    }
+                    FlushIpcQueue();
+                    if ((ipcCtrl & 0x02u) && (ipcCtrl & 0x20u)) {
+                        hwIrqFlag |= 0x40000000u;            // ACK Y2 IRQ
+                        if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
+                    }
+                }
+                static int s_ipcLogCount = 0;
+                static int s_ipcOpenLogCount = 0;
+                static int s_diReadLogCount = 0;
+                bool logOpen = (ipcCmd == 1 && s_ipcOpenLogCount < 64);
+                bool logDi = ((int32_t)ipcFd == diFd && diFd >= 0 && (ipcCmd == 6 || ipcCmd == 7) && s_diReadLogCount < 24);
+                if (s_ipcLogCount < 64 || logOpen || logDi) {
+                    if (s_ipcLogCount < 64) ++s_ipcLogCount;
+                    if (logOpen) ++s_ipcOpenLogCount;
+                    if (logDi) {
+                        ++s_diReadLogCount;
+                        if (ipcCmd == 6 && (ipcArg == 0x71u || ipcArg == 0x8Du)) {
+                            uint32_t inPtr = Read32(ipcPpcMsg + 16);
+                            uint32_t rdLen = inPtr ? Read32(inPtr + 4u) : 0u;
+                            uint64_t rdOff = inPtr ? ((uint64_t)Read32(inPtr + 8u) << 2) : 0ULL;
+                            extra += " diRead off=" + HexStr((uint32_t)(rdOff >> 32)) + ":" + HexStr((uint32_t)rdOff) +
+                                     " len=" + HexStr(rdLen);
+                        }
+                    }
+                    Log("[IPC] req=" + HexStr(ipcPpcMsg) + " cmd=" + std::to_string(ipcCmd) +
+                        " fd=" + std::to_string((int32_t)ipcFd) + " arg=" + HexStr(ipcArg) +
+                        " ret=" + std::to_string(ipcRet) + (extra.empty() ? "" : (" [" + extra + "]")));
+                }
+                if (auto bt = ios.GetUsbBt()) {
+                    while (!bt->debugLogs.empty()) {
+                        Log(bt->debugLogs.front());
+                        bt->debugLogs.erase(bt->debugLogs.begin());
+                    }
+                }
+                return;
             }
-            ipcCtrl = (val & ~0x09u) | 0x36u;
+            ipcCtrl = disc.isOpen ? nextCtrl : ((nextCtrl & ~0x09u) | 0x36u);
+            FlushIpcQueue();
             return;
         }
 
@@ -500,14 +1406,14 @@ public:
     }
 
     // ================= ESECUZIONE NATIVA & FALLBACK CPU =================
-    bool Step(PPCContext* ctx, bool* outReturned = nullptr);
+    bool Step(PPCContext* ctx, bool* outReturned = nullptr, std::vector<uint32_t>* interpCallStack = nullptr);
 
     void Execute(PPCContext* ctx, uint32_t startAddr, uint64_t maxInstructions = 0) {
         ctx->pc = startAddr;
         uint64_t count = 0;
         while (ctx->pc != 0) {
             bool returned = false;
-            if (!Step(ctx, &returned)) break;
+            if (!Step(ctx, &returned, nullptr)) break;
             if (returned && count > 0) break;
             count++;
             if (maxInstructions && count >= maxInstructions) break;
@@ -518,8 +1424,24 @@ public:
         DispatchIndirectBranch(ctx, targetAddress);
     }
 
+    static inline bool IsValidCodeTarget(uint32_t targetAddress) {
+        if ((targetAddress & 3u) != 0) return false;
+        return (targetAddress >= 0x00000100u && targetAddress < 0x01800000u) ||
+               (targetAddress >= 0x80000100u && targetAddress < 0x88000000u) ||
+               (targetAddress >= 0x10000000u && targetAddress < 0x13400000u) ||
+               (targetAddress >= 0x90000000u && targetAddress < 0x93400000u);
+    }
+
     inline void DispatchIndirectBranch(PPCContext* ctx, uint32_t targetAddress) {
-        if (targetAddress < 0x80003000u || targetAddress >= 0x88000000u || (targetAddress & 3u) != 0) {
+        if (targetAddress == MAGIC_IRQ_RETURN) {
+            ctx->pc = MAGIC_IRQ_RETURN;
+            return;
+        }
+        bool isMem1Phys = (targetAddress >= 0x00000100u && targetAddress < 0x01800000u);
+        bool isMem1Virt = (targetAddress >= 0x80000100u && targetAddress < 0x88000000u);
+        bool isMem2Phys = (targetAddress >= 0x10000000u && targetAddress < 0x13400000u);
+        bool isMem2Virt = (targetAddress >= 0x90000000u && targetAddress < 0x93400000u);
+        if ((!isMem1Phys && !isMem1Virt && !isMem2Phys && !isMem2Virt) || (targetAddress & 3u) != 0) {
             static uint32_t s_badBranchLogs = 0;
             if (s_badBranchLogs < 16) {
                 ++s_badBranchLogs;
@@ -530,8 +1452,7 @@ public:
             }
             return;
         }
-        uint8_t top = (targetAddress >> 24) & 0xF8;
-        if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
+        if (isMem1Phys || isMem1Virt) {
             uint32_t idx = (targetAddress & (MEM1_SIZE - 1)) >> 2;
             if (idx < (MEM1_SIZE / 4)) {
                 auto func = dispatchTable[idx];
@@ -540,29 +1461,380 @@ public:
                     return;
                 }
             }
+        } else {
+            static uint32_t s_mem2CallLogs = 0;
+            if (s_mem2CallLogs < 16) {
+                ++s_mem2CallLogs;
+                Log("[MEM2-CALL] target=" + HexStr(targetAddress) + " LR=" + HexStr(ctx->lr) +
+                    " r3=" + HexStr(ctx->r[3]) + " r4=" + HexStr(ctx->r[4]));
+            }
         }
         ctx->pc = targetAddress;
+        std::vector<uint32_t> interpCallStack;
+        interpCallStack.reserve(64);
         uint64_t maxSteps = 2000000000ULL;
-        while (ctx->pc != 0 && maxSteps-- > 0) {
+        while (ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN && maxSteps-- > 0) {
+            if (disc.isOpen && !deliveringIrq && (ctx->msr & 0x8000u) && ((++pollCounter & 0x3FFu) == 0u)) {
+                if ((pollCounter & 0xFFFFu) == 0u) Sleep(1);
+                CheckPendingInterrupts(ctx);
+                if (rfiUnwind || ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) return;
+            }
             uint8_t curTop = (ctx->pc >> 24) & 0xF8;
             if (curTop == 0x80 || curTop == 0x00 || curTop == 0xC0 || curTop == 0xE0) {
-                uint32_t idx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
-                if (idx < (MEM1_SIZE / 4)) {
-                    auto func = dispatchTable[idx];
+                uint32_t curIdx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
+                if (curIdx < (MEM1_SIZE / 4)) {
+                    auto func = dispatchTable[curIdx];
                     if (func) {
                         func(ctx);
+                        if (rfiUnwind) return;
+                        if (!interpCallStack.empty()) {
+                            ctx->pc = ctx->lr;
+                            if (ctx->pc == interpCallStack.back()) interpCallStack.pop_back();
+                            continue;
+                        }
                         return;
                     }
                 }
             }
+            if (interpCallStack.size() >= 180) {
+                Log("[RSO] Stopping runaway RSO recursion depth=" + std::to_string(interpCallStack.size()) + " sp=" + HexStr(ctx->r[1]));
+                break;
+            }
             bool returned = false;
-            if (!Step(ctx, &returned)) break;
-            if (returned) return;
+            if (!Step(ctx, &returned, &interpCallStack)) break;
+            if (rfiUnwind) return;
+            if (returned && interpCallStack.empty()) return;
         }
     }
+
+    inline void CheckPendingInterrupts(PPCContext* ctx);
 };
 
 extern NativeWiiRuntime g_Memory;
+extern PPCContext g_GameContext;
+
+inline void CALLBACK GuestFiberTrampoline(LPVOID) {
+    uint32_t startPc = g_Memory.pendingFiberStartPc;
+    g_Memory.DispatchIndirectBranch(&g_GameContext, startPc);
+    if (g_Memory.bootFiber && GetCurrentFiber() != g_Memory.bootFiber) {
+        SwitchToFiber(g_Memory.bootFiber);
+    }
+}
+
+inline void CALLBACK GuestIdleFiberTrampoline(LPVOID) {
+    while (true) {
+        g_GameContext.msr |= 0x8000u;
+        if (g_Memory.idleResumePc != 0) {
+            uint32_t entry = g_Memory.idleResumePc;
+            g_Memory.idleResumePc = 0;
+            g_Memory.rfiUnwind = false;
+            g_Memory.DispatchIndirectBranch(&g_GameContext, entry);
+            g_Memory.rfiUnwind = false;
+            g_Memory.deliveringIrq = false;
+        } else {
+            g_Memory.CheckPendingInterrupts(&g_GameContext);
+            g_Memory.rfiUnwind = false;
+            g_Memory.deliveringIrq = false;
+            if (g_Memory.activeGuestThread == 0) {
+                Sleep(1);
+            }
+        }
+    }
+}
+
+inline void NativeWiiRuntime::EnsureIdleFiber() {
+    if (!idleFiber) {
+        idleFiber = CreateFiber(2 * 1024 * 1024, GuestIdleFiberTrampoline, nullptr);
+    }
+}
+
+inline bool NativeWiiRuntime::ConsumeWokeFromIdle(PPCContext* ctx) {
+    if (!wokeFromIdle) return false;
+    wokeFromIdle = false;
+    if (ctx->pc == MAGIC_IRQ_RETURN) return true;
+    if (wokeResumePc != 0) {
+        ctx->pc = wokeResumePc;
+        wokeResumePc = 0;
+    }
+    // OSSaveContext returns 1 when thread context is resumed by OSLoadContext
+    ctx->r[3] = 1;
+    for (int s = 0; s < 64; ++s) {
+        bool ret = false;
+        if (!Step(ctx, &ret) || ret) break;
+    }
+    return true;
+}
+
+inline bool NativeWiiRuntime::ShouldUnwindRfi(PPCContext* ctx) {
+    if (rfiUnwind) return true;
+    return ConsumeWokeFromIdle(ctx);
+}
+
+inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
+    if (!disc.isOpen || deliveringIrq || !(ctx->msr & 0x8000u)) return;
+
+    uint64_t nowTb = GetTimeBaseTicks();
+    if (nowTb - lastViTbTicks >= 1012500ULL) {
+        lastViTbTicks = nowTb;
+        piIntSr |= 0x00000100u; // VI Retrace Interrupt
+        mmioStore[0x2030 >> 1] |= 0x8000u; // VI_DI0.INT asserted
+        beamPos = 1u;
+    }
+
+    // Pump /dev/usb/oh1/57e/305 (Wii BT HCI/ACL + periodic Wiimote HID reports) + deferred /dev/di replies
+    {
+        while (!delayedIpcReplies.empty() && nowTb >= delayedIpcReplies.front().readyTb) {
+            pendingIpcReplies.push_back(delayedIpcReplies.front().msgAddr);
+            delayedIpcReplies.pop_front();
+        }
+        std::vector<uint32_t> btReady;
+        ios.PollUsbBt(mem1, MEM1_SIZE, mem2, MEM2_SIZE, nowTb, btReady);
+        for (uint32_t r : btReady) {
+            if (r != 0) pendingIpcReplies.push_back(r);
+        }
+        if ((ipcCtrl & 0x04u) == 0 && !pendingIpcReplies.empty()) {
+            uint32_t replyAddr = pendingIpcReplies.front();
+            pendingIpcReplies.pop_front();
+            ipcArmMsg = replyAddr;
+            ipcCtrl |= 0x04u;
+            if (ipcCtrl & 0x30u) {
+                hwIrqFlag |= 0x40000000u;
+                if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
+            }
+        }
+        if (auto bt = ios.GetUsbBt()) {
+            while (!bt->debugLogs.empty()) {
+                Log(bt->debugLogs.front());
+                bt->debugLogs.erase(bt->debugLogs.begin());
+            }
+        }
+        if (disc.isOpen && (((ipcCtrl & 0x14u) == 0x14u) || ((ipcCtrl & 0x22u) == 0x22u))) {
+            hwIrqFlag |= 0x40000000u;
+            if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
+        }
+        if (cpBpArmed && nowTb >= cpBpReadyTb) {
+            cpBpArmed = false;
+            if (cpCr & 0x0002u) cpSr |= 0x0010u;
+        }
+        if (dspInitMailArmed && nowTb >= dspInitReadyTb) {
+            dspInitMailArmed = false;
+            dspOutMails.push_back(0xDCD10000u);
+            dspCsr |= 0x0080u;
+        }
+        if (dspResumeArmed && nowTb >= dspResumeReadyTb) {
+            dspResumeArmed = false;
+            dspOutMails.push_back(0xDCD10001u);
+            dspCsr |= 0x0080u;
+        }
+        if (aiDmaArmed && nowTb >= aiDmaReadyTb) {
+            if (dspResumeArmed || (dspCsr & 0x0080u)) {
+                aiDmaReadyTb = nowTb + 2000ULL; // Consegna prima DSPINT (0xDCD10001) di AIDINT
+            } else {
+                uint16_t lenCtrl = (uint16_t)(mmioStore[0x5036u >> 1] & 0xFFFFu);
+                if (lenCtrl & 0x8000u) {
+                    uint32_t dmaLen = (lenCtrl & 0x7FFFu) << 5;
+                    uint64_t ticks = std::max<uint64_t>(45000ULL, (uint64_t)dmaLen * 474ULL);
+                    aiDmaPeriodTb = ticks;
+                    aiDmaStartTb = nowTb;
+                    aiDmaReadyTb = nowTb + ticks;
+                    if (onAiDma && dmaLen >= 4u) {
+                        uint32_t hi = mmioStore[0x5030u >> 1] & 0x1FFFu;
+                        uint32_t lo = mmioStore[0x5032u >> 1] & 0xFFE0u;
+                        uint32_t phys = ((hi << 16) | lo) & 0x1FFFFFFFu;
+                        const uint8_t* ptr = GuestToHost(phys, dmaLen);
+                        if (ptr) {
+                            onAiDma(reinterpret_cast<const int16_t*>(ptr), dmaLen / 2u);
+                        }
+                    }
+                    dspCsr |= 0x0008u; // AIDINT
+                } else {
+                    aiDmaArmed = false;
+                }
+            }
+        }
+    }
+
+    // Check Decrementer (0x80000900)
+    if (decArmed && Read32(0x80000900u) != 0u) {
+        uint64_t elapsed = nowTb - decStartTb;
+        if (elapsed >= (uint64_t)decStartVal) {
+            decArmed = false;
+            ctx->dec = 0xFFFFFFFFu;
+            uint32_t preDecThread = activeGuestThread;
+            if (preDecThread != 0) SaveFiberFpu(preDecThread, ctx);
+            deliveringIrq = true;
+            rfiUnwind = false;
+            if (diagLogCount < 48) {
+                ++diagLogCount;
+                Log("[IRQ] DEC 0x80000900 fire, curThread=" + HexStr(Read32(0x800000E4u)));
+            }
+            uint32_t savedPc = ctx->pc;
+            ctx->srr0 = MAGIC_IRQ_RETURN;
+            ctx->srr1 = ctx->msr;
+            ctx->msr &= ~0x8000u;
+            DispatchIndirectBranch(ctx, 0x80000900u);
+            rfiUnwind = false;
+            ctx->pc = savedPc;
+            deliveringIrq = false;
+            if (preDecThread != 0 && activeGuestThread == preDecThread) {
+                RestoreFiberFpu(preDecThread, ctx);
+            }
+        }
+    }
+
+    if (Read32(0x80000500u) == 0u) return; // OSExceptionInit non ancora eseguito
+
+    uint32_t activeSr = ComputePiIntSr();
+    if ((activeSr & piIntMr) == 0) return;
+
+    deliveringIrq = true;
+    for (int iter = 0; iter < 32; ++iter) {
+        uint32_t srNow = ComputePiIntSr();
+        uint32_t pending = srNow & piIntMr;
+        if (pending == 0 || !(ctx->msr & 0x8000u)) break;
+
+        if (diagLogCount < 32) {
+            ++diagLogCount;
+            Log("[IRQ] ExtInt pending=" + HexStr(pending) + " piSr=" + HexStr(srNow) + " piMr=" + HexStr(piIntMr) +
+                " peSr=" + HexStr(gx.peStatus) + " hwFlag=" + HexStr(hwIrqFlag) + " hwMask=" + HexStr(hwIrqMask) +
+                " osMaskC4=" + HexStr(Read32(0x800000C4u)) + " C8=" + HexStr(Read32(0x800000C8u)) +
+                " ipcCtrl=" + HexStr(ipcCtrl) + " curCtx=" + HexStr(Read32(0x800000D4u)));
+        }
+
+        uint32_t beforeArm  = ipcArmMsg;
+        uint32_t beforeCtrl = ipcCtrl;
+        uint16_t beforePe   = gx.peStatus;
+        uint16_t beforeCpSr = cpSr;
+        uint16_t beforeCpCr = cpCr;
+        uint16_t beforeDsp  = dspCsr;
+        uint32_t preIrqThread = activeGuestThread;
+        if (preIrqThread != 0) SaveFiberFpu(preIrqThread, ctx);
+        rfiUnwind = false;
+        uint32_t savedPc = ctx->pc;
+        ctx->srr0 = MAGIC_IRQ_RETURN;
+        ctx->srr1 = ctx->msr;
+        ctx->msr &= ~0x8000u;
+        DispatchIndirectBranch(ctx, 0x80000500u);
+        rfiUnwind = false;
+        ctx->pc = savedPc;
+        if (preIrqThread != 0 && activeGuestThread == preIrqThread) {
+            RestoreFiberFpu(preIrqThread, ctx);
+        }
+
+        uint32_t srAfter = ComputePiIntSr();
+        if ((srAfter & piIntMr) == pending && ipcArmMsg == beforeArm && ipcCtrl == beforeCtrl &&
+            gx.peStatus == beforePe && cpSr == beforeCpSr && cpCr == beforeCpCr && dspCsr == beforeDsp) {
+            // Handler non ha azzerato i bit pendenti (es. IRQ mascherata in 0x800000C4): non scartare dspCsr!
+            piIntSr &= ~pending;
+            break;
+        }
+    }
+    deliveringIrq = false;
+}
+
+inline void PumpInterruptsIfNeeded(PPCContext* ctx) {
+    if (!g_Memory.disc.isOpen || g_Memory.deliveringIrq) return;
+    if ((ctx->msr & 0x8000u) == 0) return;
+    if ((++g_Memory.pollCounter & 0x3FFu) == 0u) {
+        if ((g_Memory.pollCounter & 0xFFFFu) == 0u) {
+            Sleep(1);
+        }
+        g_Memory.CheckPendingInterrupts(ctx);
+    }
+}
+
+inline void PPC_SetMSR(PPCContext* ctx, uint32_t newMsr) {
+    uint32_t oldMsr = ctx->msr;
+    ctx->msr = newMsr;
+    if ((newMsr & 0x8000u) && g_Memory.disc.isOpen && g_Memory.Read32(0x800000E4u) == 0u &&
+        g_Memory.activeGuestThread != 0 && GetCurrentFiber() != g_Memory.idleFiber) {
+        uint32_t sleepingThread = g_Memory.activeGuestThread;
+        g_Memory.EnsureBootFiber();
+        g_Memory.EnsureIdleFiber();
+        if (g_Memory.idleFiber) {
+            g_Memory.SaveFiberFpu(sleepingThread, ctx);
+            g_Memory.fibers[sleepingThread].handle = GetCurrentFiber();
+            g_Memory.fibers[sleepingThread].parkedInIdle = true;
+            g_Memory.idleResumePc = ctx->lr;
+            g_Memory.activeGuestThread = 0;
+            g_Memory.deliveringIrq = false;
+            SwitchToFiber(g_Memory.idleFiber);
+            g_Memory.fibers[sleepingThread].parkedInIdle = false;
+            g_Memory.wokeResumePc = g_Memory.fibers[sleepingThread].resumePc;
+            g_Memory.wokeFromIdle = true;
+            return;
+        }
+    }
+    if (!(oldMsr & 0x8000u) && (newMsr & 0x8000u)) {
+        g_Memory.CheckPendingInterrupts(ctx);
+    }
+}
+
+inline void PPC_SystemCall(PPCContext* ctx, uint32_t nextPc) {
+    if (g_Memory.Read32(0x80000C00u) == 0u) return;
+    ctx->srr0 = nextPc;
+    ctx->srr1 = ctx->msr;
+    ctx->msr &= ~0x8000u;
+    g_Memory.DispatchIndirectBranch(ctx, 0x80000C00u);
+    ctx->pc = nextPc;
+}
+
+inline void PPC_HandleRfi(PPCContext* ctx) {
+    uint32_t targetPc = ctx->srr0;
+    ctx->msr = ctx->srr1;
+    ctx->pc = targetPc;
+
+    uint32_t curOsThread = g_Memory.Read32(0x800000E4u);
+    if (curOsThread != 0 && curOsThread != g_Memory.activeGuestThread) {
+        g_Memory.EnsureBootFiber();
+        uint32_t prevThread = g_Memory.activeGuestThread;
+        bool wasIdle = (prevThread == 0);
+        if (prevThread != 0) {
+            if (!g_Memory.fibers.count(prevThread)) {
+                g_Memory.fibers[prevThread] = { GetCurrentFiber(), 0, false, 0 };
+            }
+            // If deliveringIrq is active, preIrqThread's clean pre-IRQ FPU was already saved before 0x80000500/900
+            if (!g_Memory.deliveringIrq) {
+                g_Memory.SaveFiberFpu(prevThread, ctx);
+            }
+        }
+        g_Memory.activeGuestThread = curOsThread;
+        g_Memory.deliveringIrq = false;
+        auto it = g_Memory.fibers.find(curOsThread);
+        if (it != g_Memory.fibers.end() && it->second.handle != nullptr) {
+            it->second.resumePc = targetPc;
+            static int s_fiberLog = 0;
+            if (s_fiberLog < 64) {
+                ++s_fiberLog;
+                Log("[FIBER] switch " + HexStr(prevThread) + " -> " + HexStr(curOsThread) + " srr0=" + HexStr(targetPc));
+            }
+            g_Memory.RestoreFiberFpu(curOsThread, ctx);
+            SwitchToFiber(it->second.handle);
+        } else {
+            static int s_fiberCreateLog = 0;
+            if (s_fiberCreateLog < 32) {
+                ++s_fiberCreateLog;
+                Log("[FIBER] create+switch " + HexStr(prevThread) + " -> " + HexStr(curOsThread) + " srr0=" + HexStr(targetPc));
+            }
+            std::memset(ctx->f, 0, sizeof(ctx->f));
+            ctx->fpscr = 0;
+            g_Memory.pendingFiberStartPc = targetPc;
+            LPVOID nf = CreateFiber(2 * 1024 * 1024, GuestFiberTrampoline, nullptr);
+            if (nf) {
+                g_Memory.fibers[curOsThread] = { nf, targetPc, false, 0 };
+                SwitchToFiber(nf);
+            }
+        }
+        if (wasIdle || g_GameContext.pc == MAGIC_IRQ_RETURN) {
+            g_Memory.rfiUnwind = true;
+        }
+        return;
+    }
+
+    if (targetPc == MAGIC_IRQ_RETURN) {
+        g_Memory.rfiUnwind = true;
+    }
+}
 
 // Helper CR
 inline void UpdateCRField(PPCContext* ctx, uint32_t fieldIndex, int32_t val1, int32_t val2) {
@@ -593,6 +1865,7 @@ inline void UpdateCR0(PPCContext* ctx, uint32_t res) {
 }
 
 inline bool EvaluateCondition(PPCContext* ctx, uint32_t bo, uint32_t bi) {
+    PumpInterruptsIfNeeded(ctx);
     bool ctrOk = true;
     if (!(bo & 4)) {
         ctx->ctr--;
@@ -618,6 +1891,240 @@ inline void SetXERCarry(PPCContext* ctx, bool carry) {
 
 inline bool GetXERCarry(const PPCContext* ctx) {
     return (ctx->xer & 0x20000000u) != 0;
+}
+
+inline void SetXEROverflow(PPCContext* ctx, bool ov) {
+    if (ov) ctx->xer |= 0xC0000000u; // XER[SO] | XER[OV]
+    else    ctx->xer &= ~0x40000000u;
+}
+
+inline bool CheckAddOverflow(int32_t a, int32_t b, int32_t res) {
+    return ((a ^ res) & (b ^ res)) < 0;
+}
+
+inline bool CheckSubfOverflow(int32_t a, int32_t b, int32_t res) {
+    // subf computes b - a
+    return ((b ^ a) & (b ^ res)) < 0;
+}
+
+inline uint32_t PPC_sraw(PPCContext* ctx, uint32_t src, uint32_t sh) {
+    int32_t sv = (int32_t)src;
+    if (sh == 0) {
+        SetXERCarry(ctx, false);
+        return src;
+    }
+    if (sh >= 32) {
+        SetXERCarry(ctx, sv < 0);
+        return (sv < 0) ? 0xFFFFFFFFu : 0u;
+    }
+    uint32_t lowMask = (1u << sh) - 1u;
+    SetXERCarry(ctx, (sv < 0) && ((src & lowMask) != 0));
+    return (sv < 0) ? ~((~src) >> sh) : (src >> sh);
+}
+
+inline uint32_t PPC_cntlzw(uint32_t val) {
+    uint32_t lz = 0;
+    while (lz < 32 && !(val & (0x80000000u >> lz))) ++lz;
+    return lz;
+}
+
+inline uint32_t PPC_divw(PPCContext* ctx, uint32_t ua, uint32_t ub, bool oe) {
+    int32_t a = (int32_t)ua, b = (int32_t)ub;
+    if (b == 0 || (a == INT32_MIN && b == -1)) {
+        if (oe) SetXEROverflow(ctx, true);
+        return 0u;
+    }
+    if (oe) SetXEROverflow(ctx, false);
+    return (uint32_t)(a / b);
+}
+
+inline uint32_t PPC_divwu(PPCContext* ctx, uint32_t a, uint32_t b, bool oe) {
+    if (b == 0) {
+        if (oe) SetXEROverflow(ctx, true);
+        return 0u;
+    }
+    if (oe) SetXEROverflow(ctx, false);
+    return a / b;
+}
+
+inline void PPC_CROp(PPCContext* ctx, uint32_t crD, uint32_t crA, uint32_t crB, uint32_t xo10) {
+    uint32_t bA = (ctx->cr >> (31 - crA)) & 1u;
+    uint32_t bB = (ctx->cr >> (31 - crB)) & 1u;
+    uint32_t res = 0;
+    switch (xo10) {
+        case 33:  res = (bA | bB) ^ 1u; break; // crnor
+        case 129: res = bA & bB; break;        // crand
+        case 193: res = bA ^ bB; break;        // crxor
+        case 225: res = (bA & bB) ^ 1u; break; // crnand
+        case 257: res = bA & (bB ^ 1u); break; // crandc
+        case 289: res = (bA ^ bB) ^ 1u; break; // creqv
+        case 417: res = bA | (bB ^ 1u); break; // crorc
+        case 449: res = bA | bB; break;        // cror
+        default:  return;
+    }
+    uint32_t bit = 31 - crD;
+    ctx->cr = (ctx->cr & ~(1u << bit)) | (res << bit);
+}
+
+inline void PPC_Mcrf(PPCContext* ctx, uint32_t crfD, uint32_t crfS) {
+    ctx->SetCRField(crfD, ctx->GetCRField(crfS));
+}
+
+inline void PPC_Mcrxr(PPCContext* ctx, uint32_t crfD) {
+    ctx->SetCRField(crfD, (ctx->xer >> 28) & 0xFu);
+    ctx->xer &= 0x0FFFFFFFu;
+}
+
+inline bool PPC_CheckTrap(uint32_t to, int32_t a, int32_t b) {
+    if (to == 0) return false;
+    uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+    uint32_t mask = 0;
+    if (a < b)   mask |= 16u;
+    if (a > b)   mask |= 8u;
+    if (a == b)  mask |= 4u;
+    if (ua < ub) mask |= 2u;
+    if (ua > ub) mask |= 1u;
+    return (to & mask) != 0;
+}
+
+inline void PPC_Dcbz(uint32_t ea) {
+    uint32_t line = ea & ~31u;
+    if ((line & 0xFF000000u) == 0xCC000000u || (line & 0xFF000000u) == 0xCD000000u) return;
+    if (g_Memory.GuestToHost(line, 32) != nullptr) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            g_Memory.Write32(line + i * 4u, 0u);
+        }
+    }
+}
+
+inline uint32_t PPC_GetSPR(const PPCContext* ctx, uint32_t spr) {
+    if (spr >= 912 && spr <= 919) return ctx->gqr[spr - 912].GetRaw();
+    if (spr >= 528 && spr <= 543) return ctx->bat[spr - 528];
+    switch (spr) {
+        case 1:    return ctx->xer;
+        case 8:    return ctx->lr;
+        case 9:    return ctx->ctr;
+        case 18:   return ctx->dsisr;
+        case 19:   return ctx->dar;
+        case 22:   return g_Memory.decArmed ? (uint32_t)((int64_t)g_Memory.decStartVal - (int64_t)(GetTimeBaseTicks() - g_Memory.decStartTb)) : ctx->dec;
+        case 25:   return ctx->sdr1;
+        case 26:   return ctx->srr0;
+        case 27:   return ctx->srr1;
+        case 268:  return (uint32_t)(GetTimeBaseTicks() & 0xFFFFFFFFu);
+        case 269:  return (uint32_t)(GetTimeBaseTicks() >> 32);
+        case 272: case 273: case 274: case 275:
+                   return ctx->sprg[spr - 272];
+        case 282:  return ctx->ear;
+        case 287:  return 0x00087102u; // Broadway PPC 750CL PVR
+        case 920:  return ctx->hid2;
+        case 921:  return ctx->wpar;
+        case 922:  return ctx->dmau;
+        case 923:  return ctx->dmal;
+        case 1008: return ctx->hid0;
+        case 1009: return ctx->hid1;
+        case 1011: return ctx->hid4;
+        case 1017: return ctx->l2cr;
+        default:   return 0u;
+    }
+}
+
+inline void PPC_SetSPR(PPCContext* ctx, uint32_t spr, uint32_t val) {
+    if (spr >= 912 && spr <= 919) { ctx->gqr[spr - 912].SetRaw(val); return; }
+    if (spr >= 528 && spr <= 543) { ctx->bat[spr - 528] = val; return; }
+    switch (spr) {
+        case 1:    ctx->xer = val; break;
+        case 8:    ctx->lr = val; break;
+        case 9:    ctx->ctr = val; break;
+        case 18:   ctx->dsisr = val; break;
+        case 19:   ctx->dar = val; break;
+        case 22:
+            ctx->dec = val;
+            g_Memory.decStartTb = GetTimeBaseTicks();
+            g_Memory.decStartVal = val;
+            g_Memory.decArmed = ((int32_t)val >= 0);
+            break;
+        case 25:   ctx->sdr1 = val; break;
+        case 26:   ctx->srr0 = val; break;
+        case 27:   ctx->srr1 = val; break;
+        case 272: case 273: case 274: case 275:
+                   ctx->sprg[spr - 272] = val; break;
+        case 282:  ctx->ear = val; break;
+        case 920:  ctx->hid2 = val; break;
+        case 921:  ctx->wpar = val & ~1u; g_Memory.wparCount = 0u; break;
+        case 922:  ctx->dmau = val; break;
+        case 923:  ctx->dmal = val; break;
+        case 1008: ctx->hid0 = val; break;
+        case 1009: ctx->hid1 = val; break;
+        case 1011: ctx->hid4 = val; break;
+        case 1017: ctx->l2cr = val; break;
+        default:   break;
+    }
+}
+
+inline void PPC_Lsw(PPCContext* ctx, uint32_t rD, uint32_t ea, uint32_t nb) {
+    uint32_t reg = rD & 31u;
+    uint32_t shift = 24;
+    for (uint32_t i = 0; i < nb; ++i) {
+        if (shift == 24) ctx->r[reg] = 0u;
+        ctx->r[reg] |= ((uint32_t)g_Memory.Read8(ea + i)) << shift;
+        if (shift == 0) {
+            shift = 24;
+            reg = (reg + 1u) & 31u;
+        } else {
+            shift -= 8;
+        }
+    }
+}
+
+inline void PPC_Stsw(PPCContext* ctx, uint32_t rS, uint32_t ea, uint32_t nb) {
+    uint32_t reg = rS & 31u;
+    uint32_t shift = 24;
+    for (uint32_t i = 0; i < nb; ++i) {
+        g_Memory.Write8(ea + i, (uint8_t)((ctx->r[reg] >> shift) & 0xFFu));
+        if (shift == 0) {
+            shift = 24;
+            reg = (reg + 1u) & 31u;
+        } else {
+            shift -= 8;
+        }
+    }
+}
+
+inline void PPC_CompareFP(PPCContext* ctx, uint32_t crfD, double a, double b) {
+    uint32_t c = (a < b) ? 8u : ((a > b) ? 4u : ((a == b) ? 2u : 1u));
+    ctx->SetCRField(crfD, c);
+    ctx->fpscr = (ctx->fpscr & ~0x0000F000u) | (c << 12);
+}
+
+inline void PPC_Fctiw(PPCContext* ctx, uint32_t fD, double v, bool roundZero) {
+    double rv = roundZero ? std::trunc(v) : std::nearbyint(v);
+    int32_t iv = (rv >= 2147483647.0) ? INT32_MAX : (rv <= -2147483648.0 || std::isnan(v)) ? INT32_MIN : (int32_t)rv;
+    ctx->f[fD].u64 = 0xFFF8000000000000ull | (uint32_t)iv;
+}
+
+inline void PPC_Mtfsf(PPCContext* ctx, uint32_t fm, uint32_t val) {
+    for (int i = 0; i < 8; ++i) {
+        if (fm & (1u << (7 - i))) {
+            uint32_t shift = (uint32_t)(28 - i * 4);
+            ctx->fpscr = (ctx->fpscr & ~(0xFu << shift)) | (val & (0xFu << shift));
+        }
+    }
+}
+
+inline void PPC_Mtfsfi(PPCContext* ctx, uint32_t crfD, uint32_t imm) {
+    uint32_t shift = 28 - (crfD & 7u) * 4;
+    ctx->fpscr = (ctx->fpscr & ~(0xFu << shift)) | ((imm & 0xFu) << shift);
+}
+
+inline void PPC_Mcrfs(PPCContext* ctx, uint32_t crfD, uint32_t crfS) {
+    uint32_t shift = 28 - (crfS & 7u) * 4;
+    uint32_t field = (ctx->fpscr >> shift) & 0xFu;
+    ctx->SetCRField(crfD & 7u, field);
+    static constexpr uint32_t kClearMasks[8] = {
+        0x9FF80000u, 0x0F800000u, 0x00070000u, 0x00000F00u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u
+    };
+    ctx->fpscr &= ~kClearMasks[crfS & 7u];
 }
 
 inline void SyncSingleFP(PairedSingle& reg, double val) {
@@ -707,7 +2214,36 @@ inline void QuantizeStore(PPCContext* ctx, uint32_t fS, uint32_t addr, bool w, u
     }
 }
 
-inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
+inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vector<uint32_t>* interpCallStack) {
+    auto DispatchCallInLoop = [&](uint32_t target) -> uint32_t {
+        if (interpCallStack) {
+            if (!IsValidCodeTarget(target)) {
+                static uint32_t s_badStepLogs = 0;
+                if (s_badStepLogs < 16) {
+                    ++s_badStepLogs;
+                    Log("[WARN] Branch indiretto non valido: target=" + HexStr(target) + " LR=" + HexStr(ctx->lr));
+                }
+                return 0;
+            }
+            uint8_t top = (target >> 24) & 0xF8;
+            if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
+                uint32_t idx = (target & (MEM1_SIZE - 1)) >> 2;
+                if (idx < (MEM1_SIZE / 4) && dispatchTable[idx]) {
+                    dispatchTable[idx](ctx);
+                    return 0;
+                }
+            }
+            if (target == MAGIC_IRQ_RETURN) {
+                ctx->pc = MAGIC_IRQ_RETURN;
+                return 0;
+            }
+            interpCallStack->push_back(ctx->lr);
+            return target; // Tail-flattened into flat Step loop!
+        }
+        DispatchIndirectBranch(ctx, target);
+        return 0;
+    };
+
     uint8_t top = (ctx->pc >> 24) & 0xF8;
     if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
         uint32_t idx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
@@ -715,7 +2251,7 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
             auto func = dispatchTable[idx];
             if (func) {
                 func(ctx);
-                ctx->pc = ctx->lr;
+                if (!rfiUnwind) ctx->pc = ctx->lr;
                 if (outReturned) *outReturned = true;
                 return true;
             }
@@ -740,11 +2276,20 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
     uint32_t next_pc = ctx->pc + 4;
 
     switch (op) {
+        case 3: // twi
+            if (PPC_CheckTrap(rD, (int32_t)ctx->r[rA], (int32_t)simm)) {
+                if (outReturned) *outReturned = true;
+                return true;
+            }
+            break;
         case 14: // addi / li
             ctx->r[rD] = (rA == 0 ? 0 : ctx->r[rA]) + (int32_t)simm;
             break;
         case 15: // addis / lis
             ctx->r[rD] = (rA == 0 ? 0 : ctx->r[rA]) + ((uint32_t)uimm << 16);
+            break;
+        case 17: // sc
+            PPC_SystemCall(ctx, next_pc);
             break;
         case 18: { // b, bl, ba, bla
             int32_t li = (instr & 0x03FFFFFC);
@@ -753,7 +2298,10 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
             if (instr & 1) {
                 ctx->lr = next_pc;
                 if (target != next_pc) {
-                    DispatchIndirectBranch(ctx, target);
+                    uint32_t flatTarget = DispatchCallInLoop(target);
+                    if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
+                    if (flatTarget != 0) { ctx->pc = flatTarget; return true; }
+                    if (ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
                     ctx->pc = next_pc;
                     return true;
                 }
@@ -771,7 +2319,10 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                 if (instr & 1) {
                     ctx->lr = next_pc;
                     if (target != next_pc) {
-                        DispatchIndirectBranch(ctx, target);
+                        uint32_t flatTarget = DispatchCallInLoop(target);
+                        if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
+                        if (flatTarget != 0) { ctx->pc = flatTarget; return true; }
+                        if (ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
                         ctx->pc = next_pc;
                         return true;
                     }
@@ -788,12 +2339,29 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     uint32_t target = ctx->lr;
                     if (instr & 1) {
                         ctx->lr = next_pc;
-                        DispatchIndirectBranch(ctx, target);
+                        uint32_t flatTarget = DispatchCallInLoop(target);
+                        if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
+                        if (flatTarget != 0) { ctx->pc = flatTarget; return true; }
+                        if (ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
                         ctx->pc = next_pc;
                         return true;
                     }
-                    if (outReturned) *outReturned = true;
-                    next_pc = target;
+                    if (interpCallStack && !interpCallStack->empty() && target != MAGIC_IRQ_RETURN) {
+                        if (target == interpCallStack->back()) {
+                            interpCallStack->pop_back();
+                        } else {
+                            for (size_t k = interpCallStack->size(); k > 0; --k) {
+                                if ((*interpCallStack)[k - 1] == target) {
+                                    interpCallStack->resize(k - 1);
+                                    break;
+                                }
+                            }
+                        }
+                        next_pc = target;
+                    } else {
+                        if (outReturned) *outReturned = true;
+                        next_pc = target;
+                    }
                 }
             } else if (xo10 == 528) { // bctr / bctrl
                 uint32_t bo = (instr >> 21) & 0x1F;
@@ -802,20 +2370,30 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     uint32_t target = ctx->ctr;
                     if (instr & 1) {
                         ctx->lr = next_pc;
-                        DispatchIndirectBranch(ctx, target);
+                        uint32_t flatTarget = DispatchCallInLoop(target);
+                        if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
+                        if (flatTarget != 0) { ctx->pc = flatTarget; return true; }
+                        if (ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
                         ctx->pc = next_pc;
                         return true;
                     }
                     next_pc = target;
                 }
-            } else if (xo10 == 193) { // crxor
-                uint32_t crD = (instr >> 21) & 0x1F;
-                uint32_t crA = (instr >> 16) & 0x1F;
-                uint32_t crB = (instr >> 11) & 0x1F;
-                uint32_t bA = (ctx->cr >> (31 - crA)) & 1;
-                uint32_t bB = (ctx->cr >> (31 - crB)) & 1;
-                uint32_t res = bA ^ bB;
-                ctx->cr = (ctx->cr & ~(1u << (31 - crD))) | (res << (31 - crD));
+            } else if (xo10 == 0) { // mcrf
+                PPC_Mcrf(ctx, (instr >> 23) & 7u, (instr >> 18) & 7u);
+            } else if (xo10 == 50) { // rfi
+                PPC_HandleRfi(ctx);
+                next_pc = ctx->pc;
+                if (ctx->pc == MAGIC_IRQ_RETURN || ctx->pc == 0 || rfiUnwind) {
+                    if (outReturned) *outReturned = true;
+                    return true;
+                }
+                break;
+            } else if (xo10 == 150) { // isync
+                // barrier nop
+            } else if (xo10 == 33 || xo10 == 129 || xo10 == 193 || xo10 == 225 ||
+                       xo10 == 257 || xo10 == 289 || xo10 == 417 || xo10 == 449) {
+                PPC_CROp(ctx, rD, rA, rB, xo10);
             }
             break;
         }
@@ -889,8 +2467,6 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
             if (op == 13) UpdateCR0(ctx, ctx->r[rD]);
             break;
         }
-        case 17: // sc
-            break;
         case 32: { // lwz
             uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + (int32_t)simm;
             ctx->r[rD] = Read32(ea);
@@ -1006,6 +2582,8 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
             uint64_t hi = Read32(ea);
             uint64_t lo = Read32(ea + 4);
             ctx->f[rD].u64 = (hi << 32) | lo;
+            ctx->f[rD].ps[0] = (float)ctx->f[rD].d;
+            ctx->f[rD].ps[1] = ctx->f[rD].ps[0];
             break;
         }
         case 51: { // lfdu
@@ -1013,6 +2591,8 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
             uint64_t hi = Read32(ea);
             uint64_t lo = Read32(ea + 4);
             ctx->f[rD].u64 = (hi << 32) | lo;
+            ctx->f[rD].ps[0] = (float)ctx->f[rD].d;
+            ctx->f[rD].ps[1] = ctx->f[rD].ps[0];
             ctx->r[rA] = ea;
             break;
         }
@@ -1094,78 +2674,132 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     UpdateCRFieldLogical(ctx, crfD, ctx->r[rA], ctx->r[rB]);
                     break;
                 }
+                case 4: // tw
+                    if (PPC_CheckTrap(rD, (int32_t)ctx->r[rA], (int32_t)ctx->r[rB])) {
+                        if (outReturned) *outReturned = true;
+                        return true;
+                    }
+                    break;
                 case 266: // add
-                    ctx->r[rD] = ctx->r[rA] + ctx->r[rB];
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
-                    break;
-                case 10: { // addc
-                    uint64_t res64 = (uint64_t)ctx->r[rA] + (uint64_t)ctx->r[rB];
-                    ctx->r[rD] = (uint32_t)res64;
-                    SetXERCarry(ctx, (res64 >> 32) != 0);
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
+                case 778: { // addo
+                    uint32_t a = ctx->r[rA], b = ctx->r[rB], res = a + b;
+                    if (xo10 == 778) SetXEROverflow(ctx, CheckAddOverflow((int32_t)a, (int32_t)b, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
                     break;
                 }
-                case 138: { // adde
-                    uint64_t res64 = (uint64_t)ctx->r[rA] + (uint64_t)ctx->r[rB] + (GetXERCarry(ctx) ? 1ull : 0ull);
-                    ctx->r[rD] = (uint32_t)res64;
+                case 10:  // addc
+                case 522: { // addco
+                    uint32_t a = ctx->r[rA], b = ctx->r[rB];
+                    uint64_t res64 = (uint64_t)a + (uint64_t)b;
+                    uint32_t res = (uint32_t)res64;
                     SetXERCarry(ctx, (res64 >> 32) != 0);
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
+                    if (xo10 == 522) SetXEROverflow(ctx, CheckAddOverflow((int32_t)a, (int32_t)b, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
                     break;
                 }
-                case 202: { // addze
-                    uint64_t res64 = (uint64_t)ctx->r[rA] + (GetXERCarry(ctx) ? 1ull : 0ull);
-                    ctx->r[rD] = (uint32_t)res64;
+                case 138: // adde
+                case 650: { // addeo
+                    uint32_t a = ctx->r[rA], b = ctx->r[rB];
+                    uint64_t res64 = (uint64_t)a + (uint64_t)b + (GetXERCarry(ctx) ? 1ull : 0ull);
+                    uint32_t res = (uint32_t)res64;
                     SetXERCarry(ctx, (res64 >> 32) != 0);
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
+                    if (xo10 == 650) SetXEROverflow(ctx, CheckAddOverflow((int32_t)a, (int32_t)b, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
                     break;
                 }
-                case 234: { // addme
-                    uint64_t res64 = (uint64_t)ctx->r[rA] + 0xFFFFFFFFull + (GetXERCarry(ctx) ? 1ull : 0ull);
-                    ctx->r[rD] = (uint32_t)res64;
+                case 202: // addze
+                case 714: { // addzeo
+                    uint32_t a = ctx->r[rA];
+                    uint64_t res64 = (uint64_t)a + (GetXERCarry(ctx) ? 1ull : 0ull);
+                    uint32_t res = (uint32_t)res64;
                     SetXERCarry(ctx, (res64 >> 32) != 0);
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
+                    if (xo10 == 714) SetXEROverflow(ctx, CheckAddOverflow((int32_t)a, 0, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
                     break;
                 }
-                case 40: // subf
-                    ctx->r[rD] = ctx->r[rB] - ctx->r[rA];
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
-                    break;
-                case 8: { // subfc
-                    uint64_t res64 = (uint64_t)ctx->r[rB] + (uint64_t)(uint32_t)(~ctx->r[rA]) + 1ull;
-                    ctx->r[rD] = (uint32_t)res64;
+                case 234: // addme
+                case 746: { // addmeo
+                    uint32_t a = ctx->r[rA];
+                    uint64_t res64 = (uint64_t)a + 0xFFFFFFFFull + (GetXERCarry(ctx) ? 1ull : 0ull);
+                    uint32_t res = (uint32_t)res64;
                     SetXERCarry(ctx, (res64 >> 32) != 0);
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
-                    break;
-                }
-                case 136: { // subfe
-                    uint64_t res64 = (uint64_t)ctx->r[rB] + (uint64_t)(uint32_t)(~ctx->r[rA]) + (GetXERCarry(ctx) ? 1ull : 0ull);
-                    ctx->r[rD] = (uint32_t)res64;
-                    SetXERCarry(ctx, (res64 >> 32) != 0);
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
+                    if (xo10 == 746) SetXEROverflow(ctx, CheckAddOverflow((int32_t)a, -1, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
                     break;
                 }
-                case 200: { // subfze
-                    uint64_t res64 = (uint64_t)(uint32_t)(~ctx->r[rA]) + (GetXERCarry(ctx) ? 1ull : 0ull);
-                    ctx->r[rD] = (uint32_t)res64;
-                    SetXERCarry(ctx, (res64 >> 32) != 0);
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
+                case 40:  // subf
+                case 552: { // subfo
+                    uint32_t a = ctx->r[rA], b = ctx->r[rB], res = b - a;
+                    if (xo10 == 552) SetXEROverflow(ctx, CheckSubfOverflow((int32_t)a, (int32_t)b, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
                     break;
                 }
-                case 232: { // subfme
-                    uint64_t res64 = (uint64_t)(uint32_t)(~ctx->r[rA]) + 0xFFFFFFFFull + (GetXERCarry(ctx) ? 1ull : 0ull);
-                    ctx->r[rD] = (uint32_t)res64;
+                case 8:   // subfc
+                case 520: { // subfco
+                    uint32_t na = ~ctx->r[rA], b = ctx->r[rB];
+                    uint64_t res64 = (uint64_t)b + (uint64_t)na + 1ull;
+                    uint32_t res = (uint32_t)res64;
                     SetXERCarry(ctx, (res64 >> 32) != 0);
-                    if (rc) UpdateCR0(ctx, ctx->r[rD]);
+                    if (xo10 == 520) SetXEROverflow(ctx, CheckAddOverflow((int32_t)na, (int32_t)b, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
+                    break;
+                }
+                case 136: // subfe
+                case 648: { // subfeo
+                    uint32_t na = ~ctx->r[rA], b = ctx->r[rB];
+                    uint64_t res64 = (uint64_t)b + (uint64_t)na + (GetXERCarry(ctx) ? 1ull : 0ull);
+                    uint32_t res = (uint32_t)res64;
+                    SetXERCarry(ctx, (res64 >> 32) != 0);
+                    if (xo10 == 648) SetXEROverflow(ctx, CheckAddOverflow((int32_t)na, (int32_t)b, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
+                    break;
+                }
+                case 200: // subfze
+                case 712: { // subfzeo
+                    uint32_t na = ~ctx->r[rA];
+                    uint64_t res64 = (uint64_t)na + (GetXERCarry(ctx) ? 1ull : 0ull);
+                    uint32_t res = (uint32_t)res64;
+                    SetXERCarry(ctx, (res64 >> 32) != 0);
+                    if (xo10 == 712) SetXEROverflow(ctx, CheckAddOverflow((int32_t)na, 0, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
+                    break;
+                }
+                case 232: // subfme
+                case 744: { // subfmeo
+                    uint32_t na = ~ctx->r[rA];
+                    uint64_t res64 = (uint64_t)na + 0xFFFFFFFFull + (GetXERCarry(ctx) ? 1ull : 0ull);
+                    uint32_t res = (uint32_t)res64;
+                    SetXERCarry(ctx, (res64 >> 32) != 0);
+                    if (xo10 == 744) SetXEROverflow(ctx, CheckAddOverflow((int32_t)na, -1, (int32_t)res));
+                    ctx->r[rD] = res;
+                    if (rc) UpdateCR0(ctx, res);
                     break;
                 }
                 case 104: // neg
-                    ctx->r[rD] = (uint32_t)(-(int32_t)ctx->r[rA]);
+                case 616: { // nego
+                    int32_t sv = (int32_t)ctx->r[rA];
+                    if (xo10 == 616) SetXEROverflow(ctx, sv == INT32_MIN);
+                    ctx->r[rD] = (sv == INT32_MIN) ? (uint32_t)INT32_MIN : (uint32_t)(-sv);
                     if (rc) UpdateCR0(ctx, ctx->r[rD]);
                     break;
+                }
                 case 235: // mullw
-                    ctx->r[rD] = (uint32_t)((int32_t)ctx->r[rA] * (int32_t)ctx->r[rB]);
+                case 747: { // mullwo
+                    int64_t p = (int64_t)(int32_t)ctx->r[rA] * (int64_t)(int32_t)ctx->r[rB];
+                    if (xo10 == 747) SetXEROverflow(ctx, p < INT32_MIN || p > INT32_MAX);
+                    ctx->r[rD] = (uint32_t)(int32_t)p;
                     if (rc) UpdateCR0(ctx, ctx->r[rD]);
                     break;
+                }
                 case 75: { // mulhw
                     int64_t p = (int64_t)(int32_t)ctx->r[rA] * (int64_t)(int32_t)ctx->r[rB];
                     ctx->r[rD] = (uint32_t)((uint64_t)p >> 32);
@@ -1178,14 +2812,14 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     if (rc) UpdateCR0(ctx, ctx->r[rD]);
                     break;
                 }
-                case 491: { // divw
-                    int32_t a = (int32_t)ctx->r[rA], b = (int32_t)ctx->r[rB];
-                    ctx->r[rD] = (b == 0 || (a == INT32_MIN && b == -1)) ? 0u : (uint32_t)(a / b);
+                case 491:  // divw
+                case 1003: // divwo
+                    ctx->r[rD] = PPC_divw(ctx, ctx->r[rA], ctx->r[rB], xo10 == 1003);
                     if (rc) UpdateCR0(ctx, ctx->r[rD]);
                     break;
-                }
                 case 459: // divwu
-                    ctx->r[rD] = (ctx->r[rB] == 0) ? 0u : (ctx->r[rA] / ctx->r[rB]);
+                case 971: // divwuo
+                    ctx->r[rD] = PPC_divwu(ctx, ctx->r[rA], ctx->r[rB], xo10 == 971);
                     if (rc) UpdateCR0(ctx, ctx->r[rD]);
                     break;
                 case 444: // or / mr
@@ -1232,37 +2866,14 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     if (rc) UpdateCR0(ctx, ctx->r[rA]);
                     break;
                 }
-                case 792: { // sraw
-                    uint32_t sh = ctx->r[rB] & 0x3F;
-                    int32_t val = (int32_t)ctx->r[rD];
-                    if (sh == 0) {
-                        ctx->r[rA] = (uint32_t)val;
-                        SetXERCarry(ctx, false);
-                    } else if (sh < 32) {
-                        uint32_t lowMask = (1u << sh) - 1u;
-                        SetXERCarry(ctx, val < 0 && (((uint32_t)val & lowMask) != 0));
-                        ctx->r[rA] = (uint32_t)(val >> sh);
-                    } else {
-                        SetXERCarry(ctx, val < 0);
-                        ctx->r[rA] = (val < 0) ? 0xFFFFFFFFu : 0u;
-                    }
+                case 792: // sraw
+                    ctx->r[rA] = PPC_sraw(ctx, ctx->r[rD], ctx->r[rB] & 0x3Fu);
                     if (rc) UpdateCR0(ctx, ctx->r[rA]);
                     break;
-                }
-                case 824: { // srawi
-                    uint32_t sh = (instr >> 11) & 0x1F;
-                    int32_t val = (int32_t)ctx->r[rD];
-                    if (sh == 0) {
-                        ctx->r[rA] = (uint32_t)val;
-                        SetXERCarry(ctx, false);
-                    } else {
-                        uint32_t lowMask = (1u << sh) - 1u;
-                        SetXERCarry(ctx, val < 0 && (((uint32_t)val & lowMask) != 0));
-                        ctx->r[rA] = (uint32_t)(val >> sh);
-                    }
+                case 824: // srawi
+                    ctx->r[rA] = PPC_sraw(ctx, ctx->r[rD], (instr >> 11) & 0x1Fu);
                     if (rc) UpdateCR0(ctx, ctx->r[rA]);
                     break;
-                }
                 case 954: // extsb
                     ctx->r[rA] = (uint32_t)(int32_t)(int8_t)ctx->r[rD];
                     if (rc) UpdateCR0(ctx, ctx->r[rA]);
@@ -1271,8 +2882,15 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     ctx->r[rA] = (uint32_t)(int32_t)(int16_t)ctx->r[rD];
                     if (rc) UpdateCR0(ctx, ctx->r[rA]);
                     break;
-                case 20: // lwarx
-                case 23: { // lwzx
+                case 20: { // lwarx
+                    uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
+                    ctx->r[rD] = Read32(ea);
+                    ctx->reserveAddr = ea;
+                    ctx->reserved = true;
+                    break;
+                }
+                case 23: // lwzx
+                case 310: { // eciwx
                     uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
                     ctx->r[rD] = Read32(ea);
                     break;
@@ -1286,10 +2904,12 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                 case 150: { // stwcx.
                     uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
                     Write32(ea, ctx->r[rD]);
+                    ctx->reserved = false;
                     ctx->SetCRField(0, (ctx->xer & 0x80000000u) ? 0x3u : 0x2u);
                     break;
                 }
-                case 151: { // stwx
+                case 151: // stwx
+                case 438: { // ecowx
                     uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
                     Write32(ea, ctx->r[rD]);
                     break;
@@ -1374,12 +2994,16 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
                     uint64_t hi = Read32(ea), lo = Read32(ea + 4);
                     ctx->f[rD].u64 = (hi << 32) | lo;
+                    ctx->f[rD].ps[0] = (float)ctx->f[rD].d;
+                    ctx->f[rD].ps[1] = ctx->f[rD].ps[0];
                     break;
                 }
                 case 631: { // lfdux
                     uint32_t ea = ctx->r[rA] + ctx->r[rB];
                     uint64_t hi = Read32(ea), lo = Read32(ea + 4);
                     ctx->f[rD].u64 = (hi << 32) | lo;
+                    ctx->f[rD].ps[0] = (float)ctx->f[rD].d;
+                    ctx->f[rD].ps[1] = ctx->f[rD].ps[0];
                     ctx->r[rA] = ea;
                     break;
                 }
@@ -1411,6 +3035,11 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     ctx->r[rA] = ea;
                     break;
                 }
+                case 983: { // stfiwx
+                    uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
+                    Write32(ea, (uint32_t)ctx->f[rD].u64);
+                    break;
+                }
                 case 790: { // lhbrx
                     uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
                     uint16_t v = Read16(ea);
@@ -1433,35 +3062,42 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     Write32(ea, WII_BYTESWAP32(ctx->r[rD]));
                     break;
                 }
-                case 371: { // mftb / mftbu
-                    uint32_t tbr = (rB << 5) | rA;
-                    if (tbr == 269) ctx->r[rD] = (uint32_t)(GetTimeBaseTicks() >> 32);
-                    else ctx->r[rD] = (uint32_t)(GetTimeBaseTicks() & 0xFFFFFFFF);
+                case 533: // lswx
+                    PPC_Lsw(ctx, rD, (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB], ctx->xer & 0x7Fu);
                     break;
-                }
-                case 339: { // mfspr
-                    uint32_t spr = (rB << 5) | rA;
-                    if (spr == 8) ctx->r[rD] = ctx->lr;
-                    else if (spr == 9) ctx->r[rD] = ctx->ctr;
-                    else if (spr == 1) ctx->r[rD] = ctx->xer;
-                    else if (spr == 268) ctx->r[rD] = (uint32_t)(GetTimeBaseTicks() & 0xFFFFFFFF);
-                    else if (spr == 269) ctx->r[rD] = (uint32_t)(GetTimeBaseTicks() >> 32);
-                    else if (spr >= 912 && spr <= 919) ctx->r[rD] = ctx->gqr[spr - 912].GetRaw();
-                    else ctx->r[rD] = 0;
+                case 597: // lswi
+                    PPC_Lsw(ctx, rD, (rA == 0 ? 0 : ctx->r[rA]), rB ? rB : 32u);
                     break;
-                }
-                case 467: { // mtspr
-                    uint32_t spr = (rB << 5) | rA;
-                    if (spr == 8) ctx->lr = ctx->r[rD];
-                    else if (spr == 9) ctx->ctr = ctx->r[rD];
-                    else if (spr == 1) ctx->xer = ctx->r[rD];
-                    else if (spr >= 912 && spr <= 919) ctx->gqr[spr - 912].SetRaw(ctx->r[rD]);
+                case 661: // stswx
+                    PPC_Stsw(ctx, rD, (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB], ctx->xer & 0x7Fu);
                     break;
-                }
+                case 725: // stswi
+                    PPC_Stsw(ctx, rD, (rA == 0 ? 0 : ctx->r[rA]), rB ? rB : 32u);
+                    break;
+                case 371: // mftb / mftbu
+                case 339: // mfspr
+                    ctx->r[rD] = PPC_GetSPR(ctx, (rB << 5) | rA);
+                    break;
+                case 467: // mtspr
+                    PPC_SetSPR(ctx, (rB << 5) | rA, ctx->r[rD]);
+                    break;
                 case 83: // mfmsr
-                    ctx->r[rD] = 0x00002030;
+                    ctx->r[rD] = ctx->msr;
                     break;
                 case 146: // mtmsr
+                    PPC_SetMSR(ctx, ctx->r[rD]);
+                    break;
+                case 210: // mtsr
+                    ctx->sr[rA & 15u] = ctx->r[rD];
+                    break;
+                case 242: // mtsrin
+                    ctx->sr[(ctx->r[rB] >> 28) & 15u] = ctx->r[rD];
+                    break;
+                case 595: // mfsr
+                    ctx->r[rD] = ctx->sr[rA & 15u];
+                    break;
+                case 659: // mfsrin
+                    ctx->r[rD] = ctx->sr[(ctx->r[rB] >> 28) & 15u];
                     break;
                 case 19: // mfcr
                     ctx->r[rD] = ctx->cr;
@@ -1476,105 +3112,115 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
                     break;
                 }
                 case 512: // mcrxr
-                    ctx->SetCRField((instr >> 23) & 7, (ctx->xer >> 28) & 0xF);
-                    ctx->xer &= 0x0FFFFFFFu;
+                    PPC_Mcrxr(ctx, (instr >> 23) & 7u);
                     break;
-                case 26: { // cntlzw
-                    uint32_t val = ctx->r[rD];
-                    uint32_t lz = 0;
-                    while (lz < 32 && !(val & (0x80000000 >> lz))) lz++;
-                    ctx->r[rA] = lz;
+                case 26: // cntlzw
+                    ctx->r[rA] = PPC_cntlzw(ctx->r[rD]);
                     if (rc) UpdateCR0(ctx, ctx->r[rA]);
                     break;
+                case 1014: // dcbz
+                    PPC_Dcbz((rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB]);
+                    break;
+                case 54: case 86: case 246: case 278: case 306: case 370:
+                case 470: case 566: case 598: case 758: case 854: case 978:
+                case 982: case 1010:
+                    // cache / sync / tlb nops
+                    break;
+                default: {
+                    static uint32_t s_unh31 = 0;
+                    if (s_unh31++ < 16) Log("[UNHANDLED-OP31] pc=" + HexStr(ctx->pc) + " instr=" + HexStr(instr) + " xo10=" + std::to_string(xo10));
+                    break;
                 }
-                case 598: case 854: case 86: case 470: case 54: case 278: case 1014: case 982: case 210: case 595:
-                case 758: case 306:
-                    // cache / sync / mmu nops
-                    break;
-                default:
-                    break;
             }
             break;
         }
         case 4: { // Paired-Single SIMD + Indexed PSQ
             uint32_t fC = (instr >> 6) & 0x1F;
             uint32_t xo5 = (instr >> 1) & 0x1F;
+            uint32_t xo6 = (instr >> 1) & 0x3F;
             auto SetPS = [&](float p0, float p1) {
                 ctx->f[rD].ps[0] = p0;
                 ctx->f[rD].ps[1] = p1;
                 ctx->f[rD].d = (double)p0;
                 if (rc) UpdateCR1(ctx);
             };
-            switch (xo5) {
-                case 10: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] + ctx->f[rA].ps[1]*ctx->f[fC].ps[1], ctx->f[rB].ps[1]); break; // ps_sum0
-                case 11: SetPS(ctx->f[rA].ps[0], ctx->f[rA].ps[0]*ctx->f[fC].ps[0] + ctx->f[rB].ps[1]); break; // ps_sum1
-                case 12: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[0]); break; // ps_muls0
-                case 13: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[1], ctx->f[rA].ps[1]*ctx->f[fC].ps[1]); break; // ps_muls1
-                case 14: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] + ctx->f[rB].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[0] + ctx->f[rB].ps[1]); break; // ps_madds0
-                case 15: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[1] + ctx->f[rB].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[1] + ctx->f[rB].ps[1]); break; // ps_madds1
-                case 18: SetPS(ctx->f[rA].ps[0]/ctx->f[rB].ps[0], ctx->f[rA].ps[1]/ctx->f[rB].ps[1]); break; // ps_div
-                case 20: SetPS(ctx->f[rA].ps[0]-ctx->f[rB].ps[0], ctx->f[rA].ps[1]-ctx->f[rB].ps[1]); break; // ps_sub
-                case 21: SetPS(ctx->f[rA].ps[0]+ctx->f[rB].ps[0], ctx->f[rA].ps[1]+ctx->f[rB].ps[1]); break; // ps_add
-                case 23: SetPS(ctx->f[rA].ps[0]>=0.0f ? ctx->f[fC].ps[0] : ctx->f[rB].ps[0], ctx->f[rA].ps[1]>=0.0f ? ctx->f[fC].ps[1] : ctx->f[rB].ps[1]); break; // ps_sel
-                case 24: SetPS(1.0f/ctx->f[rB].ps[0], 1.0f/ctx->f[rB].ps[1]); break; // ps_res
-                case 25: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[1]); break; // ps_mul
-                case 26: SetPS(1.0f/std::sqrt(ctx->f[rB].ps[0]), 1.0f/std::sqrt(ctx->f[rB].ps[1])); break; // ps_rsqrte
-                case 28: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] - ctx->f[rB].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[1] - ctx->f[rB].ps[1]); break; // ps_msub
-                case 29: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] + ctx->f[rB].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[1] + ctx->f[rB].ps[1]); break; // ps_madd
-                case 30: SetPS(-(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] - ctx->f[rB].ps[0]), -(ctx->f[rA].ps[1]*ctx->f[fC].ps[1] - ctx->f[rB].ps[1])); break; // ps_nmsub
-                case 31: SetPS(-(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] + ctx->f[rB].ps[0]), -(ctx->f[rA].ps[1]*ctx->f[fC].ps[1] + ctx->f[rB].ps[1])); break; // ps_nmadd
-                case 6: { // psq_lx
-                    bool w = (instr >> 10) & 1; uint32_t iGqr = (instr >> 7) & 7;
-                    DequantizeLoad(ctx, rD, (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB], w, iGqr);
-                    break;
-                }
-                case 7: { // psq_stx
-                    bool w = (instr >> 10) & 1; uint32_t iGqr = (instr >> 7) & 7;
-                    QuantizeStore(ctx, rD, (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB], w, iGqr);
-                    break;
-                }
-                default: {
-                    switch (xo10) {
-                        case 0: case 32: { // ps_cmpu0 / ps_cmpo0
-                            uint32_t crfD = (instr >> 23) & 7; float a = ctx->f[rA].ps[0], b = ctx->f[rB].ps[0];
-                            ctx->SetCRField(crfD, (a < b) ? 8u : (a > b) ? 4u : (a == b) ? 2u : 1u);
-                            break;
-                        }
-                        case 64: case 96: { // ps_cmpu1 / ps_cmpo1
-                            uint32_t crfD = (instr >> 23) & 7; float a = ctx->f[rA].ps[1], b = ctx->f[rB].ps[1];
-                            ctx->SetCRField(crfD, (a < b) ? 8u : (a > b) ? 4u : (a == b) ? 2u : 1u);
-                            break;
-                        }
-                        case 40:  SetPS(-ctx->f[rB].ps[0], -ctx->f[rB].ps[1]); break; // ps_neg
-                        case 72:  SetPS(ctx->f[rB].ps[0], ctx->f[rB].ps[1]); break;   // ps_mr
-                        case 136: SetPS(-std::fabs(ctx->f[rB].ps[0]), -std::fabs(ctx->f[rB].ps[1])); break; // ps_nabs
-                        case 264: SetPS(std::fabs(ctx->f[rB].ps[0]), std::fabs(ctx->f[rB].ps[1])); break;   // ps_abs
-                        case 528: SetPS(ctx->f[rA].ps[0], ctx->f[rB].ps[0]); break; // ps_merge00
-                        case 560: SetPS(ctx->f[rA].ps[0], ctx->f[rB].ps[1]); break; // ps_merge01
-                        case 592: SetPS(ctx->f[rA].ps[1], ctx->f[rB].ps[0]); break; // ps_merge10
-                        case 624: SetPS(ctx->f[rA].ps[1], ctx->f[rB].ps[1]); break; // ps_merge11
-                        default: break;
+            if (xo6 == 6 || xo6 == 38) { // psq_lx / psq_lux
+                bool w = (instr >> 10) & 1; uint32_t iGqr = (instr >> 7) & 7;
+                uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
+                DequantizeLoad(ctx, rD, ea, w, iGqr);
+                if (xo6 == 38) ctx->r[rA] = ea;
+            } else if (xo6 == 7 || xo6 == 39) { // psq_stx / psq_stux
+                bool w = (instr >> 10) & 1; uint32_t iGqr = (instr >> 7) & 7;
+                uint32_t ea = (rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB];
+                QuantizeStore(ctx, rD, ea, w, iGqr);
+                if (xo6 == 39) ctx->r[rA] = ea;
+            } else if (xo10 == 0 || xo10 == 32) { // ps_cmpu0 / ps_cmpo0
+                uint32_t crfD = (instr >> 23) & 7; float a = ctx->f[rA].ps[0], b = ctx->f[rB].ps[0];
+                ctx->SetCRField(crfD, (a < b) ? 8u : (a > b) ? 4u : (a == b) ? 2u : 1u);
+            } else if (xo10 == 64 || xo10 == 96) { // ps_cmpu1 / ps_cmpo1
+                uint32_t crfD = (instr >> 23) & 7; float a = ctx->f[rA].ps[1], b = ctx->f[rB].ps[1];
+                ctx->SetCRField(crfD, (a < b) ? 8u : (a > b) ? 4u : (a == b) ? 2u : 1u);
+            } else if (xo10 == 40) { // ps_neg
+                SetPS(-ctx->f[rB].ps[0], -ctx->f[rB].ps[1]);
+            } else if (xo10 == 72) { // ps_mr
+                SetPS(ctx->f[rB].ps[0], ctx->f[rB].ps[1]);
+            } else if (xo10 == 136) { // ps_nabs
+                SetPS(-std::fabs(ctx->f[rB].ps[0]), -std::fabs(ctx->f[rB].ps[1]));
+            } else if (xo10 == 264) { // ps_abs
+                SetPS(std::fabs(ctx->f[rB].ps[0]), std::fabs(ctx->f[rB].ps[1]));
+            } else if (xo10 == 528) { // ps_merge00
+                SetPS(ctx->f[rA].ps[0], ctx->f[rB].ps[0]);
+            } else if (xo10 == 560) { // ps_merge01
+                SetPS(ctx->f[rA].ps[0], ctx->f[rB].ps[1]);
+            } else if (xo10 == 592) { // ps_merge10
+                SetPS(ctx->f[rA].ps[1], ctx->f[rB].ps[0]);
+            } else if (xo10 == 624) { // ps_merge11
+                SetPS(ctx->f[rA].ps[1], ctx->f[rB].ps[1]);
+            } else if (xo10 == 1014) { // dcbz_l
+                PPC_Dcbz((rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB]);
+            } else {
+                switch (xo5) {
+                    case 10: SetPS(ctx->f[rA].ps[0] + ctx->f[rB].ps[1], ctx->f[fC].ps[1]); break; // ps_sum0
+                    case 11: SetPS(ctx->f[fC].ps[0], ctx->f[rA].ps[0] + ctx->f[rB].ps[1]); break; // ps_sum1
+                    case 12: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[0]); break; // ps_muls0
+                    case 13: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[1], ctx->f[rA].ps[1]*ctx->f[fC].ps[1]); break; // ps_muls1
+                    case 14: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] + ctx->f[rB].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[0] + ctx->f[rB].ps[1]); break; // ps_madds0
+                    case 15: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[1] + ctx->f[rB].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[1] + ctx->f[rB].ps[1]); break; // ps_madds1
+                    case 18: SetPS(ctx->f[rA].ps[0]/ctx->f[rB].ps[0], ctx->f[rA].ps[1]/ctx->f[rB].ps[1]); break; // ps_div
+                    case 20: SetPS(ctx->f[rA].ps[0]-ctx->f[rB].ps[0], ctx->f[rA].ps[1]-ctx->f[rB].ps[1]); break; // ps_sub
+                    case 21: SetPS(ctx->f[rA].ps[0]+ctx->f[rB].ps[0], ctx->f[rA].ps[1]+ctx->f[rB].ps[1]); break; // ps_add
+                    case 23: SetPS(ctx->f[rA].ps[0]>=0.0f ? ctx->f[fC].ps[0] : ctx->f[rB].ps[0], ctx->f[rA].ps[1]>=0.0f ? ctx->f[fC].ps[1] : ctx->f[rB].ps[1]); break; // ps_sel
+                    case 24: SetPS(1.0f/ctx->f[rB].ps[0], 1.0f/ctx->f[rB].ps[1]); break; // ps_res
+                    case 25: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[1]); break; // ps_mul
+                    case 26: SetPS(1.0f/std::sqrt(ctx->f[rB].ps[0]), 1.0f/std::sqrt(ctx->f[rB].ps[1])); break; // ps_rsqrte
+                    case 28: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] - ctx->f[rB].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[1] - ctx->f[rB].ps[1]); break; // ps_msub
+                    case 29: SetPS(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] + ctx->f[rB].ps[0], ctx->f[rA].ps[1]*ctx->f[fC].ps[1] + ctx->f[rB].ps[1]); break; // ps_madd
+                    case 30: SetPS(-(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] - ctx->f[rB].ps[0]), -(ctx->f[rA].ps[1]*ctx->f[fC].ps[1] - ctx->f[rB].ps[1])); break; // ps_nmsub
+                    case 31: SetPS(-(ctx->f[rA].ps[0]*ctx->f[fC].ps[0] + ctx->f[rB].ps[0]), -(ctx->f[rA].ps[1]*ctx->f[fC].ps[1] + ctx->f[rB].ps[1])); break; // ps_nmadd
+                    default: {
+                        static uint32_t s_unh4 = 0;
+                        if (s_unh4++ < 16) Log("[UNHANDLED-OP4] pc=" + HexStr(ctx->pc) + " instr=" + HexStr(instr) + " xo5=" + std::to_string(xo5));
+                        break;
                     }
-                    break;
                 }
             }
             break;
         }
-        case 59: { // single-precision fp ops
+        case 59: { // single-precision fp ops (calcolati in double per PowerPC ISA e arrotondati a float)
             uint32_t fC = (instr >> 6) & 0x1F;
             uint32_t xo5 = (instr >> 1) & 0x1F;
             float res = (float)ctx->f[rD].d;
             switch (xo5) {
-                case 18: res = (float)ctx->f[rA].d / (float)ctx->f[rB].d; break;
-                case 20: res = (float)ctx->f[rA].d - (float)ctx->f[rB].d; break;
-                case 21: res = (float)ctx->f[rA].d + (float)ctx->f[rB].d; break;
-                case 22: res = std::sqrt((float)ctx->f[rB].d); break;
-                case 24: res = 1.0f / (float)ctx->f[rB].d; break;
-                case 25: res = (float)ctx->f[rA].d * (float)ctx->f[fC].d; break;
-                case 28: res = (float)ctx->f[rA].d * (float)ctx->f[fC].d - (float)ctx->f[rB].d; break;
-                case 29: res = (float)ctx->f[rA].d * (float)ctx->f[fC].d + (float)ctx->f[rB].d; break;
-                case 30: res = -((float)ctx->f[rA].d * (float)ctx->f[fC].d - (float)ctx->f[rB].d); break;
-                case 31: res = -((float)ctx->f[rA].d * (float)ctx->f[fC].d + (float)ctx->f[rB].d); break;
+                case 18: res = (float)(ctx->f[rA].d / ctx->f[rB].d); break;
+                case 20: res = (float)(ctx->f[rA].d - ctx->f[rB].d); break;
+                case 21: res = (float)(ctx->f[rA].d + ctx->f[rB].d); break;
+                case 22: res = (float)std::sqrt(ctx->f[rB].d); break;
+                case 24: res = (float)(1.0 / ctx->f[rB].d); break;
+                case 25: res = (float)(ctx->f[rA].d * ctx->f[fC].d); break;
+                case 28: res = (float)(ctx->f[rA].d * ctx->f[fC].d - ctx->f[rB].d); break;
+                case 29: res = (float)(ctx->f[rA].d * ctx->f[fC].d + ctx->f[rB].d); break;
+                case 30: res = (float)(-(ctx->f[rA].d * ctx->f[fC].d - ctx->f[rB].d)); break;
+                case 31: res = (float)(-(ctx->f[rA].d * ctx->f[fC].d + ctx->f[rB].d)); break;
                 default: break;
             }
             SyncSingleFP(ctx->f[rD], (double)res);
@@ -1584,48 +3230,73 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned) {
         case 63: { // double fp ops
             uint32_t fC = (instr >> 6) & 0x1F;
             uint32_t xo5 = (instr >> 1) & 0x1F;
-            switch (xo5) {
-                case 18: ctx->f[rD].d = ctx->f[rA].d / ctx->f[rB].d; if (rc) UpdateCR1(ctx); break;
-                case 20: ctx->f[rD].d = ctx->f[rA].d - ctx->f[rB].d; if (rc) UpdateCR1(ctx); break;
-                case 21: ctx->f[rD].d = ctx->f[rA].d + ctx->f[rB].d; if (rc) UpdateCR1(ctx); break;
-                case 22: ctx->f[rD].d = std::sqrt(ctx->f[rB].d); if (rc) UpdateCR1(ctx); break;
-                case 23: ctx->f[rD].d = (ctx->f[rA].d >= 0.0) ? ctx->f[fC].d : ctx->f[rB].d; if (rc) UpdateCR1(ctx); break;
-                case 25: ctx->f[rD].d = ctx->f[rA].d * ctx->f[fC].d; if (rc) UpdateCR1(ctx); break;
-                case 26: ctx->f[rD].d = 1.0 / std::sqrt(ctx->f[rB].d); if (rc) UpdateCR1(ctx); break;
-                case 28: ctx->f[rD].d = ctx->f[rA].d * ctx->f[fC].d - ctx->f[rB].d; if (rc) UpdateCR1(ctx); break;
-                case 29: ctx->f[rD].d = ctx->f[rA].d * ctx->f[fC].d + ctx->f[rB].d; if (rc) UpdateCR1(ctx); break;
-                case 30: ctx->f[rD].d = -(ctx->f[rA].d * ctx->f[fC].d - ctx->f[rB].d); if (rc) UpdateCR1(ctx); break;
-                case 31: ctx->f[rD].d = -(ctx->f[rA].d * ctx->f[fC].d + ctx->f[rB].d); if (rc) UpdateCR1(ctx); break;
-                default: {
-                    switch (xo10) {
-                        case 0: case 32: { // fcmpu / fcmpo
-                            uint32_t crfD = (instr >> 23) & 7;
-                            double a = ctx->f[rA].d, b = ctx->f[rB].d;
-                            ctx->SetCRField(crfD, (a < b) ? 8u : (a > b) ? 4u : (a == b) ? 2u : 1u);
-                            break;
-                        }
-                        case 12: SyncSingleFP(ctx->f[rD], (double)(float)ctx->f[rB].d); if (rc) UpdateCR1(ctx); break; // frsp
-                        case 14: case 15: { // fctiw / fctiwz
-                            double v = (xo10 == 15) ? std::trunc(ctx->f[rB].d) : std::nearbyint(ctx->f[rB].d);
-                            int32_t iv = (v >= 2147483647.0) ? INT32_MAX : (v <= -2147483648.0) ? INT32_MIN : (int32_t)v;
-                            ctx->f[rD].u64 = 0xFFF8000000000000ull | (uint32_t)iv;
-                            break;
-                        }
-                        case 40:  ctx->f[rD].d = -ctx->f[rB].d; if (rc) UpdateCR1(ctx); break; // fneg
-                        case 72:  ctx->f[rD].d = ctx->f[rB].d; ctx->f[rD].ps[0] = ctx->f[rB].ps[0]; ctx->f[rD].ps[1] = ctx->f[rB].ps[1]; if (rc) UpdateCR1(ctx); break; // fmr
-                        case 136: ctx->f[rD].d = -std::fabs(ctx->f[rB].d); if (rc) UpdateCR1(ctx); break; // fnabs
-                        case 264: ctx->f[rD].d = std::fabs(ctx->f[rB].d); if (rc) UpdateCR1(ctx); break; // fabs
-                        case 583: ctx->f[rD].u64 = ctx->fpscr; break; // mffs
-                        case 711: ctx->fpscr = (uint32_t)ctx->f[rB].u64; break; // mtfsf
-                        default: break;
+            auto SyncD = [&](double val) {
+                ctx->f[rD].d = val;
+                ctx->f[rD].ps[0] = (float)val;
+                if (rc) UpdateCR1(ctx);
+            };
+            if (xo10 == 0 || xo10 == 32) { // fcmpu / fcmpo
+                PPC_CompareFP(ctx, (instr >> 23) & 7u, ctx->f[rA].d, ctx->f[rB].d);
+            } else if (xo10 == 64) { // mcrfs
+                PPC_Mcrfs(ctx, (instr >> 23) & 7u, (instr >> 18) & 7u);
+            } else if (xo10 == 134) { // mtfsfi
+                PPC_Mtfsfi(ctx, (instr >> 23) & 7u, (instr >> 12) & 0xFu);
+                if (rc) UpdateCR1(ctx);
+            } else if (xo10 == 12) { // frsp
+                SyncSingleFP(ctx->f[rD], (double)(float)ctx->f[rB].d);
+                if (rc) UpdateCR1(ctx);
+            } else if (xo10 == 14 || xo10 == 15) { // fctiw / fctiwz
+                PPC_Fctiw(ctx, rD, ctx->f[rB].d, xo10 == 15);
+                if (rc) UpdateCR1(ctx);
+            } else if (xo10 == 38) { // mtfsb1
+                ctx->fpscr |= (1u << (31 - rD));
+                if (rc) UpdateCR1(ctx);
+            } else if (xo10 == 70) { // mtfsb0
+                ctx->fpscr &= ~(1u << (31 - rD));
+                if (rc) UpdateCR1(ctx);
+            } else if (xo10 == 40) { // fneg
+                SyncD(-ctx->f[rB].d);
+            } else if (xo10 == 72) { // fmr
+                ctx->f[rD] = ctx->f[rB];
+                if (rc) UpdateCR1(ctx);
+            } else if (xo10 == 136) { // fnabs
+                SyncD(-std::fabs(ctx->f[rB].d));
+            } else if (xo10 == 264) { // fabs
+                SyncD(std::fabs(ctx->f[rB].d));
+            } else if (xo10 == 583) { // mffs
+                ctx->f[rD].u64 = ctx->fpscr;
+                if (rc) UpdateCR1(ctx);
+            } else if (xo10 == 711) { // mtfsf
+                PPC_Mtfsf(ctx, (instr >> 17) & 0xFFu, (uint32_t)ctx->f[rB].u64);
+                if (rc) UpdateCR1(ctx);
+            } else {
+                switch (xo5) {
+                    case 18: SyncD(ctx->f[rA].d / ctx->f[rB].d); break;
+                    case 20: SyncD(ctx->f[rA].d - ctx->f[rB].d); break;
+                    case 21: SyncD(ctx->f[rA].d + ctx->f[rB].d); break;
+                    case 22: SyncD(std::sqrt(ctx->f[rB].d)); break;
+                    case 23: SyncD((ctx->f[rA].d >= 0.0) ? ctx->f[fC].d : ctx->f[rB].d); break;
+                    case 24: SyncD(1.0 / ctx->f[rB].d); break;
+                    case 25: SyncD(ctx->f[rA].d * ctx->f[fC].d); break;
+                    case 26: SyncD(1.0 / std::sqrt(ctx->f[rB].d)); break;
+                    case 28: SyncD(ctx->f[rA].d * ctx->f[fC].d - ctx->f[rB].d); break;
+                    case 29: SyncD(ctx->f[rA].d * ctx->f[fC].d + ctx->f[rB].d); break;
+                    case 30: SyncD(-(ctx->f[rA].d * ctx->f[fC].d - ctx->f[rB].d)); break;
+                    case 31: SyncD(-(ctx->f[rA].d * ctx->f[fC].d + ctx->f[rB].d)); break;
+                    default: {
+                        static uint32_t s_unh4 = 0;
+                        if (s_unh4++ < 16) Log("[UNHANDLED-OP4] pc=" + HexStr(ctx->pc) + " instr=" + HexStr(instr) + " xo5=" + std::to_string(xo5));
+                        break;
                     }
-                    break;
                 }
             }
             break;
         }
-        default:
+        default: {
+            static uint32_t s_unhMain = 0;
+            if (s_unhMain++ < 16) Log("[UNHANDLED-OP] pc=" + HexStr(ctx->pc) + " instr=" + HexStr(instr) + " op=" + std::to_string(op) + " xo10=" + std::to_string(xo10));
             break;
+        }
     }
 
     ctx->pc = next_pc;

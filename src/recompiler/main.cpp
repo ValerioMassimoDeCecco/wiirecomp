@@ -39,7 +39,7 @@ int main(int argc, char* argv[]) {
     std::cout << "=========================================================\n";
 
     if (argc < 2) {
-        std::cout << "Uso: wiirecomp <file.dol> [output.cpp] [--symbols <map_file>]\n";
+        std::cout << "Uso: wiirecomp <file.dol|file.wbfs|file.iso> [output.cpp] [--symbols <map_file>]\n";
         return 1;
     }
 
@@ -58,9 +58,12 @@ int main(int argc, char* argv[]) {
 
     WiiPort::DolExecutable dol;
     if (!dol.Load(dolPath)) {
-        std::cerr << "Impossibile caricare il file DOL specificato.\n";
+        std::cerr << "Impossibile caricare il file DOL/WBFS/ISO specificato.\n";
         return 1;
     }
+
+    const bool isDiscInput = WiiPort::DiscImageReader::IsDiscImage(dolPath);
+    const bool isRetailSdk = dol.ContainsAsciiTag("<< RVL_SDK") || isDiscInput;
 
     WiiPort::PPCLifter lifter(dol);
 
@@ -79,25 +82,29 @@ int main(int argc, char* argv[]) {
 
     // ------------------------------------------------------------------
     // 0. Risoluzione PER FIRMA delle funzioni libogc/newlib da agganciare.
-    //    Gli indirizzi cambiano da un DOL all'altro: agganciare indirizzi fissi significa
-    //    sostituire funzioni a caso (es. leggere r3 di un'altra funzione come "framebuffer").
+    //    Per giochi retail RVL_SDK evitiamo falsi positivi delle firme libogc.
     // ------------------------------------------------------------------
-    WiiPort::LibogcResolveResult libogc = WiiPort::ResolveLibogcSymbols(dol);
-    std::cout << "[LIBOGC] Funzioni libogc riconosciute: " << libogc.addr.size() << "/" << WiiPort::kLibogcSignatureCount;
-    if (libogc.sameLayoutAsReference) std::cout << " (layout identico al DOL di riferimento)";
-    std::cout << "\n";
-    for (const auto& k : libogc.missing)   std::cout << "[LIBOGC]   non trovata : " << k << "\n";
-    for (const auto& k : libogc.ambiguous) std::cout << "[LIBOGC]   ambigua     : " << k << " (hook non applicato)\n";
-    if (!libogc.Has("video_setnextfb")) {
-        std::cout << "[LIBOGC] ATTENZIONE: VIDEO_SetNextFramebuffer non trovata. Il framebuffer potra' essere\n"
-                     "         rilevato solo dai registri VI; se lo schermo resta scuro questo DOL usa una\n"
-                     "         versione di libogc diversa da quella di riferimento.\n";
+    WiiPort::LibogcResolveResult libogc;
+    if (!isRetailSdk) {
+        libogc = WiiPort::ResolveLibogcSymbols(dol);
+        std::cout << "[LIBOGC] Funzioni libogc riconosciute: " << libogc.addr.size() << "/" << WiiPort::kLibogcSignatureCount;
+        if (libogc.sameLayoutAsReference) std::cout << " (layout identico al DOL di riferimento)";
+        std::cout << "\n";
+        for (const auto& k : libogc.missing)   std::cout << "[LIBOGC]   non trovata : " << k << "\n";
+        for (const auto& k : libogc.ambiguous) std::cout << "[LIBOGC]   ambigua     : " << k << " (hook non applicato)\n";
+        if (!libogc.Has("video_setnextfb")) {
+            std::cout << "[LIBOGC] ATTENZIONE: VIDEO_SetNextFramebuffer non trovata. Il framebuffer potra' essere\n"
+                         "         rilevato solo dai registri VI; se lo schermo resta scuro questo DOL usa una\n"
+                         "         versione di libogc diversa da quella di riferimento.\n";
+        }
+        for (const auto& kv : libogc.addr) lifter.discoveredFunctions.insert(kv.second);
+        lifter.setjmpAddr  = libogc.Get("setjmp");
+        lifter.longjmpAddr = libogc.Get("longjmp");
+        if (lifter.setjmpAddr)  std::cout << "[LIBOGC]   setjmp      : " << H(lifter.setjmpAddr) << "\n";
+        if (lifter.longjmpAddr) std::cout << "[LIBOGC]   longjmp     : " << H(lifter.longjmpAddr) << "\n";
+    } else {
+        std::cout << "[RVL_SDK] Rilevato titolo retail Nintendo Wii (RVL_SDK) -> modalita' nativa HW/IOS/Fiber.\n";
     }
-    for (const auto& kv : libogc.addr) lifter.discoveredFunctions.insert(kv.second);
-    lifter.setjmpAddr  = libogc.Get("setjmp");
-    lifter.longjmpAddr = libogc.Get("longjmp");
-    if (lifter.setjmpAddr)  std::cout << "[LIBOGC]   setjmp      : " << H(lifter.setjmpAddr) << "\n";
-    if (lifter.longjmpAddr) std::cout << "[LIBOGC]   longjmp     : " << H(lifter.longjmpAddr) << "\n";
 
     // Funzioni aggiuntive note solo nel layout del DOL di riferimento (non hanno firma propria)
     static const uint32_t kLegacyFunctions[] = {
@@ -176,14 +183,13 @@ int main(int argc, char* argv[]) {
     if (detectedR2)  std::cout << "[SDA] Rilevato _SDA2_BASE_ (r2): " << H(detectedR2) << "\n";
     if (detectedR13) std::cout << "[SDA] Rilevato _SDA_BASE_ (r13): " << H(detectedR13) << "\n";
 
-    // 3. VIDEO_WaitVSync: senza interrupt di retrace emulati il gioco resterebbe bloccato qui per sempre.
-    //    Si usa la firma; in mancanza, il vecchio pattern (che contiene pero' un offset SDA fisso).
+    // 3. VIDEO_WaitVSync: per giochi libogc usa firma/euristica. Sui giochi retail RVL_SDK,
+    //    l'interrupt VI reale sveglia OSSleepThread(&retraceQueue) in modo nativo!
     uint32_t waitVSyncAddr = libogc.Get("video_waitvsync");
     int32_t  retraceCountOff = 0;
     if (waitVSyncAddr != 0) {
-        // il primo "lwz rD, d(r13)" della funzione legge il contatore di retrace
         if (!FindR13Load(dol, waitVSyncAddr, 32, -1, retraceCountOff)) retraceCountOff = 0;
-    } else {
+    } else if (!isRetailSdk) {
         for (const auto& sec : dol.sections) {
             if (!sec.isText || sec.size < 16) continue;
             for (uint32_t off = 0; off + 12 <= sec.size; off += 4) {
@@ -657,6 +663,26 @@ int main(int argc, char* argv[]) {
 
     out << "    static const uint32_t s_ConsoleWriteAddr = " << H(consoleWriteAddr) << ";\n\n";
 
+    auto EmitConsoleWriteCall = [&](const char* strVar) {
+        out << "        if (s_ConsoleWriteAddr != 0) {\n";
+        out << "            uint32_t consoleBuf = 0x87FE0000u;\n";
+        out << "            for (size_t i = 0; i < " << strVar << ".size() && i < 4096; ++i) {\n";
+        out << "                g_Memory.Write8(consoleBuf + (uint32_t)i, (uint8_t)" << strVar << "[i]);\n";
+        out << "            }\n";
+        out << "            PPCContext callCtx;\n";
+        out << "            callCtx.Reset();\n";
+        out << "            callCtx.r[1] = (ctx->r[1] > 0x80002000u) ? ((ctx->r[1] - 0x200u) & ~15u) : 0x87FEE000u;\n";
+        out << "            callCtx.r[2] = ctx->r[2];\n";
+        out << "            callCtx.r[13] = ctx->r[13];\n";
+        out << "            callCtx.r[3] = 0;\n";
+        out << "            callCtx.r[4] = 0;\n";
+        out << "            callCtx.r[5] = consoleBuf;\n";
+        out << "            callCtx.r[6] = (uint32_t)" << strVar << ".size();\n";
+        out << "            callCtx.lr = 0;\n";
+        out << "            g_Memory.Call(s_ConsoleWriteAddr, &callCtx);\n";
+        out << "        }\n";
+    };
+
     if (putsAddr != 0) {
         out << "    // puts: hook sicuro che preserva i registri callee-saved ed emette su console libogc\n";
         out << "    g_ModEngine.RegisterPreHook(" << H(putsAddr) << ", [](PPCContext* ctx) -> bool {\n";
@@ -671,23 +697,7 @@ int main(int argc, char* argv[]) {
         out << "        s += '\\n';\n";
         out << "        std::cout << s << std::flush;\n";
         out << "        Log(\"[PUTS] \" + s);\n";
-        out << "        if (s_ConsoleWriteAddr != 0) {\n";
-        out << "            uint32_t consoleBuf = 0x87FF0000;\n";
-        out << "            for (size_t i = 0; i < s.size() && i < 4096; ++i) {\n";
-        out << "                g_Memory.Write8(consoleBuf + (uint32_t)i, (uint8_t)s[i]);\n";
-        out << "            }\n";
-        out << "            PPCContext callCtx;\n";
-        out << "            callCtx.Reset();\n";
-        out << "            callCtx.r[1] = 0x87FFF000;\n";
-        out << "            callCtx.r[2] = ctx->r[2];\n";
-        out << "            callCtx.r[13] = ctx->r[13];\n";
-        out << "            callCtx.r[3] = 0;\n";
-        out << "            callCtx.r[4] = 0;\n";
-        out << "            callCtx.r[5] = consoleBuf;\n";
-        out << "            callCtx.r[6] = (uint32_t)s.size();\n";
-        out << "            callCtx.lr = 0;\n";
-        out << "            g_Memory.Call(s_ConsoleWriteAddr, &callCtx);\n";
-        out << "        }\n";
+        EmitConsoleWriteCall("s");
         out << "        *ctx = saved;\n";
         out << "        ctx->r[3] = (uint32_t)s.size();\n";
         out << "        return true;\n";
@@ -770,27 +780,107 @@ int main(int argc, char* argv[]) {
         out << "        }\n";
         out << "        std::cout << outStr << std::flush;\n";
         out << "        Log(\"[PRINTF] \" + outStr);\n";
-        out << "        if (s_ConsoleWriteAddr != 0) {\n";
-        out << "            uint32_t consoleBuf = 0x87FF0000;\n";
-        out << "            for (size_t i = 0; i < outStr.size() && i < 4096; ++i) {\n";
-        out << "                g_Memory.Write8(consoleBuf + (uint32_t)i, (uint8_t)outStr[i]);\n";
-        out << "            }\n";
-        out << "            PPCContext callCtx;\n";
-        out << "            callCtx.Reset();\n";
-        out << "            callCtx.r[1] = 0x87FFF000;\n";
-        out << "            callCtx.r[2] = ctx->r[2];\n";
-        out << "            callCtx.r[13] = ctx->r[13];\n";
-        out << "            callCtx.r[3] = 0;\n";
-        out << "            callCtx.r[4] = 0;\n";
-        out << "            callCtx.r[5] = consoleBuf;\n";
-        out << "            callCtx.r[6] = (uint32_t)outStr.size();\n";
-        out << "            callCtx.lr = 0;\n";
-        out << "            g_Memory.Call(s_ConsoleWriteAddr, &callCtx);\n";
-        out << "        }\n";
+        EmitConsoleWriteCall("outStr");
         out << "        *ctx = saved;\n";
         out << "        ctx->r[3] = (uint32_t)outStr.size();\n";
         out << "        return true;\n";
         out << "    });\n\n";
+    }
+
+    if (isRetailSdk) {
+        // Auto-detect RVL_SDK OSReport: look up "Address:      Back Chain    LR Save" -> OSPanic -> (crclr cr1eq; bl OSReport),
+        // with fallback to the last RVL_SDK varargs prologue after 0x80020000.
+        uint32_t osReportAddr = 0;
+        uint32_t backChainStrVa = 0;
+        for (const auto& sec : dol.sections) {
+            if (sec.size < 32) continue;
+            const char* needle = "Address:      Back Chain";
+            const size_t nlen = 24;
+            for (size_t i = 0; i + nlen <= sec.data.size(); ++i) {
+                if (std::memcmp(sec.data.data() + i, needle, nlen) == 0) {
+                    backChainStrVa = sec.address + (uint32_t)i;
+                    break;
+                }
+            }
+            if (backChainStrVa) break;
+        }
+        auto isVarargsReportPrologue = [&](uint32_t va) -> bool {
+            uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
+            return dol.ReadInstruction(va, w0) && w0 == 0x9421FF80u &&
+                   dol.ReadInstruction(va + 4, w1) && w1 == 0x7C0802A6u &&
+                   dol.ReadInstruction(va + 8, w2) && w2 == 0x90010084u &&
+                   dol.ReadInstruction(va + 12, w3) && (w3 & 0xFFFF0000u) == 0x40860000u &&
+                   dol.ReadInstruction(va + 16, w4) && w4 == 0xD8210028u;
+        };
+        if (backChainStrVa != 0) {
+            for (const auto& sec : dol.sections) {
+                if (!sec.isText || sec.size < 16) continue;
+                for (uint32_t off = 0; off + 16 <= sec.size; off += 4) {
+                    uint32_t va = sec.address + off;
+                    uint32_t w0 = 0, w1 = 0;
+                    // crclr cr1eq (0x4CC63182) immediately followed by bl <OSReport> inside OSPanic
+                    if (dol.ReadInstruction(va, w0) && w0 == 0x4CC63182u &&
+                        dol.ReadInstruction(va + 4, w1) && (w1 & 0xFC000003u) == 0x48000001u) {
+                        int32_t li = (int32_t)(w1 & 0x03FFFFFCu);
+                        if (li & 0x02000000) li |= 0xFC000000;
+                        uint32_t tgt = va + 4 + (uint32_t)li;
+                        if (isVarargsReportPrologue(tgt)) {
+                            osReportAddr = tgt;
+                            break;
+                        }
+                    }
+                }
+                if (osReportAddr != 0) break;
+            }
+        }
+        if (osReportAddr == 0) {
+            for (const auto& sec : dol.sections) {
+                if (!sec.isText || sec.size < 20) continue;
+                for (uint32_t off = 0; off + 20 <= sec.size; off += 4) {
+                    uint32_t va = sec.address + off;
+                    if (va >= 0x80020000u && isVarargsReportPrologue(va)) {
+                        osReportAddr = va;
+                    }
+                }
+            }
+        }
+        if (osReportAddr != 0) {
+            out << "    // RVL_SDK OSReport logger [" << H(osReportAddr) << "]\n";
+            out << "    g_ModEngine.RegisterPreHook(" << H(osReportAddr) << ", [](PPCContext* ctx) -> bool {\n";
+            out << "        auto readCStr = [](uint32_t addr, size_t maxLen) -> std::string {\n";
+            out << "            std::string s;\n";
+            out << "            if (!addr) return \"<null>\";\n";
+            out << "            for (size_t i = 0; i < maxLen; ++i) {\n";
+            out << "                uint8_t c = g_Memory.Read8(addr + (uint32_t)i);\n";
+            out << "                if (c == 0) break;\n";
+            out << "                s.push_back((c == '\\r' || c == '\\n' || c == '\\t' || (c >= 0x20 && c < 0x7F)) ? (char)c : ' ');\n";
+            out << "            }\n";
+            out << "            return s;\n";
+            out << "        };\n";
+            out << "        std::string fmt = readCStr(ctx->r[3], 512);\n";
+            out << "        std::string outMsg;\n";
+            out << "        int argIdx = 4;\n";
+            out << "        for (size_t i = 0; i < fmt.size(); ++i) {\n";
+            out << "            if (fmt[i] != '%') { outMsg.push_back(fmt[i]); continue; }\n";
+            out << "            if (i + 1 < fmt.size() && fmt[i + 1] == '%') { outMsg.push_back('%'); ++i; continue; }\n";
+            out << "            size_t j = i + 1;\n";
+            out << "            while (j < fmt.size() && (fmt[j] == '-' || fmt[j] == '+' || fmt[j] == '0' || fmt[j] == '#' || fmt[j] == ' ' || (fmt[j] >= '0' && fmt[j] <= '9') || fmt[j] == '.' || fmt[j] == 'l' || fmt[j] == 'h')) ++j;\n";
+            out << "            if (j >= fmt.size()) break;\n";
+            out << "            char spec = fmt[j];\n";
+            out << "            uint32_t v = (argIdx <= 10) ? ctx->r[argIdx++] : g_Memory.Read32(ctx->r[1] + 8 + 4 * (argIdx++ - 11));\n";
+            out << "            if (spec == 's') outMsg += readCStr(v, 256);\n";
+            out << "            else if (spec == 'd' || spec == 'i') outMsg += std::to_string((int32_t)v);\n";
+            out << "            else if (spec == 'u') outMsg += std::to_string(v);\n";
+            out << "            else if (spec == 'x' || spec == 'X' || spec == 'p') outMsg += HexStr(v);\n";
+            out << "            else if (spec == 'c') outMsg.push_back((char)(v & 0xFF));\n";
+            out << "            else outMsg += \"?\";\n";
+            out << "            i = j;\n";
+            out << "        }\n";
+            out << "        while (!outMsg.empty() && (outMsg.back() == '\\n' || outMsg.back() == '\\r' || outMsg.back() == ' ')) outMsg.pop_back();\n";
+            out << "        if (!outMsg.empty()) Log(\"[OSREPORT] \" + outMsg);\n";
+            out << "        return false;\n";
+            out << "    });\n\n";
+        }
     }
 
     if (detectedMain) {
@@ -801,14 +891,19 @@ int main(int argc, char* argv[]) {
         out << "    });\n";
     }
     out << "    PPCContext& ctx = g_GameContext;\n";
+    out << "    g_Memory.EnsureBootFiber();\n";
     out << "    ctx.Reset();\n";
-    out << "    ctx.r[1] = 0x87FFF000;\n";
-    if (detectedR2)  out << "    ctx.r[2] = " << H(detectedR2) << ";\n";
-    if (detectedR13) out << "    ctx.r[13] = " << H(detectedR13) << ";\n";
-    out << "    ApplyInitialSdaPatches(ctx.r[13]);\n";
+    out << "    ctx.r[1] = " << (isRetailSdk ? "0x81700000" : "0x87FFF000") << ";\n";
+    if (!isRetailSdk) {
+        if (detectedR2)  out << "    ctx.r[2] = " << H(detectedR2) << ";\n";
+        if (detectedR13) out << "    ctx.r[13] = " << H(detectedR13) << ";\n";
+        out << "    ApplyInitialSdaPatches(ctx.r[13]);\n";
+    }
     out << "    Log(\"[NATIVE] Esecuzione crt0 / bootstrap / SYS_Init a " << H(dol.entryPoint) << "\");\n";
     out << "    " << lifter.GetFunctionName(dol.entryPoint) << "(&ctx);\n";
-    out << "    ApplyArenaHiSdaPatches(ctx.r[13]);\n";
+    if (!isRetailSdk) {
+        out << "    ApplyArenaHiSdaPatches(ctx.r[13]);\n";
+    }
     if (devkitStartAddr != 0 && devkitStartAddr != dol.entryPoint) {
         out << "    ctx.r[1] = 0x87FFF000;\n";
         if (detectedR2)  out << "    ctx.r[2] = " << H(detectedR2) << ";\n";
