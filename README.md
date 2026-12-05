@@ -4,6 +4,8 @@ Un sistema professionale a **Ricompilazione Statica AOT (Ahead-of-Time)** e **Ru
 
 Il progetto include anche **WiiRecomp Studio**, un'interfaccia grafica desktop moderna per Windows con supporto Drag & Drop e console delle operazioni in tempo reale.
 
+**Progress:** [TRACKING.md](TRACKING.md)
+
 ---
 
 ## 🌟 Caratteristiche Principali
