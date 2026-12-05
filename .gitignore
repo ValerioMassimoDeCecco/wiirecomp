@@ -1,3 +1,9 @@
+# Disc Images
+*.wbfs
+*.iso
+*.dol
+*.rel
+
 # Build & Binary Directories
 build/
 bin/
