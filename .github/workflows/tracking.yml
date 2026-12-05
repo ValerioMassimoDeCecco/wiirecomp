@@ -1,0 +1,42 @@
+name: Tracking
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - TRACKING.md
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tracking-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate TRACKING.md
+        run: python3 tools/tracking_to_md.py
+
+      - name: Verify generated file on pull requests
+        if: github.event_name == 'pull_request'
+        run: git diff --exit-code -- TRACKING.md
+
+      - name: Commit TRACKING.md on main
+        if: github.event_name == 'push'
+        run: |
+          if git diff --quiet -- TRACKING.md; then
+            echo "TRACKING.md is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add TRACKING.md
+          git commit -m "chore: update TRACKING.md [skip ci]"
+          git push
