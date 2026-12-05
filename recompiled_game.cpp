@@ -10,6 +10,7 @@
 #include "wii_runtime.hpp"
 #include "ppc_bitops.hpp"
 #include "mod_engine.hpp"
+#include "rel_runtime.hpp"
 using namespace WiiPort;
 
 namespace WiiPort { PPCContext g_GameContext; }
@@ -273550,6 +273551,9 @@ static void ApplyInitialSdaPatches(uint32_t r13) {
 int StartRecompiledGame() {
     g_Memory.LoadDol("C:/Users/Valerio/Desktop/wiirecomp/FIFA 15 - Legacy Edition (Europe) (De,Es,It).wbfs");
     InitializeGameDispatchTable();
+    if (const char* relName = std::getenv("WII_REL_MODULE")) {
+        if (relName[0]) LoadRelModuleFromDisc(relName);
+    }
     LogConsole("[HOOKS] Funzioni libogc agganciate: 0/41");
     static uint32_t s_NativeHeap = ((std::max)(0x80600000u, g_Memory.arenaLo + 0x00100000u) + 31u) & ~31u;
     static bool s_SysInitDone = false;
