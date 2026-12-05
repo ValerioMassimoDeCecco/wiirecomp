@@ -1,0 +1,731 @@
+{
+  "instructions": {
+    "goal": "Compare this checklist of Wii system components with the user's current AnyWii project (source code, docs, commit history) and fill in the real status of each item.",
+    "status_values": {
+      "todo": "not started, no code found",
+      "wip": "partially implemented, stubbed, or untested",
+      "done": "implemented and working (ideally covered by a test or a game that boots)"
+    },
+    "rules": [
+      "Set status only from evidence in the project. If you cannot find anything, keep todo. Do not guess.",
+      "For every item that is not todo, add evidence: file paths, function names or commit hashes, as short strings.",
+      "Use notes for gaps, bugs or next steps (one or two sentences).",
+      "If the project has components missing from this list, add them to extra_items using the same fields, with a new id starting with X.",
+      "Keep ids, category, name and description unchanged. Return the complete JSON only, valid and with no extra text."
+    ]
+  },
+  "project": {
+    "name": "AnyWii",
+    "target": "native conversion of Wii executables (PowerPC Broadway to x86-64)",
+    "analyzed_at": "2026-12-05"
+  },
+  "summary": {
+    "total": 60,
+    "done": 28,
+    "wip": 22,
+    "todo": 10
+  },
+  "items": [
+    {
+      "id": "01.001",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "Istruzioni intere",
+      "description": "add, sub, logiche, rotate, shift, mul/div",
+      "status": "done",
+      "evidence": [
+        "include/ppc_lifter.hpp (opcodes 14/15/18-31/32-47: add/sub/logical/rotate/shift/mul-div, lmw/stmw, lswi/stswi)",
+        "include/ppc_jit_x64.hpp (PPCJitX64::CompileBlock integer ops)",
+        "native_runtime.log (FIFA 15 runs at 22-60 FPS)"
+      ],
+      "notes": "Integer core is exercised by FIFA 15. No per-opcode regression suite yet."
+    },
+    {
+      "id": "01.002",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "Istruzioni floating point",
+      "description": "fadd, fmul, fmadd, conversioni",
+      "status": "done",
+      "evidence": [
+        "include/ppc_lifter.hpp (opcodes 59/63: fadd/fsub/fmul/fdiv/fmadd/fmsub/fres/frsqrte/fctiw/frsp/fcmp)",
+        "include/wii_runtime.hpp (single-precision ops computed in double then rounded)"
+      ],
+      "notes": "FPSCR exception flags are not fully modeled. Denormal/NaN behavior is approximate."
+    },
+    {
+      "id": "01.003",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "Paired singles",
+      "description": "ps_add, ps_mul, ps_merge, ps_madd",
+      "status": "done",
+      "evidence": [
+        "include/ppc_lifter.hpp (opcode 4: ps_add/ps_sub/ps_mul/ps_madd/ps_merge/ps_sum/ps_sel/ps_neg/ps_abs/ps_cmp)",
+        "include/wii_types.hpp (paired-single register bank and helpers)"
+      ],
+      "notes": "Used heavily by the FIFA 15 vertex path. Paired-single exception flags are stubs."
+    },
+    {
+      "id": "01.004",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "Load/store quantizzati",
+      "description": "psq_l, psq_st e registri GQR",
+      "status": "done",
+      "evidence": [
+        "include/ppc_lifter.hpp (psq_l/psq_st/psq_lx/psq_stx/psq_lu/psq_stu)",
+        "include/wii_types.hpp (GQR banks)"
+      ],
+      "notes": "GQR scale/type handling is implemented. No dedicated quantized load/store tests."
+    },
+    {
+      "id": "01.005",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "Branch, link register e CTR",
+      "description": "bl, blr, bctr, salti indiretti e tabelle di salto",
+      "status": "done",
+      "evidence": [
+        "include/ppc_lifter.hpp (b/bl/bc/bclr/bcctr cases; emits DispatchIndirectBranch)",
+        "include/wii_runtime.hpp (dispatchTable, PPC_HandleRfi)",
+        "native_runtime.log (FIFA 15 JIT execution, topOp=52/63)"
+      ],
+      "notes": "Computed jumps and RFI unwinding work in FIFA 15. Return-stack and exception-return edge cases are lightly tested."
+    },
+    {
+      "id": "01.006",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "Registri speciali (SPR)",
+      "description": "XER, MSR, HID, timebase",
+      "status": "done",
+      "evidence": [
+        "include/wii_runtime.hpp (PPC_GetSPR/PPC_SetSPR: XER, MSR, HID0/1/2/4, DEC, TB)",
+        "include/ppc_lifter.hpp (mfspr/mtspr/mftb)",
+        "native_runtime.log ([IRQ] DEC ... curThread=...)"
+      ],
+      "notes": "HID register values are stored, but cache/BAT side effects are not modeled."
+    },
+    {
+      "id": "01.007",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "Cache e locked cache",
+      "description": "dcbz, dcbz_l, dcbf, icbi",
+      "status": "wip",
+      "evidence": [
+        "include/wii_runtime.hpp (PPC_Dcbz)",
+        "include/ppc_lifter.hpp (dcbz/dcbz_l; icbi calls jit.InvalidateRange)",
+        "include/ppc_jit_x64.hpp (InvalidateRange)"
+      ],
+      "notes": "dcbf/dcbst/dcbt compile to NOPs and locked-cache (LC) DMA is absent. Correct for current games, not hardware-complete."
+    },
+    {
+      "id": "01.008",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "Eccezioni e interrupt",
+      "description": "decrementer, external, FPU unavailable",
+      "status": "wip",
+      "evidence": [
+        "include/wii_runtime.hpp (CheckPendingInterrupts: DEC at 0x80000900, external at 0x80000500; PPC_SystemCall, PPC_CheckTrap, PPC_HandleRfi)",
+        "native_runtime.log ([IRQ] DEC and ExtInt delivered)"
+      ],
+      "notes": "FPU-unavailable, alignment and most program exceptions are not raised. Only SDK-needed paths are emulated."
+    },
+    {
+      "id": "02.009",
+      "category": "GPU Hollywood (GX)",
+      "name": "Vertex descriptor e formati",
+      "description": "posizione, normali, colori, texcoord",
+      "status": "wip",
+      "evidence": [
+        "include/gx_fifo.hpp (VCD/VAT parsing, VtxAttrLayout, DecodeTransformVertex)"
+      ],
+      "notes": "Position, color and texcoord attributes are decoded; normals are skipped and not stored, so hardware lighting cannot use them."
+    },
+    {
+      "id": "02.010",
+      "category": "GPU Hollywood (GX)",
+      "name": "Trasformazioni XF",
+      "description": "matrici di posizione, normali, texgen",
+      "status": "wip",
+      "evidence": [
+        "include/gx_fifo.hpp (XF position matrix + projection, texgen matrices, viewport)"
+      ],
+      "notes": "Position and texgen transforms work; normal-matrix transforms are absent because normals/lighting are not implemented."
+    },
+    {
+      "id": "02.011",
+      "category": "GPU Hollywood (GX)",
+      "name": "Illuminazione",
+      "description": "8 luci hardware, canali colore",
+      "status": "wip",
+      "evidence": [
+        "include/gx_fifo.hpp (xfAmbColor, xfMatColor, xfColorChan)"
+      ],
+      "notes": "Only ambient/material color channels are wired. The 8 XF lights and diffuse/specular equations are missing."
+    },
+    {
+      "id": "02.012",
+      "category": "GPU Hollywood (GX)",
+      "name": "Stadi TEV",
+      "description": "fino a 16 stadi, tradotti in shader Vulkan",
+      "status": "done",
+      "evidence": [
+        "include/gx_fifo.hpp (TEVStage[16], EvalTevStage/EvalTevCompareRGB, BuildQueuedState)",
+        "native_runtime.log (sTev counters up to ~16k slow-TEV pixels per 2 s)"
+      ],
+      "notes": "Implemented as a CPU evaluator, not Vulkan shaders. All 16 stages and compare/select operations are covered."
+    },
+    {
+      "id": "02.013",
+      "category": "GPU Hollywood (GX)",
+      "name": "Formati texture",
+      "description": "I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, CMPR",
+      "status": "done",
+      "evidence": [
+        "include/gx_fifo.hpp (ComputeTextureByteLen and decoders for I4/I8/IA4/IA8/RGB565/RGB5A3/RGBA8/CMPR)"
+      ],
+      "notes": "All listed formats decode with correct tiling. No sRGB/linear conversion."
+    },
+    {
+      "id": "02.014",
+      "category": "GPU Hollywood (GX)",
+      "name": "Texture con palette",
+      "description": "CI4, CI8, CI14X2 e TLUT",
+      "status": "done",
+      "evidence": [
+        "include/gx_fifo.hpp (TMEM TLUT, LOAD_TLUT0/1, TX_SETTLUT, CI4/CI8/CI14X2 decode)"
+      ],
+      "notes": "Palette cache is keyed by TLUT signature. CI14X2 uses 4x4 tiles as expected."
+    },
+    {
+      "id": "02.015",
+      "category": "GPU Hollywood (GX)",
+      "name": "Texturing indiretto",
+      "description": "bump e warp tramite stadi indiretti",
+      "status": "todo",
+      "evidence": [],
+      "notes": "No indirect TEV stages, IND_CMD/IND_MTX, bump or warp. Games using indirect texturing will render incorrectly."
+    },
+    {
+      "id": "02.016",
+      "category": "GPU Hollywood (GX)",
+      "name": "Blend, Z-mode e alpha test",
+      "description": "operazioni di fusione e profondità",
+      "status": "done",
+      "evidence": [
+        "include/gx_fifo.hpp (ZMODE, CMODE0/1, AlphaPass, WriteColorEFB, ZPass24)",
+        "native_runtime.log (transparent menu/world geometry renders)"
+      ],
+      "notes": "All blend factors, subtract, Z functions and alpha-test logic are implemented in the software rasterizer."
+    },
+    {
+      "id": "02.017",
+      "category": "GPU Hollywood (GX)",
+      "name": "Nebbia (fog)",
+      "description": "fog lineare, esponenziale",
+      "status": "todo",
+      "evidence": [],
+      "notes": "No fog registers or per-vertex fog blend. Fogged scenes will look wrong; add XF fog range/param and PE fog color."
+    },
+    {
+      "id": "02.018",
+      "category": "GPU Hollywood (GX)",
+      "name": "EFB e copie verso XFB",
+      "description": "copy to texture, copy to XFB, clear",
+      "status": "done",
+      "evidence": [
+        "include/gx_fifo.hpp (ExecuteEFBCopy: clear, GX_CopyDisp YUYV to XFB, GX_CopyTex RGBA8)",
+        "native_runtime.log (xfb=120/60.0fps, nonBlack=306528, FB=0x0172EE60)"
+      ],
+      "notes": "Copy-to-texture only supports RGBA8. Other EFB copy formats are ignored."
+    },
+    {
+      "id": "02.019",
+      "category": "GPU Hollywood (GX)",
+      "name": "Display list",
+      "description": "CP, comandi FIFO, draw call",
+      "status": "done",
+      "evidence": [
+        "include/gx_fifo.hpp (GXCommandProcessor::ProcessFifo/ProcessStreamPtr, 0x40 display-list call, 0x80-0xBF draw primitives)"
+      ],
+      "notes": "Display-list call and primitive decoding work. CP timing/token behavior is not cycle-accurate."
+    },
+    {
+      "id": "02.020",
+      "category": "GPU Hollywood (GX)",
+      "name": "Anti-aliasing e viewport",
+      "description": "scissor, MSAA, risoluzione interna",
+      "status": "wip",
+      "evidence": [
+        "include/gx_fifo.hpp (scissorX0/Y0/X1/Y1, vpHalfW/H, vpOffX/Y/Z, vpZRange)"
+      ],
+      "notes": "Scissor and viewport are honored; there is no MSAA or supersampling. EFB is fixed at 720x576."
+    },
+    {
+      "id": "03.021",
+      "category": "Audio (DSP e AX)",
+      "name": "Microcodice AX",
+      "description": "mixer a voci, pan, volume, filtri",
+      "status": "wip",
+      "evidence": [
+        "include/wii_runtime.hpp (ProcessAxCommandList: 96 voices, PB parsing, ADPCM/PCM sources, volume/aux mixing)"
+      ],
+      "notes": "Software AX mixer exists but lacks AX filters/IIR, surround and exact 48 kHz mixing. No AX-VOICE lines appear in the FIFA 15 log."
+    },
+    {
+      "id": "03.022",
+      "category": "Audio (DSP e AX)",
+      "name": "Decodifica ADPCM",
+      "description": "DSP-ADPCM, PCM8 e PCM16",
+      "status": "done",
+      "evidence": [
+        "include/wii_runtime.hpp (ProcessAxCommandList nextSample: DSP-ADPCM fmt 0, PCM16 fmt 10, PCM8 fmt 25)"
+      ],
+      "notes": "Decoder handles all three formats and persists predictor state in the PB. Not covered by an automated test."
+    },
+    {
+      "id": "03.023",
+      "category": "Audio (DSP e AX)",
+      "name": "ARAM",
+      "description": "memoria audio e trasferimenti DMA",
+      "status": "todo",
+      "evidence": [],
+      "notes": "No ARAM aperture or DMA emulation; AX/AI buffers are read directly from MEM1/MEM2. Add ARAM only if a target game needs it."
+    },
+    {
+      "id": "03.024",
+      "category": "Audio (DSP e AX)",
+      "name": "Streaming AI",
+      "description": "uscita audio a 48 kHz",
+      "status": "done",
+      "evidence": [
+        "include/audio_xaudio2.hpp (XAudio2Manager::Initialize/StreamSamples, PCM16 stereo)",
+        "include/wii_runtime.hpp (AI DMA callback onAiDma)",
+        "src/runtime/native_main.cpp (g_Audio.Initialize(32000), onAiDma -> StreamSamples)"
+      ],
+      "notes": "AI DMA streams through XAudio2 at 32 kHz in the current build; the class default is 48 kHz."
+    },
+    {
+      "id": "03.025",
+      "category": "Audio (DSP e AX)",
+      "name": "Altoparlante del Wiimote",
+      "description": "stream di dati audio verso il controller",
+      "status": "todo",
+      "evidence": [],
+      "notes": "Wiimote speaker output report 0x19 is not parsed or streamed. No host audio path to the controller."
+    },
+    {
+      "id": "04.026",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Caricatore DOL",
+      "description": "segmenti, entry point, BSS",
+      "status": "done",
+      "evidence": [
+        "include/dol_loader.hpp (7 text + 11 data sections, entry point, BSS)",
+        "include/wii_runtime.hpp (BSS zeroing, section copy)",
+        "native_runtime.log (10 non-empty sections, EntryPoint 0x80006310)"
+      ],
+      "notes": "DOL and WBFS-embedded DOL loading works. No ELF entry support."
+    },
+    {
+      "id": "04.027",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Moduli REL e RSO",
+      "description": "relocation e collegamento dinamico",
+      "status": "wip",
+      "evidence": [
+        "include/rel_loader.hpp (RelModuleLoader::Parse/Apply: sezioni, import table, ADDR32/ADDR16_LO/HI/HA/ADDR24/ADDR16/ADDR14/REL24/REL14 + BRTAKEN, codici 201/202/203)",
+        "include/rel_runtime.hpp (LoadRelModuleFromMemory/LoadRelModuleFromDisc: copia in MEM2, rilocazione, prolog via DispatchIndirectBranch)",
+        "tools/generate_test_rel.py + tests/test_rel_loader.cpp (14 rilocazioni verificate, test eseguito)"
+      ],
+      "notes": "REL support is wired and tested with a synthetic module (all supported relocation types land at the expected addresses). RSO support is still missing. Loading a real game REL and calling its prolog on the FIFA 15 disc has not been exercised yet."
+    },
+    {
+      "id": "04.028",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Thread, mutex e code messaggi",
+      "description": "OSThread, OSMutex, OSMessageQueue",
+      "status": "wip",
+      "evidence": [
+        "include/wii_runtime.hpp (GuestFiber, EnsureBootFiber/EnsureIdleFiber, PPC_SetMSR yield)",
+        "native_runtime.log (two guest contexts 0x80113EB8 and 0x801142D0)"
+      ],
+      "notes": "OSThread switching works via Win32 fibers. OSMutex/OSMessageQueue rely on recompiled SDK code and have no dedicated hooks or stress test."
+    },
+    {
+      "id": "04.029",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Allocatori e heap",
+      "description": "MEM1 e MEM2, MEMAllocator",
+      "status": "done",
+      "evidence": [
+        "include/wii_runtime.hpp (128 MB MEM1 / 64 MB MEM2, arenaLo/arenaHi, MEM2 arena at 0x90000800)",
+        "src/recompiler/main.cpp (malloc/memalign/sbrk hooks)"
+      ],
+      "notes": "MEM1 is expanded to 128 MB instead of the Wii's 24 MB. Allocator layout works for FIFA 15 but is not hardware-accurate."
+    },
+    {
+      "id": "04.030",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Allarmi e timer",
+      "description": "OSAlarm, OSGetTime",
+      "status": "done",
+      "evidence": [
+        "include/wii_runtime.hpp (GetTimeBaseTicks, decrementer arming, DEC IRQ at 0x80000900, mftb)",
+        "native_runtime.log ([IRQ] DEC 0x80000900 fire)"
+      ],
+      "notes": "OSAlarm/OSGetTime run as recompiled SDK code over the emulated timebase/decrementer. No standalone alarm test."
+    },
+    {
+      "id": "04.031",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Video Interface (VI)",
+      "description": "modalità video, sincronizzazione, rapporto 4:3 e 16:9",
+      "status": "wip",
+      "evidence": [
+        "include/wii_runtime.hpp (VI retrace every ~16.7 ms, TFBL/BFBL XFB address, VI width register)",
+        "include/config_manager.hpp (aspectRatio default 16:9)",
+        "include/ios_ipc.hpp (SYSCONF IPL.AR=16:9, IPL.PGS=480p, IPL.E60=60Hz)"
+      ],
+      "notes": "Only a fixed 720x576/60 Hz path is emulated. Mode switching, interlace/progressive selection and true 4:3 letterboxing are missing."
+    },
+    {
+      "id": "04.032",
+      "category": "Librerie di sistema (SDK)",
+      "name": "File system del disco (DVD)",
+      "description": "DVDOpen, DVDRead, archivi ARC",
+      "status": "wip",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceDiscInterface /dev/di sector reads)",
+        "include/iso_fs_reader.hpp (FST VFS) and include/wbfs_reader.hpp (WBFS/ISO + AES partition)",
+        "native_runtime.log (diRead and FST files loaded from FIFA wbfs)"
+      ],
+      "notes": "DVD/FST and WBFS work. ARC archives are not parsed and only the DATA partition is mounted."
+    },
+    {
+      "id": "04.033",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Formati asset",
+      "description": "TPL, BRRES, BRLYT, U8",
+      "status": "todo",
+      "evidence": [],
+      "notes": "No TPL/BRRES/BRLYT/U8 parsers. GX textures are decoded from guest memory, so container-level asset support is absent."
+    },
+    {
+      "id": "05.034",
+      "category": "IOS e sistema operativo Wii",
+      "name": "File system NAND",
+      "description": "salvataggi, ISFS",
+      "status": "done",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceFileSystem: ISFS format/stats/mkdir/attr/delete/rename/create/readdir, mapped to nand/)",
+        "native_runtime.log (/dev/fs SYSCONF reads)"
+      ],
+      "notes": "Filesystem is a host-folder mapping, not a raw NAND image. Save containers work; block-level NAND behavior is not modeled."
+    },
+    {
+      "id": "05.035",
+      "category": "IOS e sistema operativo Wii",
+      "name": "Ioctl del kernel IOS",
+      "description": "/dev/es, /dev/fs, /dev/di, /dev/stm",
+      "status": "wip",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceES, DeviceFileSystem, DeviceDiscInterface; /dev/stm fallback stub)",
+        "native_runtime.log (IPC opens /dev/es, /dev/fs, /dev/stm)"
+      ],
+      "notes": "/dev/es, /dev/fs and /dev/di are functional. /dev/stm immediate/eventhook return zeroed stub data."
+    },
+    {
+      "id": "05.036",
+      "category": "IOS e sistema operativo Wii",
+      "name": "Lettore SD e USB",
+      "description": "/dev/sdio, /dev/usb",
+      "status": "wip",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceUsbBt at /dev/usb/oh1/57e/305; /dev/usb/oh0|ven|hid generic stubs)",
+        "native_runtime.log ([BT-HCI] op=0x0C13, [BT-HID] reports)"
+      ],
+      "notes": "USB Bluetooth HID for Wiimote/Nunchuk works. SDIO is absent and other USB classes are stubs."
+    },
+    {
+      "id": "05.037",
+      "category": "IOS e sistema operativo Wii",
+      "name": "Impostazioni di sistema",
+      "description": "SYSCONF, lingua, regione, Mii",
+      "status": "wip",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceSysconfFile builds SCv0 with IPL.AR/LNG/PGS/E60/SND and BT pairs; DeviceSettingFile)",
+        "native_runtime.log (/shared2/sys/SYSCONF and setting.txt reads)"
+      ],
+      "notes": "SYSCONF, language, aspect and region data are synthetic but valid. No Mii database or /shared2/menu support."
+    },
+    {
+      "id": "05.038",
+      "category": "IOS e sistema operativo Wii",
+      "name": "Rete",
+      "description": "socket (SO), NCD, DNS",
+      "status": "wip",
+      "evidence": [
+        "include/ios_ipc.hpp (/dev/net/kd/request and /dev/net/ip/top registered as DeviceGenericStub)",
+        "native_runtime.log (IPC open of /dev/net/kd/request)"
+      ],
+      "notes": "No SO sockets, NCD, DNS or netconf. Network-dependent games will fail at startup or hang."
+    },
+    {
+      "id": "05.039",
+      "category": "IOS e sistema operativo Wii",
+      "name": "Gestione energia",
+      "description": "reset, spegnimento, pulsante POWER",
+      "status": "wip",
+      "evidence": [
+        "include/ios_ipc.hpp (/dev/stm/immediate and /dev/stm/eventhook generic stubs)"
+      ],
+      "notes": "No reset, shutdown or POWER-button handling; STM ioctls return zeros. Add a POWER button and IOS reset/shutdown path."
+    },
+    {
+      "id": "06.040",
+      "category": "Input",
+      "name": "Pulsanti del Wiimote",
+      "description": "A, B, 1, 2, D-pad, +, −, Home",
+      "status": "done",
+      "evidence": [
+        "include/input_manager.hpp (InputManager::Poll: XInput + keyboard + mouse for A/B/1/2/±/Home/D-pad)",
+        "include/ios_ipc.hpp (DeviceUsbBt pad.buttons -> HID reports)",
+        "native_runtime.log ([BT-HID] input reports)"
+      ],
+      "notes": "Host mapping is fixed and only slot 0 is fed. No remapping UI."
+    },
+    {
+      "id": "06.041",
+      "category": "Input",
+      "name": "Puntatore IR",
+      "description": "posizione tramite barra sensore, mappato su mouse",
+      "status": "done",
+      "evidence": [
+        "include/input_manager.hpp (mouse position -> irX/irY, right-stick fallback)",
+        "include/ios_ipc.hpp (WriteIr10/WriteIr12, 10B/12B IR reports)"
+      ],
+      "notes": "IR is a single synthesized dot pair from host mouse coordinates. Real sensor-bar blob tracking and camera sensitivity are not modeled."
+    },
+    {
+      "id": "06.042",
+      "category": "Input",
+      "name": "Accelerometro",
+      "description": "KPAD e WPAD, scuotimento e inclinazione",
+      "status": "wip",
+      "evidence": [
+        "include/input_manager.hpp (VirtualWiimoteState accelX/Y/Z defaults 0/0/1)",
+        "include/ios_ipc.hpp (BuildStatusReport and accelerometer report/calibration bytes)"
+      ],
+      "notes": "Accelerometer data is static/host-injected. No shake/tilt gesture input or MotionPlus gyro."
+    },
+    {
+      "id": "06.043",
+      "category": "Input",
+      "name": "Nunchuk",
+      "description": "stick e accelerometro",
+      "status": "wip",
+      "evidence": [
+        "include/input_manager.hpp (nunchukStickX/Y, btnC/btnZ)",
+        "include/ios_ipc.hpp (Nunchuk extension ID/calibration and reports)"
+      ],
+      "notes": "Stick and C/Z work. The Nunchuk accelerometer is not exposed to the host and extension hot-plug is fixed."
+    },
+    {
+      "id": "06.044",
+      "category": "Input",
+      "name": "Classic Controller",
+      "description": "stick analogici e trigger",
+      "status": "todo",
+      "evidence": [],
+      "notes": "No Classic Controller extension report or host mapping. Games requiring it see no attachment."
+    },
+    {
+      "id": "06.045",
+      "category": "Input",
+      "name": "Wii MotionPlus",
+      "description": "giroscopio",
+      "status": "todo",
+      "evidence": [],
+      "notes": "MotionPlus register space (0xA60000) is explicitly answered with a HID read error. No gyro support."
+    },
+    {
+      "id": "06.046",
+      "category": "Input",
+      "name": "Rumble e LED del Wiimote",
+      "description": "vibrazione e indicatore giocatore",
+      "status": "todo",
+      "evidence": [],
+      "notes": "Output report 0x11 (rumble/LED) is received but only ACKed; rumble and player LEDs are never applied. Wire it to XInput vibration and a status indicator."
+    },
+    {
+      "id": "06.047",
+      "category": "Input",
+      "name": "Controller GameCube",
+      "description": "porte PAD per i giochi retrocompatibili",
+      "status": "todo",
+      "evidence": [],
+      "notes": "No SI/PAD emulation or GameCube controller host mapping. Retrocompatible titles cannot use the PAD ports."
+    },
+    {
+      "id": "07.048",
+      "category": "Strumenti del progetto",
+      "name": "Lettore e analizzatore di eseguibili",
+      "description": "parsing DOL, mappa dei simboli",
+      "status": "done",
+      "evidence": [
+        "include/dol_loader.hpp (DolExecutable::LoadFromFile/LoadFromMemory: 7 text + 11 data slots, entry/BSS)",
+        "include/symbol_map_importer.hpp (SymbolMapImporter::LoadMapFile)",
+        "src/recompiler/main.cpp (--symbols)",
+        "native_runtime.log (DOL loaded from WBFS, EntryPoint 0x80006310)"
+      ],
+      "notes": "Map importer supports CodeWarrior/Ghidra/Dolphin text formats. No PDB/ELF symbol reader."
+    },
+    {
+      "id": "07.049",
+      "category": "Strumenti del progetto",
+      "name": "Ricompilatore statico PPC → x86-64",
+      "description": "generazione del codice nativo",
+      "status": "done",
+      "evidence": [
+        "src/recompiler/main.cpp (C++ codegen, hooks, dispatch table)",
+        "include/ppc_lifter.hpp (AOT lifter) and include/ppc_jit_x64.hpp (JIT)",
+        "recompiled_game.cpp (19 MB generated) and Game_Native.exe",
+        "native_runtime.log (FIFA 15 boots and plays)"
+      ],
+      "notes": "Generated code is tightly coupled to the runtime headers. No standalone LLVM backend or non-Windows output."
+    },
+    {
+      "id": "07.050",
+      "category": "Strumenti del progetto",
+      "name": "Test di regressione",
+      "description": "suite di homebrew per ogni funzione",
+      "status": "wip",
+      "evidence": [
+        "tools/test_emu.py (PPC instruction emulation harness)",
+        "tools/test_resolver.py (signature resolver test)",
+        "tools/generate_test_dol.py (synthetic DOL generator)"
+      ],
+      "notes": "Tooling exists but there is no homebrew regression suite covering each subsystem. Add automated GX/AX/IPC tests."
+    },
+    {
+      "id": "07.051",
+      "category": "Strumenti del progetto",
+      "name": "Pagina di compatibilità",
+      "description": "elenco giochi con stato di avvio e giocabilità",
+      "status": "todo",
+      "evidence": [],
+      "notes": "No game compatibility database or page. Only FIFA 15 is used as the reference title in the log."
+    }
+  ],
+  "extra_items": [
+    {
+      "id": "X001",
+      "category": "CPU Broadway (PowerPC 750CL)",
+      "name": "JIT x86-64 di fallback",
+      "description": "compilazione dinamica dei blocchi non coperti dal lifter AOT",
+      "status": "done",
+      "evidence": [
+        "include/ppc_jit_x64.hpp (PPCJitX64::RunOrCompile/CompileBlock, InvalidateRange)",
+        "include/wii_runtime.hpp (DispatchIndirectBranch fallback)",
+        "native_runtime.log (jit=4.5e9 steps with comp/inv counters)"
+      ],
+      "notes": "JIT is the primary execution path in the FIFA 15 log. Register allocation is basic and invalidation is conservative."
+    },
+    {
+      "id": "X002",
+      "category": "GPU Hollywood (GX)",
+      "name": "Renderer DirectX 12 e presentazione XFB",
+      "description": "decodifica YUYV dell'XFB e presentazione con VSync",
+      "status": "done",
+      "evidence": [
+        "include/native_renderer_d3d12.hpp (D3D12Renderer::Initialize/RenderFrame, YUYV->RGBA, Present(1,0))",
+        "native_runtime.log ([D3D12] pipeline inizializzata; xfb=120/60fps)"
+      ],
+      "notes": "D3D12 is used only for the final XFB quad; GX rasterization stays on the CPU. No shader-based GX backend."
+    },
+    {
+      "id": "X003",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Immagini disco WBFS/ISO e VFS FST",
+      "description": "mount di WBFS, ISO e cartelle estratte con partizione DATA e FST",
+      "status": "done",
+      "evidence": [
+        "include/wbfs_reader.hpp (DiscImageReader::Open/ReadPartition, AES partition)",
+        "include/iso_fs_reader.hpp (WiiFileSystem::MountFromFST/MountExtractedFolder)",
+        "native_runtime.log ([DOL] Caricato ... .wbfs, 10 sezioni)"
+      ],
+      "notes": "WBFS and ISO DATA partitions work. No update partition, ARC or NAND title installation."
+    },
+    {
+      "id": "X004",
+      "category": "Librerie di sistema (SDK)",
+      "name": "Resolver di firme libogc",
+      "description": "riconoscimento e hook delle funzioni libogc/newlib per firma",
+      "status": "wip",
+      "evidence": [
+        "include/libogc_resolver.hpp (ResolveLibogcSymbols)",
+        "include/libogc_signatures.hpp (signature table)",
+        "native_runtime.log ([HOOKS] Funzioni libogc agganciate: 0/41)"
+      ],
+      "notes": "Resolver is wired but FIFA 15 (RVL SDK) matched 0/41 signatures. Regenerate signatures or add RVL-SDK signatures."
+    },
+    {
+      "id": "X005",
+      "category": "Input",
+      "name": "Stack Bluetooth virtuale (HCI/L2CAP/HID)",
+      "description": "emulazione del dongle USB Broadcom e del Wiimote/Nunchuk",
+      "status": "wip",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport)",
+        "native_runtime.log ([BT-HCI] op=0x0C13, [BT-HID] reports, extension crypto key ready)"
+      ],
+      "notes": "HCI/L2CAP/HID and extension encryption work. MotionPlus, Classic Controller and speaker reports are missing."
+    },
+    {
+      "id": "X006",
+      "category": "Strumenti del progetto",
+      "name": "Motore mod (widescreen/FPS/FOV)",
+      "description": "hook C++ e patch di aspect ratio, framerate e FOV",
+      "status": "wip",
+      "evidence": [
+        "include/mod_engine.hpp (ModEngine::RegisterPreHook/RegisterPostHook, PatchProjectionMatrix)",
+        "src/runtime/native_main.cpp (g_ModEngine.RegisterPreHook(0x80024C60))"
+      ],
+      "notes": "Hooks are used for diagnostics. PatchProjectionMatrix and framerate/FOV patches are not wired into the GX pipeline."
+    },
+    {
+      "id": "X007",
+      "category": "Strumenti del progetto",
+      "name": "Profiler runtime",
+      "description": "contatori FPS, passi JIT, tempi GX/AX e heartbeat",
+      "status": "done",
+      "evidence": [
+        "include/wii_types.hpp (ProfCounters, g_Prof, ProfUs)",
+        "src/runtime/native_main.cpp ([PROF] and [HEARTBEAT] logging)",
+        "native_runtime.log ([PROF] xfb=120(60.0fps) ... gxProc/gxRast/gxTex)"
+      ],
+      "notes": "Per-subsystem timings are coarse and always-on; there is no in-game overlay or export."
+    },
+    {
+      "id": "X008",
+      "category": "Strumenti del progetto",
+      "name": "WiiRecomp Studio (GUI)",
+      "description": "GUI Win32 per selezionare il DOL, ricompilare e avviare il gioco",
+      "status": "done",
+      "evidence": [
+        "src/gui/main_gui.cpp (CMake pipeline, console pipe, build/run buttons)",
+        "WiiRecomp_Studio.exe and WiiRecompStudio.exe present"
+      ],
+      "notes": "Basic Win32 GUI. No project/settings editor or per-game profiles."
+    },
+    {
+      "id": "X009",
+      "category": "Input",
+      "name": "Backend input host (XInput/tastiera/mouse)",
+      "description": "mappatura di gamepad, tastiera e mouse sullo stato Wiimote/Nunchuk",
+      "status": "done",
+      "evidence": [
+        "include/input_manager.hpp (InputManager::Poll: XInput, keyboard, mouse)",
+        "src/runtime/native_main.cpp (g_Input.Poll -> g_Memory.ios.btPadInput[0])"
+      ],
+      "notes": "Fixed bindings and slot 0 only. No remapping, deadzone calibration or multiple local players."
+    }
+  ]
+}
