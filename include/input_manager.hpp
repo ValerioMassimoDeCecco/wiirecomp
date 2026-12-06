@@ -1,8 +1,13 @@
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <xinput.h>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <string>
 
 #pragma comment(lib, "xinput.lib")
 
@@ -37,16 +42,68 @@ struct VirtualWiimoteState {
     float accelX = 0.0f;
     float accelY = 0.0f;
     float accelZ = 1.0f; // +1G (0x99) verticale in piano a riposo (asse Z Wiimote)
+
+    // Feedback Wiimote (maschera LED giocatore 1-4 e motore rumble)
+    uint8_t playerLeds = 0;
+    bool    rumble = false;
 };
+
+inline std::wstring FormatWiimoteWindowTitle(uint8_t leds, bool rumble) {
+    std::wstring title = L"Wii Game - Native Windows Port (DirectX 12) [LED: ";
+    for (int i = 0; i < 4; ++i) {
+        title.push_back((leds & (1u << i)) ? L'\u25CF' : L'\u25CB');
+    }
+    title += L"]";
+    if (rumble) title += L" [RUMBLE]";
+    return title;
+}
 
 class InputManager {
 public:
+    static constexpr WORD kRumbleMotorSpeed = 0xC000u;
+
     VirtualWiimoteState controllerState[4];
+    bool xinputChecked[4]{};
+    bool xinputConnected[4]{};
+    bool appliedRumble[4]{};
 
     bool msgKeys[256]{};
     bool msgMouseL = false;
     bool msgMouseR = false;
     bool msgMouseM = false;
+
+    static DWORD WriteXInputRumble(uint32_t slot, bool enabled) {
+        XINPUT_VIBRATION vib{};
+        if (enabled) {
+            vib.wLeftMotorSpeed  = kRumbleMotorSpeed;
+            vib.wRightMotorSpeed = kRumbleMotorSpeed;
+        }
+        return XInputSetState((DWORD)slot, &vib);
+    }
+
+    void ApplyFeedback(uint32_t slot, bool rumble, uint8_t leds) {
+        if (slot >= 4) return;
+        controllerState[slot].playerLeds = leds & 0x0Fu;
+        controllerState[slot].rumble = rumble;
+        if (rumble == appliedRumble[slot]) return;
+        if (!xinputChecked[slot] || xinputConnected[slot] || !rumble) {
+            const DWORD res = WriteXInputRumble(slot, rumble);
+            xinputChecked[slot] = true;
+            xinputConnected[slot] = (res == ERROR_SUCCESS);
+            appliedRumble[slot] = (res == ERROR_SUCCESS) ? rumble : false;
+        }
+    }
+
+    void Shutdown() {
+        for (uint32_t i = 0; i < 4; ++i) {
+            controllerState[i].rumble = false;
+            controllerState[i].playerLeds = 0;
+            if (appliedRumble[i]) {
+                WriteXInputRumble(i, false);
+                appliedRumble[i] = false;
+            }
+        }
+    }
 
     // Aggiorna lo stato combinando Controller Xbox (XInput), Tastiera e Mouse di Windows
     void Poll(HWND hwnd) {
@@ -72,6 +129,14 @@ public:
         ZeroMemory(&xstate, sizeof(XINPUT_STATE));
 
         if (XInputGetState(0, &xstate) == ERROR_SUCCESS) {
+            const bool reconnected = !xinputConnected[0];
+            xinputChecked[0] = true;
+            xinputConnected[0] = true;
+            if (reconnected && st.rumble && !appliedRumble[0]) {
+                if (WriteXInputRumble(0, true) == ERROR_SUCCESS) {
+                    appliedRumble[0] = true;
+                }
+            }
             WORD buttons = xstate.Gamepad.wButtons;
 
             st.btnA      = (buttons & XINPUT_GAMEPAD_A) != 0;
@@ -103,6 +168,10 @@ public:
                 st.irX += rx * 0.02f;
                 st.irY -= ry * 0.02f;
             }
+        } else {
+            xinputChecked[0] = true;
+            xinputConnected[0] = false;
+            appliedRumble[0] = false;
         }
 
         // 2. Tastiera (quando la finestra ha il focus o tramite messaggi finestra)

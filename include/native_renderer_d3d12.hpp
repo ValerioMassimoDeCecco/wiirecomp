@@ -87,6 +87,9 @@ public:
     HANDLE fenceEvent = nullptr;
     ID3D12Fence* fence = nullptr;
     UINT64 fenceValue = 0;
+    uint64_t lastXfbSeq = ~0ULL;
+    const uint8_t* lastXfbPtr = nullptr;
+    uint32_t lastXfbW = 0, lastXfbH = 0;
 
     bool CreateXfbPipeline() {
         // 1. Root Signature con 1 SRV (t0), 1 Root Constant (b0, 4 float) e 1 Static Sampler (s0)
@@ -338,7 +341,7 @@ public:
 
     // Renderizza il framebuffer nativo Wii (XFB) con VSync.
     void RenderFrame(const std::vector<UniversalVertex>& vertices, const uint8_t* xfb = nullptr,
-                     uint32_t fbWidth = 640, uint32_t fbHeight = 480) {
+                     uint32_t fbWidth = 640, uint32_t fbHeight = 480, uint64_t xfbSeq = 0) {
         (void)vertices;
         if (!device || !swapChain || !commandAllocator || !commandList) return;
 
@@ -353,79 +356,94 @@ public:
 
         bool xfbUploaded = false;
         if (xfb != nullptr && xfbUpload && xfbTexture) {
-            uint8_t* pUpload = nullptr;
-            D3D12_RANGE readRange = { 0, 0 };
-            if (SUCCEEDED(xfbUpload->Map(0, &readRange, reinterpret_cast<void**>(&pUpload)))) {
-                const uint8_t* pSrc = xfb;
-                const uint32_t dstStrideWords = MAX_XFB_ROW_PITCH / 4;
-                uint32_t* pDstBase = reinterpret_cast<uint32_t*>(pUpload);
-
-                for (uint32_t y = 0; y < fbHeight; ++y) {
-                    uint32_t* pDst = pDstBase + y * dstStrideWords;
-                    for (uint32_t x = 0; x + 1 < fbWidth; x += 2) {
-                        uint8_t y0 = pSrc[0];
-                        uint8_t u  = pSrc[1];
-                        uint8_t y1 = pSrc[2];
-                        uint8_t v  = pSrc[3];
-                        pSrc += 4;
-
-                        if ((y0 | u | y1 | v) == 0) {
-                            pDst[x]     = 0xFF000000u;
-                            pDst[x + 1] = 0xFF000000u;
-                            continue;
-                        }
-
-                        int c0 = (int)y0 - 16; if (c0 < 0) c0 = 0;
-                        int c1 = (int)y1 - 16; if (c1 < 0) c1 = 0;
-                        int d = (int)u - 128;
-                        int e = (int)v - 128;
-
-                        auto ToRgba = [](int c, int d, int e) -> uint32_t {
-                            int r = (298 * c + 409 * e + 128) >> 8;
-                            int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-                            int b = (298 * c + 516 * d + 128) >> 8;
-                            if (r < 0) r = 0; else if (r > 255) r = 255;
-                            if (g < 0) g = 0; else if (g > 255) g = 255;
-                            if (b < 0) b = 0; else if (b > 255) b = 255;
-                            return (0xFF000000u) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
-                        };
-
-                        pDst[x]     = ToRgba(c0, d, e);
-                        pDst[x + 1] = ToRgba(c1, d, e);
-                    }
-                }
-                xfbUpload->Unmap(0, nullptr);
-
-                D3D12_RESOURCE_BARRIER bCopy = {};
-                bCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                bCopy.Transition.pResource = xfbTexture;
-                bCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                bCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                bCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                commandList->ResourceBarrier(1, &bCopy);
-
-                D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
-                dstLoc.pResource = xfbTexture;
-                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                dstLoc.SubresourceIndex = 0;
-
-                D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-                srcLoc.pResource = xfbUpload;
-                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                srcLoc.PlacedFootprint.Offset = 0;
-                srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                srcLoc.PlacedFootprint.Footprint.Width = MAX_XFB_TEX_W;
-                srcLoc.PlacedFootprint.Footprint.Height = MAX_XFB_TEX_H;
-                srcLoc.PlacedFootprint.Footprint.Depth = 1;
-                srcLoc.PlacedFootprint.Footprint.RowPitch = MAX_XFB_ROW_PITCH;
-
-                D3D12_BOX srcBox = { 0, 0, 0, fbWidth, fbHeight, 1 };
-                commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
-
-                bCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                bCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                commandList->ResourceBarrier(1, &bCopy);
+            bool needsUpload = (xfbSeq == 0 || xfbSeq != lastXfbSeq || xfb != lastXfbPtr ||
+                                fbWidth != lastXfbW || fbHeight != lastXfbH);
+            if (!needsUpload) {
                 xfbUploaded = true;
+            } else {
+                uint8_t* pUpload = nullptr;
+                D3D12_RANGE readRange = { 0, 0 };
+                if (SUCCEEDED(xfbUpload->Map(0, &readRange, reinterpret_cast<void**>(&pUpload)))) {
+                    const uint8_t* pSrc = xfb;
+                    const uint32_t dstStrideWords = MAX_XFB_ROW_PITCH / 4;
+                    uint32_t* pDstBase = reinterpret_cast<uint32_t*>(pUpload);
+
+                    auto ClampU8 = [](int v) -> uint32_t {
+                        return (uint32_t)((v < 0) ? 0 : ((v > 255) ? 255 : v));
+                    };
+                    for (uint32_t y = 0; y < fbHeight; ++y) {
+                        uint32_t* pDst = pDstBase + y * dstStrideWords;
+                        for (uint32_t x = 0; x + 1 < fbWidth; x += 2) {
+                            uint32_t y0 = pSrc[0];
+                            uint32_t u  = pSrc[1];
+                            uint32_t y1 = pSrc[2];
+                            uint32_t v  = pSrc[3];
+                            pSrc += 4;
+
+                            if ((y0 | u | y1 | v) == 0) {
+                                pDst[x]     = 0xFF000000u;
+                                pDst[x + 1] = 0xFF000000u;
+                                continue;
+                            }
+
+                            int c0 = (int)y0 - 16; if (c0 < 0) c0 = 0;
+                            int c1 = (int)y1 - 16; if (c1 < 0) c1 = 0;
+                            int d = (int)u - 128;
+                            int e = (int)v - 128;
+                            int cr = 409 * e + 128;
+                            int cg = -100 * d - 208 * e + 128;
+                            int cb = 516 * d + 128;
+
+                            int y0c = 298 * c0;
+                            pDst[x] = 0xFF000000u |
+                                      (ClampU8((y0c + cb) >> 8) << 16) |
+                                      (ClampU8((y0c + cg) >> 8) << 8) |
+                                      ClampU8((y0c + cr) >> 8);
+
+                            int y1c = 298 * c1;
+                            pDst[x + 1] = 0xFF000000u |
+                                          (ClampU8((y1c + cb) >> 8) << 16) |
+                                          (ClampU8((y1c + cg) >> 8) << 8) |
+                                          ClampU8((y1c + cr) >> 8);
+                        }
+                    }
+                    xfbUpload->Unmap(0, nullptr);
+
+                    D3D12_RESOURCE_BARRIER bCopy = {};
+                    bCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    bCopy.Transition.pResource = xfbTexture;
+                    bCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    bCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                    bCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    commandList->ResourceBarrier(1, &bCopy);
+
+                    D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+                    dstLoc.pResource = xfbTexture;
+                    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    dstLoc.SubresourceIndex = 0;
+
+                    D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+                    srcLoc.pResource = xfbUpload;
+                    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    srcLoc.PlacedFootprint.Offset = 0;
+                    srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    srcLoc.PlacedFootprint.Footprint.Width = MAX_XFB_TEX_W;
+                    srcLoc.PlacedFootprint.Footprint.Height = MAX_XFB_TEX_H;
+                    srcLoc.PlacedFootprint.Footprint.Depth = 1;
+                    srcLoc.PlacedFootprint.Footprint.RowPitch = MAX_XFB_ROW_PITCH;
+
+                    D3D12_BOX srcBox = { 0, 0, 0, fbWidth, fbHeight, 1 };
+                    commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
+
+                    bCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    bCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    commandList->ResourceBarrier(1, &bCopy);
+                    lastXfbSeq = xfbSeq;
+                    lastXfbPtr = xfb;
+                    lastXfbW = fbWidth;
+                    lastXfbH = fbHeight;
+                    xfbUploaded = true;
+                }
             }
         }
 

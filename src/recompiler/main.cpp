@@ -291,6 +291,7 @@ int main(int argc, char* argv[]) {
     out << "#include \"wii_runtime.hpp\"\n";
     out << "#include \"ppc_bitops.hpp\"\n";
     out << "#include \"mod_engine.hpp\"\n";
+    out << "#include \"rel_runtime.hpp\"\n";
     out << "using namespace WiiPort;\n\n";
     out << "namespace WiiPort { PPCContext g_GameContext; }\n\n";
 
@@ -376,6 +377,9 @@ int main(int argc, char* argv[]) {
     out << "int StartRecompiledGame() {\n";
     out << "    g_Memory.LoadDol(\"" << safeDolPath << "\");\n";
     out << "    InitializeGameDispatchTable();\n";
+    out << "    if (const char* relName = std::getenv(\"WII_REL_MODULE\")) {\n";
+    out << "        if (relName[0]) LoadRelModuleFromDisc(relName);\n";
+    out << "    }\n";
 
     // Riepilogo a runtime: rende evidente sulla console se gli hook sono stati applicati
     {

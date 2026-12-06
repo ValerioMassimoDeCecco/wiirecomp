@@ -8,6 +8,11 @@
 #include <unordered_map>
 #include <functional>
 #include <algorithm>
+#include <memory>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
+#include <atomic>
 #include "wii_types.hpp"
 
 namespace WiiPort {
@@ -62,7 +67,7 @@ struct DecodedGXVertex {
 
 struct RasterVertex {
     float sx = 0, sy = 0, sz = 0, invW = 1.0f;
-    float r = 1, g = 1, b = 1, a = 1;
+    uint8_t c[4] = {255, 255, 255, 255};
     float u[8] = {}, v[8] = {};
 };
 
@@ -74,6 +79,8 @@ public:
 
     std::vector<UniversalVertex> vertexOutputBuffer;
     std::vector<uint8_t> fifoStream;
+    size_t fifoReadPos = 0;
+    size_t fifoPendingNeed = 0;
 
     TEVStage tevStages[16];
     uint8_t activeTevStages = 1;
@@ -136,24 +143,42 @@ public:
     struct TlutInfo { uint32_t addr = 0; uint32_t fmt = 0; uint32_t tmem = 0; };
     std::unordered_map<uint32_t, TlutInfo> tmemToTlut;
 
-    // EFB (640x528 RGBA8 + Z)
+    // EFB (640x528 RGBA8 + Z24)
     std::vector<uint32_t> efbColor;
-    std::vector<float>    efbDepth;
+    std::vector<uint32_t> efbDepth24;
 
-    // Texture decode cache per frame
+    // Texture decode cache per frame (unique_ptr keeps CachedTexture* stable across inserts)
     struct CachedTexture {
         uint32_t width = 0, height = 0;
+        uint32_t addr = 0, byteLen = 0, sig0 = 0, sigMid = 0, sigEnd = 0;
+        uint64_t tlutSig = 0;
+        uint8_t tlutFmt = 0;
         std::vector<uint32_t> rgba;
     };
-    std::unordered_map<uint64_t, CachedTexture> texCache;
+    std::unordered_map<uint64_t, std::unique_ptr<CachedTexture>> texCache;
+    uint32_t tlutEpoch = 1;
 
     GXCommandProcessor() {
         efbColor.assign(EFB_MAX_W * EFB_MAX_H, 0xFF000000u);
-        efbDepth.assign(EFB_MAX_W * EFB_MAX_H, 1.0f);
+        efbDepth24.assign(EFB_MAX_W * EFB_MAX_H, clearZ);
         ResetState();
+        InitWorkers();
+    }
+
+    ~GXCommandProcessor() {
+        if (!pendingTris.empty()) FlushRasterBatch();
+        {
+            std::lock_guard<std::mutex> lk(poolMtx);
+            stopWorkers = true;
+        }
+        poolCvWork.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
     }
 
     void ResetState() {
+        if (!pendingTris.empty()) FlushRasterBatch();
         std::memset(tevStages, 0, sizeof(tevStages));
         tevStages[0].colorInA = 15; tevStages[0].colorInB = 15; tevStages[0].colorInC = 15; tevStages[0].colorInD = 10; // RASC
         tevStages[0].colorClamp = 1;
@@ -181,7 +206,9 @@ public:
         for (int i = 0; i < 8; ++i) {
             curTexMtxIdx[i] = 60;
             xfTexGen[i] = (5 + i) << 7; // GX_TG_TEXi (hardware XF srcRow 5..12)
+            vtxFmtCache[i].dirty = true;
         }
+        stateDirty = true;
     }
 
     void BindMemory(uint8_t* m1, size_t m1Sz, uint8_t* m2, size_t m2Sz,
@@ -197,18 +224,18 @@ public:
     void PushData(const uint8_t* data, size_t size) {
         if (!data || size == 0) return;
         fifoStream.insert(fifoStream.end(), data, data + size);
-        ProcessStream(fifoStream, false);
+        FlushFifo();
     }
 
     inline void WriteByte(uint8_t byte) {
         fifoStream.push_back(byte);
-        ProcessStream(fifoStream, false);
+        FlushFifo();
     }
 
     inline void WriteHalf(uint16_t half) {
         fifoStream.push_back((uint8_t)(half >> 8));
         fifoStream.push_back((uint8_t)(half & 0xFF));
-        ProcessStream(fifoStream, false);
+        FlushFifo();
     }
 
     inline void WriteWord(uint32_t word) {
@@ -216,8 +243,11 @@ public:
         fifoStream.push_back((uint8_t)(word >> 16));
         fifoStream.push_back((uint8_t)(word >> 8));
         fifoStream.push_back((uint8_t)(word & 0xFF));
-        ProcessStream(fifoStream, false);
+        FlushFifo();
     }
+
+    inline void EnqueueByte(uint8_t b) { fifoStream.push_back(b); }
+    inline void FlushFifo() { if (fifoStream.size() - fifoReadPos >= fifoPendingNeed) ProcessFifo(); }
 
 private:
     uint8_t* mem1 = nullptr;
@@ -275,9 +305,160 @@ private:
         return p ? BE32(p) : 0;
     }
 
-    void ProcessStream(std::vector<uint8_t>& stream, bool inDisplayList) {
-        size_t cursor = 0;
-        const size_t sz = stream.size();
+    enum TevOpTag : uint8_t { TEVOP_ZERO = 0, TEVOP_COPY_D, TEVOP_MUL_BC, TEVOP_LERP, TEVOP_FULL_CLAMP, TEVOP_GENERIC };
+    enum TevFastMode : uint8_t {
+        TEV_GENERIC = 0, TEV_CONST, TEV_PASS_RAS, TEV_REPLACE_TEX, TEV_TEX_MUL_RAS,
+        TEV_TEX_MUL_CONST, TEV_TEX_MUL_RAS_CONST, TEV_TEX_LERP_CONST, TEV_DUAL_TEX_MOD
+    };
+    enum TevAlphaMode : uint8_t {
+        ALPHA_TEX_MUL_RAS = 0, ALPHA_TEX, ALPHA_RAS, ALPHA_CONST, ALPHA_TEX_MUL_CONST,
+        ALPHA_RAS_MUL_CONST, ALPHA_TEX_RAS_CONST, ALPHA_TEX_CONST_RAS, ALPHA_TEX_CONST2,
+        ALPHA_RAS_CONST2, ALPHA_LERP_TEXA, ALPHA_LERP_TEXA_CONST, ALPHA_LERP_TEXA_RAS, ALPHA_DUAL_TEX_MUL
+    };
+    enum PeFastKind : uint8_t { PE_NOZ_OPAQUE = 0, PE_NOZ_BLEND45, PE_Z_LEQUAL_OPAQUE, PE_GENERIC };
+    struct TevStageCompiled { uint8_t cOpTag = TEVOP_GENERIC, aOpTag = TEVOP_GENERIC; bool readsTex = false, readsRas = false; };
+
+    struct QueuedState {
+        int32_t scissorX0 = 0, scissorY0 = 0, scissorX1 = 639, scissorY1 = 479;
+        uint8_t activeTevStages = 1, numTexGens = 1;
+        bool zEnable = true, zUpdate = true;
+        uint8_t zFunc = 3;
+        bool blendEnable = false, colorUpdate = true, alphaUpdate = true;
+        uint8_t srcFactor = 4, dstFactor = 5, blendSubtract = 0;
+        uint8_t alphaComp0 = 7, alphaComp1 = 7, alphaLogic = 0, alphaRef0 = 0, alphaRef1 = 0;
+        bool alphaAlways = true, identitySwaps = true, hasAnyTex = false, needRas = false, usesRegs123 = false;
+        uint8_t usedTcMask = 0, singleTexCoord = 0, peFastKind = PE_GENERIC, texStageCount = 0;
+        uint8_t tevFastMode = TEV_GENERIC, tevFastAlphaMode = ALPHA_TEX, tevFastTexS0 = 0, tevFastTexS1 = 1;
+        uint8_t tevFastFlags = 0, tevFastSub = 0;
+        uint8_t tevFastC0[4] = {}, tevFastC1[4] = {}, tevFastC2[4] = {}, texStageIdx[16] = {};
+        TevStageCompiled stageInfo[16];
+        TEVStage tevStages[16];
+        int32_t tevReg[4][4] = {}, tevKonst[4][4] = {}, konstResolved[16][4] = {};
+        uint32_t kSelRaw[8] = {};
+        uint8_t swapTable[4][4] = {};
+        GXTextureState textures[8];
+        const CachedTexture* stageTex[16] = {};
+        const CachedTexture* singleTexPtr = nullptr;
+        uint32_t singleTexWrapS = 0, singleTexWrapT = 0;
+        uint8_t kcsel[16] = {}, kasel[16] = {};
+    };
+
+    struct QueuedTri {
+        RasterVertex v0, v1, v2;
+        uint32_t stateIdx = 0;
+        int32_t minX = 0, maxX = 0, minY = 0, maxY = 0;
+        float area = 0.0f;
+        double invArea = 0.0;
+        float sign = 1.0f;
+        uint32_t flatZ24 = 0;
+        bool affine = true;
+        bool flatColor = false;
+        bool flatZ = false;
+    };
+
+    struct VtxAttrLayout {
+        uint8_t mode = 0, cnt = 0, fmt = 0, sz = 0;
+        float scale = 1.0f;
+    };
+    struct VtxFmtLayout {
+        uint16_t byteSize = 0, posMtxOff = 0xFFFFu, posOff = 0, col0Off = 0;
+        uint16_t texMtxOff[8] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
+        uint16_t texOff[8] = {};
+        VtxAttrLayout pos, col0, tex[8];
+        bool dirty = true;
+    };
+    mutable VtxFmtLayout vtxFmtCache[8];
+
+    std::vector<RasterVertex> tvScratch;
+    std::vector<QueuedState> pendingStates;
+    std::vector<QueuedTri> pendingTris;
+    uint64_t totalBboxPx = 0;
+    uint64_t batchPerspTris = 0;
+    uint64_t batchSlowTevTris = 0;
+    int32_t batchMinY = (int32_t)EFB_MAX_H;
+    int32_t batchMaxY = -1;
+    bool stateDirty = true;
+
+    static constexpr int32_t STRIP_H = 8;
+    static constexpr uint32_t NUM_STRIPS = EFB_MAX_H / STRIP_H;
+    std::vector<std::thread> workers;
+    std::mutex poolMtx;
+    std::condition_variable poolCvWork;
+    std::condition_variable poolCvDone;
+    uint64_t workEpoch = 0;
+    uint32_t workersActive = 0;
+    bool stopWorkers = false;
+    std::vector<uint64_t> workerPx;
+    std::atomic<uint32_t> poolNextStrip{0};
+    uint32_t poolTotalStrips = 0;
+    uint32_t stripCounts[NUM_STRIPS] = {};
+    uint32_t stripOffsets[NUM_STRIPS + 1] = {};
+    uint32_t stripCursor[NUM_STRIPS] = {};
+    std::vector<uint32_t> stripTriIdx;
+    std::vector<uint32_t> activeStrips;
+
+    void RunPoolStrips(uint64_t& localPx) {
+        for (;;) {
+            const uint32_t idx = poolNextStrip.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= poolTotalStrips) break;
+            const uint32_t s = activeStrips[idx];
+            const int32_t y0Band = (int32_t)(s * (uint32_t)STRIP_H);
+            const int32_t y1Band = y0Band + STRIP_H;
+            const uint32_t end = stripOffsets[s + 1];
+            for (uint32_t k = stripOffsets[s]; k < end; ++k) {
+                const auto& tri = pendingTris[stripTriIdx[k]];
+                RasterizeTriSlice(tri, pendingStates[tri.stateIdx], y0Band, y1Band, localPx);
+            }
+        }
+    }
+
+    void InitWorkers() {
+        const uint32_t nWorkers = std::clamp(std::thread::hardware_concurrency(), 2u, 16u) - 1u;
+        workerPx.assign(nWorkers, 0);
+        for (uint32_t tid = 0; tid < nWorkers; ++tid) {
+            workers.emplace_back([this, tid]() {
+                uint64_t seenEpoch = 0;
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lk(poolMtx);
+                        poolCvWork.wait(lk, [&] { return stopWorkers || workEpoch != seenEpoch; });
+                        if (stopWorkers) return;
+                        seenEpoch = workEpoch;
+                    }
+                    uint64_t localPx = 0;
+                    RunPoolStrips(localPx);
+                    workerPx[tid] = localPx;
+                    {
+                        std::lock_guard<std::mutex> lk(poolMtx);
+                        if (--workersActive == 0) {
+                            poolCvDone.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void ProcessFifo() {
+        if (fifoReadPos >= fifoStream.size()) {
+            fifoStream.clear();
+            fifoReadPos = 0;
+            fifoPendingNeed = 0;
+            return;
+        }
+        ProcessStreamPtr(fifoStream.data(), fifoStream.size(), fifoReadPos, false, &fifoPendingNeed);
+        if (fifoReadPos >= fifoStream.size()) {
+            fifoStream.clear();
+            fifoReadPos = 0;
+            fifoPendingNeed = 0;
+        } else if (fifoReadPos >= 65536) {
+            fifoStream.erase(fifoStream.begin(), fifoStream.begin() + fifoReadPos);
+            fifoReadPos = 0;
+        }
+    }
+
+    void ProcessStreamPtr(const uint8_t* stream, size_t sz, size_t& cursor, bool inDisplayList, size_t* outNeed = nullptr) {
+        uint64_t gp0 = inDisplayList ? 0 : ProfUs();
 
         while (cursor < sz) {
             uint8_t cmd = stream[cursor];
@@ -290,7 +471,7 @@ private:
 
             // 0x08: Load CP Register (6 bytes)
             if (cmd == 0x08) {
-                if (cursor + 6 > sz) break;
+                if (cursor + 6 > sz) { if (outNeed) *outNeed = 6; break; }
                 uint8_t reg = stream[cursor + 1];
                 uint32_t val = BE32(&stream[cursor + 2]);
                 HandleCPRegister(reg, val);
@@ -300,23 +481,29 @@ private:
 
             // 0x10: Load XF Register (5 + 4*count bytes)
             if (cmd == 0x10) {
-                if (cursor + 5 > sz) break;
+                if (cursor + 5 > sz) { if (outNeed) *outNeed = 5; break; }
                 uint16_t lenMinus1 = BE16(&stream[cursor + 1]);
                 uint16_t xfAddr = BE16(&stream[cursor + 3]);
                 uint32_t count = (uint32_t)(lenMinus1 & 0xFFFF) + 1;
                 if (count > 256) { cursor++; continue; } // guardia contro stream corrotti
-                if (cursor + 5 + (size_t)count * 4 > sz) break;
-                for (uint32_t i = 0; i < count; ++i) {
-                    uint32_t w = BE32(&stream[cursor + 5 + i * 4]);
-                    HandleXFRegister((uint16_t)(xfAddr + i), w);
+                size_t needed = 5 + (size_t)count * 4;
+                if (cursor + needed > sz) { if (outNeed) *outNeed = needed; break; }
+                if ((uint32_t)xfAddr + count <= 0x1000) {
+                    const uint8_t* p = &stream[cursor + 5];
+                    uint32_t* dst = &xfMem[xfAddr];
+                    for (uint32_t i = 0; i < count; ++i) dst[i] = BE32(p + i * 4);
+                } else {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        HandleXFRegister((uint16_t)(xfAddr + i), BE32(&stream[cursor + 5 + i * 4]));
+                    }
                 }
-                cursor += 5 + (size_t)count * 4;
+                cursor += needed;
                 continue;
             }
 
             // 0x20/0x28/0x30/0x38: Load XF Matrix Indexed (5 bytes)
             if (cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38) {
-                if (cursor + 5 > sz) break;
+                if (cursor + 5 > sz) { if (outNeed) *outNeed = 5; break; }
                 uint16_t index = BE16(&stream[cursor + 1]);
                 uint16_t info  = BE16(&stream[cursor + 3]);
                 uint32_t count = ((info >> 12) & 0xF) + 1;
@@ -325,8 +512,19 @@ private:
                 uint32_t base = arrayBase[arrIdx];
                 uint32_t stride = arrayStride[arrIdx];
                 uint32_t srcAddr = base + (uint32_t)index * stride;
-                for (uint32_t i = 0; i < count; ++i) {
-                    HandleXFRegister((uint16_t)(xfAddr + i), ReadMem32(srcAddr + i * 4));
+                if (const uint8_t* p = GuestPtr(srcAddr, (size_t)count * 4)) {
+                    if ((uint32_t)xfAddr + count <= 0x1000) {
+                        uint32_t* dst = &xfMem[xfAddr];
+                        for (uint32_t i = 0; i < count; ++i) dst[i] = BE32(p + i * 4);
+                    } else {
+                        for (uint32_t i = 0; i < count; ++i) {
+                            HandleXFRegister((uint16_t)(xfAddr + i), BE32(p + i * 4));
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        HandleXFRegister((uint16_t)(xfAddr + i), ReadMem32(srcAddr + i * 4));
+                    }
                 }
                 cursor += 5;
                 continue;
@@ -334,7 +532,7 @@ private:
 
             // 0x40: Call Display List (9 bytes)
             if (cmd == 0x40) {
-                if (cursor + 9 > sz) break;
+                if (cursor + 9 > sz) { if (outNeed) *outNeed = 9; break; }
                 uint32_t dlAddr = BE32(&stream[cursor + 1]);
                 uint32_t dlSize = BE32(&stream[cursor + 5]);
                 uint32_t phys = dlAddr & 0x1FFFFFFFu;
@@ -344,8 +542,8 @@ private:
                 if (validDl) {
                     const uint8_t* ptr = GuestPtr(dlAddr, dlSize);
                     if (ptr) {
-                        std::vector<uint8_t> dlBuf(ptr, ptr + dlSize);
-                        ProcessStream(dlBuf, true);
+                        size_t dlCursor = 0;
+                        ProcessStreamPtr(ptr, dlSize, dlCursor, true, nullptr);
                     }
                 }
                 continue;
@@ -359,7 +557,7 @@ private:
 
             // 0x61: Load BP Register (5 bytes)
             if (cmd == 0x61) {
-                if (cursor + 5 > sz) break;
+                if (cursor + 5 > sz) { if (outNeed) *outNeed = 5; break; }
                 uint8_t reg = stream[cursor + 1];
                 uint32_t val = BE32(&stream[cursor + 1]) & 0x00FFFFFFu;
                 HandleBPRegister(reg, val);
@@ -369,24 +567,20 @@ private:
 
             // 0x80..0xBF: Draw Primitive
             if ((cmd & 0x80) != 0 && (cmd & 0x78) <= 0x38) {
-                if (cursor + 3 > sz) break;
+                if (cursor + 3 > sz) { if (outNeed) *outNeed = 3; break; }
                 uint8_t primType = cmd & 0xF8;
                 uint8_t vtxFmt = cmd & 0x07;
                 uint16_t vtxCount = BE16(&stream[cursor + 1]);
-                size_t vtxSize = ComputeVertexByteSize(vtxFmt);
+                size_t vtxSize = GetVtxFmtLayout(vtxFmt).byteSize;
                 size_t totalBytes = (size_t)vtxCount * vtxSize;
-                if (cursor + 3 + totalBytes > sz) break;
+                size_t needed = 3 + totalBytes;
+                if (cursor + needed > sz) { if (outNeed) *outNeed = needed; break; }
 
                 size_t vcur = cursor + 3;
                 if (vtxCount > 0 && vtxSize > 0) {
-                    std::vector<DecodedGXVertex> verts(vtxCount);
-                    for (uint16_t i = 0; i < vtxCount; ++i) {
-                        DecodeVertex(&stream[vcur], vtxFmt, verts[i]);
-                        vcur += vtxSize;
-                    }
-                    EmitAndRasterizePrimitive(primType, verts);
+                    EmitDrawPrimitive(primType, vtxFmt, vtxCount, &stream[vcur]);
                 }
-                cursor += 3 + totalBytes;
+                cursor += needed;
                 continue;
             }
 
@@ -405,9 +599,7 @@ private:
             cursor++;
         }
 
-        if (cursor > 0 && !inDisplayList) {
-            stream.erase(stream.begin(), stream.begin() + cursor);
-        }
+        if (!inDisplayList) g_Prof.usGxProcess += ProfUs() - gp0;
     }
 
     void HandleCPRegister(uint8_t reg, uint32_t val) {
@@ -423,15 +615,18 @@ private:
             curTexMtxIdx[6] = (val >> 12) & 0x3F;
             curTexMtxIdx[7] = (val >> 18) & 0x3F;
         } else if (reg >= 0x50 && reg <= 0x57) {
-            for (int i = 0; i < 8; ++i) vcdLo[i] = val;
+            for (int i = 0; i < 8; ++i) { vcdLo[i] = val; vtxFmtCache[i].dirty = true; }
         } else if (reg >= 0x60 && reg <= 0x67) {
-            for (int i = 0; i < 8; ++i) vcdHi[i] = val;
+            for (int i = 0; i < 8; ++i) { vcdHi[i] = val; vtxFmtCache[i].dirty = true; }
         } else if (reg >= 0x70 && reg <= 0x77) {
             vatA[reg - 0x70] = val;
+            vtxFmtCache[reg - 0x70].dirty = true;
         } else if (reg >= 0x80 && reg <= 0x87) {
             vatB[reg - 0x80] = val;
+            vtxFmtCache[reg - 0x80].dirty = true;
         } else if (reg >= 0x90 && reg <= 0x97) {
             vatC[reg - 0x90] = val;
+            vtxFmtCache[reg - 0x90].dirty = true;
         } else if (reg >= 0xA0 && reg <= 0xAF) {
             arrayBase[reg - 0xA0] = val;
         } else if (reg >= 0xB0 && reg <= 0xBF) {
@@ -475,7 +670,7 @@ private:
             case 0x1023: case 0x1024: case 0x1025:
                 projParams[addr - 0x1020] = WordAsFloat(val); break;
             case 0x1026: projType = val; break;
-            case 0x103F: numTexGens = (uint8_t)(val & 0xF); break;
+            case 0x103F: numTexGens = (uint8_t)(val & 0xF); stateDirty = true; break;
             default:
                 if (addr >= 0x1040 && addr <= 0x1047) {
                     xfTexGen[addr - 0x1040] = val;
@@ -485,6 +680,11 @@ private:
     }
 
     void HandleBPRegister(uint8_t reg, uint32_t val) {
+        if (reg == 0x00 || reg == 0x20 || reg == 0x21 ||
+            (reg >= 0x28 && reg <= 0x2F) || reg == 0x40 || reg == 0x41 ||
+            (reg >= 0x64 && reg <= 0xBB) || (reg >= 0xC0 && reg <= 0xFD)) {
+            stateDirty = true;
+        }
         if (reg == 0x00) { // GENMODE
             numTexGens = (uint8_t)(val & 0xF);
             numColorChans = (uint8_t)((val >> 4) & 7);
@@ -523,6 +723,7 @@ private:
             srcFactor = (val >> 8) & 7;
             blendSubtract = (val >> 11) & 1;
         } else if (reg == 0x45) { // PE_FINISH
+            if (!pendingTris.empty()) FlushRasterBatch();
             peStatus |= 0x08;
         } else if (reg == 0x47 || reg == 0x48) { // PE_TOKEN
             peToken = (uint16_t)(val & 0xFFFF);
@@ -560,9 +761,9 @@ private:
                     }
                 }
             }
-            texCache.clear();
+            ++tlutEpoch;
         } else if (reg == 0x66) { // TX_INVALIDATE
-            texCache.clear();
+            // Content-verified texture cache validates signatures on lookup.
         } else if ((reg >= 0x80 && reg <= 0x83) || (reg >= 0xA0 && reg <= 0xA3)) {
             uint8_t idx = (reg >= 0xA0) ? (4 + (reg - 0xA0)) : (reg - 0x80);
             textures[idx].wrapS = val & 3;
@@ -662,78 +863,76 @@ private:
         }
     }
 
-    size_t ComputeVertexByteSize(uint8_t vtxFmt) const {
-        const uint32_t lo = vcdLo[vtxFmt];
-        const uint32_t hi = vcdHi[vtxFmt];
-        const uint32_t a  = vatA[vtxFmt];
-        const uint32_t b  = vatB[vtxFmt];
-        const uint32_t c  = vatC[vtxFmt];
-        size_t sz = 0;
+    static constexpr float kPow2Neg[32] = {
+        1.0f, 0x1p-1f, 0x1p-2f, 0x1p-3f, 0x1p-4f, 0x1p-5f, 0x1p-6f, 0x1p-7f,
+        0x1p-8f, 0x1p-9f, 0x1p-10f, 0x1p-11f, 0x1p-12f, 0x1p-13f, 0x1p-14f, 0x1p-15f,
+        0x1p-16f, 0x1p-17f, 0x1p-18f, 0x1p-19f, 0x1p-20f, 0x1p-21f, 0x1p-22f, 0x1p-23f,
+        0x1p-24f, 0x1p-25f, 0x1p-26f, 0x1p-27f, 0x1p-28f, 0x1p-29f, 0x1p-30f, 0x1p-31f
+    };
 
-        // MatIdx bits 0..8
-        for (int i = 0; i < 9; ++i) {
-            if (lo & (1u << i)) sz += 1;
-        }
+    const VtxFmtLayout& GetVtxFmtLayout(uint8_t vtxFmt) const {
+        vtxFmt &= 7;
+        VtxFmtLayout& L = vtxFmtCache[vtxFmt];
+        if (!L.dirty) return L;
+        const uint32_t lo = vcdLo[vtxFmt], hi = vcdHi[vtxFmt];
+        const uint32_t a = vatA[vtxFmt], b = vatB[vtxFmt], c = vatC[vtxFmt];
+        const bool byteDequant = ((a >> 30) & 1) != 0;
+        size_t off = 0;
 
-        auto AttrSize = [&](uint32_t mode, size_t directSize) -> size_t {
-            if (mode == 0) return 0;
-            if (mode == 1) return directSize;
-            return (mode == 2) ? 1 : 2;
+        L.posMtxOff = (lo & 1) ? (uint16_t)off++ : 0xFFFFu;
+        for (int t = 0; t < 8; ++t) L.texMtxOff[t] = (lo & (2u << t)) ? (uint16_t)off++ : 0xFFFFu;
+
+        auto MakeAttr = [&](uint8_t mode, uint8_t cnt, uint8_t fmt, uint8_t shft, uint8_t directSz, uint16_t& outOff, VtxAttrLayout& out) {
+            out = {mode, cnt, fmt, directSz, (fmt == 4 || (!byteDequant && fmt <= 1)) ? 1.0f : kPow2Neg[shft & 31]};
+            outOff = (uint16_t)off;
+            off += (mode == 0) ? 0u : (mode == 1) ? (size_t)directSz : (mode == 2) ? 1u : 2u;
         };
 
-        // Pos
-        uint8_t posMode = (lo >> 9) & 3;
-        uint8_t posCnt  = (a & 1) ? 3 : 2;
-        uint8_t posFmt  = (a >> 1) & 7;
-        sz += AttrSize(posMode, CoordSize(posFmt, posCnt));
+        uint8_t posCnt = (a & 1) ? 3 : 2, posFmt = (a >> 1) & 7;
+        MakeAttr((lo >> 9) & 3, posCnt, posFmt, (a >> 4) & 31, (uint8_t)CoordSize(posFmt, posCnt), L.posOff, L.pos);
 
-        // Nrm
-        uint8_t nrmMode = (lo >> 11) & 3;
-        uint8_t nrmCnt  = ((a >> 9) & 1) ? 9 : 3;
-        uint8_t nrmFmt  = (a >> 10) & 7;
-        if (nrmMode == 1) sz += CoordSize(nrmFmt, nrmCnt);
-        else if (nrmMode >= 2) {
-            bool nrmIdx3 = ((a >> 31) & 1) != 0 && ((a >> 9) & 1);
-            sz += ((nrmMode == 2) ? 1 : 2) * (nrmIdx3 ? 3 : 1);
-        }
+        uint8_t nrmMode = (lo >> 11) & 3, nrmCnt = ((a >> 9) & 1) ? 9 : 3, nrmFmt = (a >> 10) & 7;
+        if (nrmMode == 1) off += CoordSize(nrmFmt, nrmCnt);
+        else if (nrmMode >= 2) off += ((nrmMode == 2) ? 1u : 2u) * ((((a >> 31) & 1) && ((a >> 9) & 1)) ? 3u : 1u);
 
-        // Col0, Col1
-        uint8_t col0Mode = (lo >> 13) & 3;
-        uint8_t col0Fmt  = (a >> 14) & 7;
-        sz += AttrSize(col0Mode, ColorSize(col0Fmt));
+        uint8_t col0Fmt = (a >> 14) & 7;
+        MakeAttr((lo >> 13) & 3, 4, col0Fmt, 0, (uint8_t)ColorSize(col0Fmt), L.col0Off, L.col0);
 
-        uint8_t col1Mode = (lo >> 15) & 3;
-        uint8_t col1Fmt  = (a >> 18) & 7;
-        sz += AttrSize(col1Mode, ColorSize(col1Fmt));
+        uint8_t col1Mode = (lo >> 15) & 3, col1Fmt = (a >> 18) & 7;
+        off += (col1Mode == 0) ? 0u : (col1Mode == 1) ? ColorSize(col1Fmt) : (col1Mode == 2) ? 1u : 2u;
 
-        // Tex0..7
         for (int t = 0; t < 8; ++t) {
             uint8_t tMode = (hi >> (t * 2)) & 3;
-            if (tMode == 0) continue;
-            uint8_t tCnt = 2, tFmt = 4;
+            if (tMode == 0) { L.tex[t] = {}; L.texOff[t] = (uint16_t)off; continue; }
+            uint8_t tCnt = 2, tFmt = 4, tShft = 0;
             switch (t) {
-                case 0: tCnt = ((a >> 21) & 1) ? 2 : 1; tFmt = (a >> 22) & 7; break;
-                case 1: tCnt = ((b >> 0) & 1) ? 2 : 1;  tFmt = (b >> 1) & 7;  break;
-                case 2: tCnt = ((b >> 9) & 1) ? 2 : 1;  tFmt = (b >> 10) & 7; break;
-                case 3: tCnt = ((b >> 18) & 1) ? 2 : 1; tFmt = (b >> 19) & 7; break;
-                case 4: tCnt = ((b >> 27) & 1) ? 2 : 1; tFmt = (b >> 28) & 7; break;
-                case 5: tCnt = ((c >> 5) & 1) ? 2 : 1;  tFmt = (c >> 6) & 7;  break;
-                case 6: tCnt = ((c >> 14) & 1) ? 2 : 1; tFmt = (c >> 15) & 7; break;
-                case 7: tCnt = ((c >> 23) & 1) ? 2 : 1; tFmt = (c >> 24) & 7; break;
+                case 0: tCnt = ((a >> 21) & 1) ? 2 : 1; tFmt = (a >> 22) & 7; tShft = (a >> 25) & 31; break;
+                case 1: tCnt = ((b >> 0) & 1) ? 2 : 1;  tFmt = (b >> 1) & 7;  tShft = (b >> 4) & 31;  break;
+                case 2: tCnt = ((b >> 9) & 1) ? 2 : 1;  tFmt = (b >> 10) & 7; tShft = (b >> 13) & 31; break;
+                case 3: tCnt = ((b >> 18) & 1) ? 2 : 1; tFmt = (b >> 19) & 7; tShft = (b >> 22) & 31; break;
+                case 4: tCnt = ((b >> 27) & 1) ? 2 : 1; tFmt = (b >> 28) & 7; tShft = c & 31;         break;
+                case 5: tCnt = ((c >> 5) & 1) ? 2 : 1;  tFmt = (c >> 6) & 7;  tShft = (c >> 9) & 31;  break;
+                case 6: tCnt = ((c >> 14) & 1) ? 2 : 1; tFmt = (c >> 15) & 7; tShft = (c >> 18) & 31; break;
+                case 7: tCnt = ((c >> 23) & 1) ? 2 : 1; tFmt = (c >> 24) & 7; tShft = (c >> 27) & 31; break;
             }
-            sz += AttrSize(tMode, CoordSize(tFmt, tCnt));
+            MakeAttr(tMode, tCnt, tFmt, tShft, (uint8_t)CoordSize(tFmt, tCnt), L.texOff[t], L.tex[t]);
         }
-
-        return sz;
+        L.byteSize = (uint16_t)off;
+        L.dirty = false;
+        return L;
     }
 
-    static float ReadComp(const uint8_t* p, uint8_t fmt, float scale, size_t& advance) {
+    size_t ComputeVertexByteSize(uint8_t vtxFmt) const {
+        return GetVtxFmtLayout(vtxFmt).byteSize;
+    }
+
+    static inline float ReadCompFast(const uint8_t* p, uint8_t fmt, float scale) {
         switch (fmt) {
-            case 0: advance = 1; return (float)p[0] * scale;
-            case 1: advance = 1; return (float)(int8_t)p[0] * scale;
-            case 2: advance = 2; return (float)BE16(p) * scale;
-            case 3: advance = 2; return (float)(int16_t)BE16(p) * scale;
-            default: advance = 4; return BEFloat(p);
+            case 0: return (float)p[0] * scale;
+            case 1: return (float)(int8_t)p[0] * scale;
+            case 2: return (float)BE16(p) * scale;
+            case 3: return (float)(int16_t)BE16(p) * scale;
+            default: return BEFloat(p);
         }
     }
 
@@ -775,137 +974,38 @@ private:
         }
     }
 
-    void DecodeVertex(const uint8_t* p, uint8_t vtxFmt, DecodedGXVertex& v) const {
-        const uint32_t lo = vcdLo[vtxFmt];
-        const uint32_t hi = vcdHi[vtxFmt];
-        const uint32_t a  = vatA[vtxFmt];
-        const uint32_t b  = vatB[vtxFmt];
-        const uint32_t c  = vatC[vtxFmt];
-        const bool byteDequant = ((a >> 30) & 1) != 0;
-        size_t off = 0;
-
-        v.posMtxIdx = curPosMtxIdx;
-        for (int t = 0; t < 8; ++t) v.texMtxIdx[t] = curTexMtxIdx[t];
-
-        if (lo & 1) { v.posMtxIdx = p[off++] & 0x3F; }
-        for (int t = 0; t < 8; ++t) {
-            if (lo & (2u << t)) { v.texMtxIdx[t] = p[off++] & 0x3F; }
-        }
-
-        auto ResolvePtr = [&](uint32_t mode, uint32_t arrIdx, size_t directSz, const uint8_t*& outPtr) {
-            if (mode == 1) {
-                outPtr = p + off;
-                off += directSz;
-            } else if (mode == 2) {
-                uint8_t idx = p[off++];
-                outPtr = GuestPtr(arrayBase[arrIdx] + (uint32_t)idx * arrayStride[arrIdx], directSz);
-            } else if (mode == 3) {
-                uint16_t idx = BE16(p + off);
-                off += 2;
-                outPtr = GuestPtr(arrayBase[arrIdx] + (uint32_t)idx * arrayStride[arrIdx], directSz);
-            } else {
-                outPtr = nullptr;
-            }
-        };
-
-        // Pos
-        {
-            uint8_t posMode = (lo >> 9) & 3;
-            uint8_t posCnt  = (a & 1) ? 3 : 2;
-            uint8_t posFmt  = (a >> 1) & 7;
-            uint8_t posShft = (a >> 4) & 31;
-            float scale = (posFmt == 4 || (!byteDequant && posFmt <= 1)) ? 1.0f : std::ldexp(1.0f, -(int)posShft);
-            const uint8_t* src = nullptr;
-            ResolvePtr(posMode, 0, CoordSize(posFmt, posCnt), src);
-            if (src) {
-                size_t adv = 0;
-                for (uint8_t i = 0; i < posCnt; ++i) {
-                    v.pos[i] = ReadComp(src, posFmt, scale, adv);
-                    src += adv;
-                }
-            }
-        }
-
-        // Nrm (skip/decode)
-        {
-            uint8_t nrmMode = (lo >> 11) & 3;
-            uint8_t nrmCnt  = ((a >> 9) & 1) ? 9 : 3;
-            uint8_t nrmFmt  = (a >> 10) & 7;
-            if (nrmMode == 1) {
-                const uint8_t* src = p + off;
-                off += CoordSize(nrmFmt, nrmCnt);
-                float scale = (nrmFmt == 1) ? (1.0f / 64.0f) : (nrmFmt == 3) ? (1.0f / 16384.0f) : 1.0f;
-                size_t adv = 0;
-                for (int i = 0; i < 3; ++i) { v.nrm[i] = ReadComp(src, nrmFmt, scale, adv); src += adv; }
-            } else if (nrmMode >= 2) {
-                bool nrmIdx3 = ((a >> 31) & 1) != 0 && ((a >> 9) & 1);
-                off += ((nrmMode == 2) ? 1 : 2) * (nrmIdx3 ? 3 : 1);
-            }
-        }
-
-        // Col0, Col1
-        for (int ci = 0; ci < 2; ++ci) {
-            uint8_t cMode = (lo >> (13 + ci * 2)) & 3;
-            uint8_t cFmt  = (a >> (14 + ci * 4)) & 7;
-            if (cMode != 0) {
-                const uint8_t* src = nullptr;
-                ResolvePtr(cMode, 2 + ci, ColorSize(cFmt), src);
-                if (src) ReadColor(src, cFmt, v.col[ci]);
-            } else {
-                uint32_t mc = xfMatColor[ci];
-                v.col[ci][0] = (uint8_t)((mc >> 24) & 0xFF);
-                v.col[ci][1] = (uint8_t)((mc >> 16) & 0xFF);
-                v.col[ci][2] = (uint8_t)((mc >> 8) & 0xFF);
-                v.col[ci][3] = (uint8_t)(mc & 0xFF);
-            }
-        }
-
-        // Tex0..7
-        for (int t = 0; t < 8; ++t) {
-            uint8_t tMode = (hi >> (t * 2)) & 3;
-            if (tMode == 0) continue;
-            uint8_t tCnt = 2, tFmt = 4, tShft = 0;
-            switch (t) {
-                case 0: tCnt = ((a >> 21) & 1) ? 2 : 1; tFmt = (a >> 22) & 7; tShft = (a >> 25) & 31; break;
-                case 1: tCnt = ((b >> 0) & 1) ? 2 : 1;  tFmt = (b >> 1) & 7;  tShft = (b >> 4) & 31;  break;
-                case 2: tCnt = ((b >> 9) & 1) ? 2 : 1;  tFmt = (b >> 10) & 7; tShft = (b >> 13) & 31; break;
-                case 3: tCnt = ((b >> 18) & 1) ? 2 : 1; tFmt = (b >> 19) & 7; tShft = (b >> 22) & 31; break;
-                case 4: tCnt = ((b >> 27) & 1) ? 2 : 1; tFmt = (b >> 28) & 7; tShft = c & 31;         break;
-                case 5: tCnt = ((c >> 5) & 1) ? 2 : 1;  tFmt = (c >> 6) & 7;  tShft = (c >> 9) & 31;  break;
-                case 6: tCnt = ((c >> 14) & 1) ? 2 : 1; tFmt = (c >> 15) & 7; tShft = (c >> 18) & 31; break;
-                case 7: tCnt = ((c >> 23) & 1) ? 2 : 1; tFmt = (c >> 24) & 7; tShft = (c >> 27) & 31; break;
-            }
-            float scale = (tFmt == 4 || (!byteDequant && tFmt <= 1)) ? 1.0f : std::ldexp(1.0f, -(int)tShft);
-            const uint8_t* src = nullptr;
-            ResolvePtr(tMode, 4 + t, CoordSize(tFmt, tCnt), src);
-            if (src) {
-                size_t adv = 0;
-                for (uint8_t i = 0; i < tCnt; ++i) {
-                    v.tex[t][i] = ReadComp(src, tFmt, scale, adv);
-                    src += adv;
-                }
-            }
-        }
+    inline const uint8_t* ResolveAttrPtr(const uint8_t* p, uint16_t off, const VtxAttrLayout& a, uint32_t arrIdx) const {
+        if (a.mode == 1) return p + off;
+        if (a.mode == 2) return GuestPtr(arrayBase[arrIdx] + (uint32_t)p[off] * arrayStride[arrIdx], a.sz);
+        if (a.mode == 3) return GuestPtr(arrayBase[arrIdx] + (uint32_t)BE16(p + off) * arrayStride[arrIdx], a.sz);
+        return nullptr;
     }
 
-    RasterVertex TransformVertex(const DecodedGXVertex& v) const {
-        RasterVertex rv;
-        uint32_t mBase = (uint32_t)v.posMtxIdx * 4;
-        float ex = v.pos[0], ey = v.pos[1], ez = v.pos[2];
+    void DecodeTransformVertex(const uint8_t* p, const VtxFmtLayout& L, uint8_t usedTexGenLimit, RasterVertex& rv) const {
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        if (const uint8_t* src = ResolveAttrPtr(p, L.posOff, L.pos, 0)) {
+            const size_t step = (L.pos.fmt <= 1) ? 1u : (L.pos.fmt <= 3) ? 2u : 4u;
+            px = ReadCompFast(src, L.pos.fmt, L.pos.scale);
+            py = ReadCompFast(src + step, L.pos.fmt, L.pos.scale);
+            if (L.pos.cnt == 3) pz = ReadCompFast(src + step * 2, L.pos.fmt, L.pos.scale);
+        }
+
+        const uint8_t posMtxIdx = (L.posMtxOff != 0xFFFFu) ? (p[L.posMtxOff] & 0x3F) : curPosMtxIdx;
+        const uint32_t mBase = (uint32_t)posMtxIdx * 4;
+        float ex = px, ey = py, ez = pz;
         if (mBase + 12 <= 0x1000) {
-            float tx = WordAsFloat(xfMem[mBase + 0]) * v.pos[0] + WordAsFloat(xfMem[mBase + 1]) * v.pos[1] + WordAsFloat(xfMem[mBase + 2]) * v.pos[2] + WordAsFloat(xfMem[mBase + 3]);
-            float ty = WordAsFloat(xfMem[mBase + 4]) * v.pos[0] + WordAsFloat(xfMem[mBase + 5]) * v.pos[1] + WordAsFloat(xfMem[mBase + 6]) * v.pos[2] + WordAsFloat(xfMem[mBase + 7]);
-            float tz = WordAsFloat(xfMem[mBase + 8]) * v.pos[0] + WordAsFloat(xfMem[mBase + 9]) * v.pos[1] + WordAsFloat(xfMem[mBase + 10]) * v.pos[2] + WordAsFloat(xfMem[mBase + 11]);
-            ex = tx; ey = ty; ez = tz;
+            ex = WordAsFloat(xfMem[mBase + 0]) * px + WordAsFloat(xfMem[mBase + 1]) * py + WordAsFloat(xfMem[mBase + 2]) * pz + WordAsFloat(xfMem[mBase + 3]);
+            ey = WordAsFloat(xfMem[mBase + 4]) * px + WordAsFloat(xfMem[mBase + 5]) * py + WordAsFloat(xfMem[mBase + 6]) * pz + WordAsFloat(xfMem[mBase + 7]);
+            ez = WordAsFloat(xfMem[mBase + 8]) * px + WordAsFloat(xfMem[mBase + 9]) * py + WordAsFloat(xfMem[mBase + 10]) * pz + WordAsFloat(xfMem[mBase + 11]);
         }
 
         float cx, cy, cz, cw;
-        if (projType == 0) { // Perspective
+        if (projType == 0) {
             cx = projParams[0] * ex + projParams[1] * ez;
             cy = projParams[2] * ey + projParams[3] * ez;
             cz = projParams[4] * ez + projParams[5];
             cw = -ez;
-        } else { // Orthographic
+        } else {
             cx = projParams[0] * ex + projParams[1];
             cy = projParams[2] * ey + projParams[3];
             cz = projParams[4] * ez + projParams[5];
@@ -914,114 +1014,167 @@ private:
 
         if (std::abs(cw) < 1e-6f) cw = (cw >= 0) ? 1e-6f : -1e-6f;
         rv.invW = 1.0f / cw;
-        float ndcX = cx * rv.invW;
-        float ndcY = cy * rv.invW;
-        float ndcZ = cz * rv.invW;
+        rv.sx = (vpOffX - 342.0f) + (cx * rv.invW) * vpHalfW;
+        rv.sy = (vpOffY - 342.0f) + (cy * rv.invW) * vpHalfH;
+        rv.sz = vpOffZ + (cz * rv.invW) * vpZRange;
 
-        rv.sx = (vpOffX - 342.0f) + ndcX * vpHalfW;
-        rv.sy = (vpOffY - 342.0f) + ndcY * vpHalfH;
-        rv.sz = (vpOffZ + ndcZ * vpZRange) / 16777215.0f;
-
-        // Material source selection for Channel 0
-        const uint8_t* colSrc = v.col[0];
-        uint32_t matPacked = 0;
-        if ((xfColorChan[0] & 1) == 0) {
-            matPacked = xfMatColor[0];
-            rv.r = ((matPacked >> 24) & 0xFF) / 255.0f;
-            rv.g = ((matPacked >> 16) & 0xFF) / 255.0f;
-            rv.b = ((matPacked >> 8) & 0xFF) / 255.0f;
-            rv.a = (matPacked & 0xFF) / 255.0f;
+        if ((xfColorChan[0] & 1) != 0 && L.col0.mode != 0) {
+            if (const uint8_t* src = ResolveAttrPtr(p, L.col0Off, L.col0, 2)) ReadColor(src, L.col0.fmt, rv.c);
+            else rv.c[0] = rv.c[1] = rv.c[2] = rv.c[3] = 0;
         } else {
-            rv.r = colSrc[0] / 255.0f;
-            rv.g = colSrc[1] / 255.0f;
-            rv.b = colSrc[2] / 255.0f;
-            rv.a = colSrc[3] / 255.0f;
+            const uint32_t mc = xfMatColor[0];
+            rv.c[0] = (uint8_t)(mc >> 24);
+            rv.c[1] = (uint8_t)(mc >> 16);
+            rv.c[2] = (uint8_t)(mc >> 8);
+            rv.c[3] = (uint8_t)mc;
         }
 
-        // TexCoord generation
-        for (int t = 0; t < 8; ++t) {
-            uint32_t tg = xfTexGen[t];
-            uint32_t srcRow = (tg >> 7) & 0x1F;
-            float s0 = 0, t0 = 0, r0 = 1.0f;
+        for (uint8_t t = 0; t < usedTexGenLimit; ++t) {
+            const uint32_t srcRow = (xfTexGen[t] >> 7) & 0x1F;
+            float s0 = 0.0f, t0 = 0.0f, r0 = 1.0f;
             if (srcRow == 0) {
-                s0 = v.pos[0]; t0 = v.pos[1]; r0 = v.pos[2];
+                s0 = px; t0 = py; r0 = pz;
             } else if (srcRow >= 5 && srcRow <= 12) {
-                uint32_t idx = srcRow - 5;
-                s0 = v.tex[idx][0];
-                t0 = v.tex[idx][1];
+                const uint32_t idx = srcRow - 5;
+                if (const uint8_t* tsrc = ResolveAttrPtr(p, L.texOff[idx], L.tex[idx], 4 + idx)) {
+                    const size_t step = (L.tex[idx].fmt <= 1) ? 1u : (L.tex[idx].fmt <= 3) ? 2u : 4u;
+                    s0 = ReadCompFast(tsrc, L.tex[idx].fmt, L.tex[idx].scale);
+                    if (L.tex[idx].cnt == 2) t0 = ReadCompFast(tsrc + step, L.tex[idx].fmt, L.tex[idx].scale);
+                }
             }
-            uint8_t tm = v.texMtxIdx[t];
-            if (tm != 60 && (uint32_t)tm * 4 + 12 <= 0x1000) {
-                uint32_t tb = (uint32_t)tm * 4;
-                float ns = WordAsFloat(xfMem[tb + 0]) * s0 + WordAsFloat(xfMem[tb + 1]) * t0 + WordAsFloat(xfMem[tb + 2]) * r0 + WordAsFloat(xfMem[tb + 3]);
-                float nt = WordAsFloat(xfMem[tb + 4]) * s0 + WordAsFloat(xfMem[tb + 5]) * t0 + WordAsFloat(xfMem[tb + 6]) * r0 + WordAsFloat(xfMem[tb + 7]);
-                rv.u[t] = ns;
-                rv.v[t] = nt;
+            const uint8_t tm = (L.texMtxOff[t] != 0xFFFFu) ? (p[L.texMtxOff[t]] & 0x3F) : curTexMtxIdx[t];
+            const uint32_t tb = (uint32_t)tm * 4;
+            if (tm != 60 && tb + 12 <= 0x1000) {
+                rv.u[t] = WordAsFloat(xfMem[tb + 0]) * s0 + WordAsFloat(xfMem[tb + 1]) * t0 + WordAsFloat(xfMem[tb + 2]) * r0 + WordAsFloat(xfMem[tb + 3]);
+                rv.v[t] = WordAsFloat(xfMem[tb + 4]) * s0 + WordAsFloat(xfMem[tb + 5]) * t0 + WordAsFloat(xfMem[tb + 6]) * r0 + WordAsFloat(xfMem[tb + 7]);
             } else {
                 rv.u[t] = s0;
                 rv.v[t] = t0;
             }
         }
-        return rv;
+        for (uint8_t t = usedTexGenLimit; t < 8; ++t) { rv.u[t] = 0.0f; rv.v[t] = 0.0f; }
     }
 
-    void EmitAndRasterizePrimitive(uint8_t primType, const std::vector<DecodedGXVertex>& verts) {
-        std::vector<RasterVertex> tv(verts.size());
-        for (size_t i = 0; i < verts.size(); ++i) {
-            tv[i] = TransformVertex(verts[i]);
-            UniversalVertex uv;
-            uv.x = tv[i].sx; uv.y = tv[i].sy; uv.z = tv[i].sz;
-            uint8_t cr = (uint8_t)std::clamp(tv[i].r * 255.0f, 0.0f, 255.0f);
-            uint8_t cg = (uint8_t)std::clamp(tv[i].g * 255.0f, 0.0f, 255.0f);
-            uint8_t cb = (uint8_t)std::clamp(tv[i].b * 255.0f, 0.0f, 255.0f);
-            uint8_t ca = (uint8_t)std::clamp(tv[i].a * 255.0f, 0.0f, 255.0f);
-            uv.colorRGBA = (cr << 24) | (cg << 16) | (cb << 8) | ca;
-            uv.u = tv[i].u[0]; uv.v = tv[i].v[0];
-            vertexOutputBuffer.push_back(uv);
+    void EmitDrawPrimitive(uint8_t primType, uint8_t vtxFmt, uint16_t vtxCount, const uint8_t* data) {
+        const VtxFmtLayout& L = GetVtxFmtLayout(vtxFmt);
+        if (L.byteSize == 0) return;
+        uint8_t usedTexGenLimit = 0;
+        const uint8_t nTev = std::min<uint8_t>(activeTevStages, 16);
+        for (uint8_t s = 0; s < nTev; ++s) {
+            if (tevStages[s].texEnable && tevStages[s].texCoord < numTexGens) {
+                usedTexGenLimit = std::max<uint8_t>(usedTexGenLimit, (uint8_t)(tevStages[s].texCoord + 1));
+            }
+        }
+        usedTexGenLimit = std::min<uint8_t>(usedTexGenLimit, 8);
+
+        tvScratch.resize(vtxCount);
+        const uint8_t* cur = data;
+        for (uint16_t i = 0; i < vtxCount; ++i, cur += L.byteSize) {
+            DecodeTransformVertex(cur, L, usedTexGenLimit, tvScratch[i]);
         }
 
         if (primType == 0x80 || primType == 0x88) { // Quads
-            for (size_t i = 0; i + 3 < tv.size(); i += 4) {
-                RasterizeTriangle(tv[i], tv[i + 1], tv[i + 2]);
-                RasterizeTriangle(tv[i], tv[i + 2], tv[i + 3]);
+            for (size_t i = 0; i + 3 < tvScratch.size(); i += 4) {
+                QueueTriangle(tvScratch[i], tvScratch[i + 1], tvScratch[i + 2]);
+                QueueTriangle(tvScratch[i], tvScratch[i + 2], tvScratch[i + 3]);
             }
         } else if (primType == 0x90) { // Triangles
-            for (size_t i = 0; i + 2 < tv.size(); i += 3) {
-                RasterizeTriangle(tv[i], tv[i + 1], tv[i + 2]);
+            for (size_t i = 0; i + 2 < tvScratch.size(); i += 3) {
+                QueueTriangle(tvScratch[i], tvScratch[i + 1], tvScratch[i + 2]);
             }
         } else if (primType == 0x98) { // TriangleStrip
-            for (size_t i = 0; i + 2 < tv.size(); ++i) {
-                if ((i & 1) == 0) RasterizeTriangle(tv[i], tv[i + 1], tv[i + 2]);
-                else              RasterizeTriangle(tv[i + 1], tv[i], tv[i + 2]);
+            for (size_t i = 0; i + 2 < tvScratch.size(); ++i) {
+                if ((i & 1) == 0) QueueTriangle(tvScratch[i], tvScratch[i + 1], tvScratch[i + 2]);
+                else              QueueTriangle(tvScratch[i + 1], tvScratch[i], tvScratch[i + 2]);
             }
         } else if (primType == 0xA0) { // TriangleFan
-            for (size_t i = 1; i + 1 < tv.size(); ++i) {
-                RasterizeTriangle(tv[0], tv[i], tv[i + 1]);
+            for (size_t i = 1; i + 1 < tvScratch.size(); ++i) {
+                QueueTriangle(tvScratch[0], tvScratch[i], tvScratch[i + 1]);
             }
         } else if (primType == 0xA8) { // Lines
-            for (size_t i = 0; i + 1 < tv.size(); i += 2) {
-                RasterizeLine(tv[i], tv[i + 1]);
+            for (size_t i = 0; i + 1 < tvScratch.size(); i += 2) {
+                RasterizeLine(tvScratch[i], tvScratch[i + 1]);
             }
         } else if (primType == 0xB0) { // LineStrip
-            for (size_t i = 0; i + 1 < tv.size(); ++i) {
-                RasterizeLine(tv[i], tv[i + 1]);
+            for (size_t i = 0; i + 1 < tvScratch.size(); ++i) {
+                RasterizeLine(tvScratch[i], tvScratch[i + 1]);
             }
         } else if (primType == 0xB8) { // Points
-            for (const auto& p : tv) RasterizeLine(p, p);
+            for (const auto& p : tvScratch) RasterizeLine(p, p);
+        }
+    }
+
+    static inline uint32_t ComputeTextureByteLen(uint32_t fmt, uint32_t w, uint32_t h) {
+        switch (fmt) {
+            case 0x0: case 0x8: case 0xE: // I4, CI4, CMPR (8x8 tiles, 32B/tile)
+                return ((w + 7) >> 3) * ((h + 7) >> 3) * 32u;
+            case 0x1: case 0x2: case 0x9: // I8, IA4, CI8 (8x4 tiles, 32B/tile)
+                return ((w + 7) >> 3) * ((h + 3) >> 2) * 32u;
+            case 0x3: case 0x4: case 0x5: case 0xA: // IA8, RGB565, RGB5A3, CI14X2 (4x4 tiles, 32B/tile)
+                return ((w + 3) >> 2) * ((h + 3) >> 2) * 32u;
+            case 0x6: // RGBA8 (4x4 tiles, 64B/tile)
+                return ((w + 3) >> 2) * ((h + 3) >> 2) * 64u;
+            default:
+                return 0u;
         }
     }
 
     const CachedTexture& GetDecodedTexture(uint8_t mapId) {
         const auto& ts = textures[mapId & 7];
-        uint64_t key = ((uint64_t)ts.addr << 24) ^ ((uint64_t)ts.format << 20) ^
-                       ((uint64_t)ts.width << 10) ^ (uint64_t)ts.height ^ ((uint64_t)ts.tmemOffset << 12);
-        auto it = texCache.find(key);
-        if (it != texCache.end()) return it->second;
+        uint32_t w = std::max<uint32_t>(1, ts.width);
+        uint32_t h = std::max<uint32_t>(1, ts.height);
+        uint32_t byteLen = ComputeTextureByteLen(ts.format, w, h);
+        bool isPaletted = (ts.format == 0x8 || ts.format == 0x9);
 
-        CachedTexture ct;
-        ct.width = std::max<uint32_t>(1, ts.width);
-        ct.height = std::max<uint32_t>(1, ts.height);
-        ct.rgba.assign((size_t)ct.width * ct.height, 0xFFFFFFFFu);
+        uint64_t key = ((uint64_t)ts.addr << 24) ^ ((uint64_t)ts.format << 20) ^
+                       ((uint64_t)w << 10) ^ (uint64_t)h ^ ((uint64_t)ts.tmemOffset << 12);
+        uint64_t tlutSig = 0;
+        if (isPaletted) {
+            uint32_t cnt = (ts.format == 0x8) ? 16u : 256u;
+            uint64_t h64 = 14695981039346656037ULL ^ ((uint64_t)ts.tlutFmt << 56);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                uint32_t tidx = (ts.tmemOffset + i) & 0x3FFFu;
+                h64 = (h64 ^ tmemTlut[tidx]) * 1099511628211ULL;
+            }
+            tlutSig = h64;
+            key ^= tlutSig;
+        }
+
+        const uint8_t* src = (byteLen > 0) ? GuestPtr(ts.addr, byteLen) : nullptr;
+        uint32_t sig0 = 0, sigMid = 0, sigEnd = 0;
+        if (src && byteLen >= 4) {
+            std::memcpy(&sig0, src, 4);
+            std::memcpy(&sigMid, src + (byteLen >> 1), 4);
+            std::memcpy(&sigEnd, src + byteLen - 4, 4);
+        }
+
+        auto it = texCache.find(key);
+        if (it != texCache.end()) {
+            const CachedTexture* c = it->second.get();
+            if (c->addr == ts.addr && c->width == w && c->height == h && c->byteLen == byteLen &&
+                c->sig0 == sig0 && c->sigMid == sigMid && c->sigEnd == sigEnd &&
+                (!isPaletted || (c->tlutSig == tlutSig && c->tlutFmt == (uint8_t)ts.tlutFmt))) {
+                g_Prof.texHits++;
+                return *c;
+            }
+            if (!pendingTris.empty()) FlushRasterBatch();
+        }
+
+        g_Prof.texMisses++;
+        uint64_t gt0 = ProfUs();
+
+        auto ctPtr = std::make_unique<CachedTexture>();
+        CachedTexture& ct = *ctPtr;
+        ct.width = w;
+        ct.height = h;
+        ct.addr = ts.addr;
+        ct.byteLen = byteLen;
+        ct.sig0 = sig0;
+        ct.sigMid = sigMid;
+        ct.sigEnd = sigEnd;
+        ct.tlutSig = tlutSig;
+        ct.tlutFmt = (uint8_t)ts.tlutFmt;
+        ct.rgba.assign((size_t)w * h, 0xFFFFFFFFu);
 
         auto DecodeTlutColor = [&](uint16_t raw) -> uint32_t {
             if (ts.tlutFmt == 0) { // IA8
@@ -1048,13 +1201,9 @@ private:
             }
         };
 
-        uint32_t w = ct.width, h = ct.height;
-        uint32_t addr = ts.addr;
-
         switch (ts.format) {
             case 0x0: { // I4 (8x8)
                 uint32_t bw = (w + 7) / 8, bh = (h + 7) / 8;
-                const uint8_t* src = GuestPtr(addr, (size_t)bw * bh * 32);
                 if (src) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
                         const uint8_t* tile = src + ((ty * bw + tx) * 32);
@@ -1071,7 +1220,6 @@ private:
             }
             case 0x1: case 0x2: { // I8 / IA4 (8x4)
                 uint32_t bw = (w + 7) / 8, bh = (h + 3) / 4;
-                const uint8_t* src = GuestPtr(addr, (size_t)bw * bh * 32);
                 if (src) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
                         const uint8_t* tile = src + ((ty * bw + tx) * 32);
@@ -1092,7 +1240,6 @@ private:
             }
             case 0x3: case 0x4: case 0x5: { // IA8 / RGB565 / RGB5A3 (4x4, 16bpp)
                 uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
-                const uint8_t* src = GuestPtr(addr, (size_t)bw * bh * 32);
                 if (src) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
                         const uint8_t* tile = src + ((ty * bw + tx) * 32);
@@ -1129,7 +1276,6 @@ private:
             }
             case 0x6: { // RGBA8 (4x4, 64 bytes/tile: 32B AR + 32B GB)
                 uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
-                const uint8_t* src = GuestPtr(addr, (size_t)bw * bh * 64);
                 if (src) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
                         const uint8_t* tile = src + ((ty * bw + tx) * 64);
@@ -1147,7 +1293,6 @@ private:
             }
             case 0x8: { // CI4 (8x8)
                 uint32_t bw = (w + 7) / 8, bh = (h + 7) / 8;
-                const uint8_t* src = GuestPtr(addr, (size_t)bw * bh * 32);
                 if (src) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
                         const uint8_t* tile = src + ((ty * bw + tx) * 32);
@@ -1165,7 +1310,6 @@ private:
             }
             case 0x9: { // CI8 (8x4)
                 uint32_t bw = (w + 7) / 8, bh = (h + 3) / 4;
-                const uint8_t* src = GuestPtr(addr, (size_t)bw * bh * 32);
                 if (src) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
                         const uint8_t* tile = src + ((ty * bw + tx) * 32);
@@ -1182,7 +1326,6 @@ private:
             }
             case 0xE: { // CMPR (8x8 tiles = 2x2 sub-blocks DXT1 4x4)
                 uint32_t bw = (w + 7) / 8, bh = (h + 7) / 8;
-                const uint8_t* src = GuestPtr(addr, (size_t)bw * bh * 32);
                 if (src) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
                         const uint8_t* tile = src + ((ty * bw + tx) * 32);
@@ -1224,182 +1367,363 @@ private:
             default:
                 break;
         }
-        auto ins = texCache.emplace(key, std::move(ct));
-        return ins.first->second;
+        const CachedTexture* res = ctPtr.get();
+        texCache[key] = std::move(ctPtr);
+        g_Prof.usGxTex += ProfUs() - gt0;
+        return *res;
     }
 
-    static int32_t WrapCoord(int32_t c, int32_t dim, uint32_t wrap) {
+    static inline int32_t FastFloor(float x) {
+        if (!(x >= -1e7f && x <= 1e7f)) {
+            return (int32_t)std::floor(std::isfinite(x) ? std::clamp(x, -1e7f, 1e7f) : 0.0f);
+        }
+        int32_t i = (int32_t)x;
+        return i - (int32_t)(x < (float)i);
+    }
+
+    static inline int32_t WrapCoordFast(int32_t c, int32_t dim, uint32_t wrap) {
         if (dim <= 1) return 0;
-        if (wrap == 0) return std::clamp(c, 0, dim - 1); // clamp
-        if (wrap == 1) { // repeat
+        if (wrap == 0) return (c < 0) ? 0 : (c >= dim ? dim - 1 : c);
+        if ((dim & (dim - 1)) == 0) {
+            if (wrap == 1) return c & (dim - 1);
+            int32_t p = c & ((dim << 1) - 1);
+            return (p < dim) ? p : ((dim << 1) - 1 - p);
+        }
+        if (wrap == 1) {
             int32_t r = c % dim;
             return (r < 0) ? (r + dim) : r;
         }
-        // mirror
         int32_t p = c % (dim * 2);
         if (p < 0) p += dim * 2;
         return (p < dim) ? p : (dim * 2 - 1 - p);
     }
 
-    static inline uint32_t SampleCachedTexture(const CachedTexture& tex, const GXTextureState& ts, float u, float v) {
-        int32_t tx = WrapCoord((int32_t)std::floor(u * tex.width), (int32_t)tex.width, ts.wrapS);
-        int32_t ty = WrapCoord((int32_t)std::floor(v * tex.height), (int32_t)tex.height, ts.wrapT);
+    static inline uint32_t SampleCachedTextureFast(const CachedTexture& tex, uint32_t wrapS, uint32_t wrapT, float u, float v) {
+        int32_t tx = WrapCoordFast(FastFloor(u * (float)tex.width), (int32_t)tex.width, wrapS);
+        int32_t ty = WrapCoordFast(FastFloor(v * (float)tex.height), (int32_t)tex.height, wrapT);
         return tex.rgba[(size_t)ty * tex.width + tx];
     }
 
-    int32_t GetKonstComp(uint8_t ksel, int comp) const {
+    static inline uint32_t SampleCachedTextureFast(const CachedTexture& tex, const GXTextureState& ts, float u, float v) {
+        return SampleCachedTextureFast(tex, ts.wrapS, ts.wrapT, u, v);
+    }
+
+    static inline int32_t GetKonstComp(const QueuedState& st, uint8_t ksel, int comp) {
         if (ksel <= 7) {
             static const int32_t kFracs[8] = {255, 223, 191, 159, 128, 96, 64, 32};
             return kFracs[ksel];
         }
-        if (ksel >= 12 && ksel <= 15) return tevKonst[ksel - 12][comp];
-        if (ksel >= 16 && ksel <= 19) return tevKonst[ksel - 16][0];
-        if (ksel >= 20 && ksel <= 23) return tevKonst[ksel - 20][1];
-        if (ksel >= 24 && ksel <= 27) return tevKonst[ksel - 24][2];
-        if (ksel >= 28 && ksel <= 31) return tevKonst[ksel - 28][3];
+        if (ksel >= 12 && ksel <= 15) return st.tevKonst[ksel - 12][comp];
+        if (ksel >= 16 && ksel <= 19) return st.tevKonst[ksel - 16][0];
+        if (ksel >= 20 && ksel <= 23) return st.tevKonst[ksel - 20][1];
+        if (ksel >= 24 && ksel <= 27) return st.tevKonst[ksel - 24][2];
+        if (ksel >= 28 && ksel <= 31) return st.tevKonst[ksel - 28][3];
         return 255;
     }
 
-    void EvaluateTEV(const int32_t ras[4], const float u[8], const float v[8],
-                     const CachedTexture* const stageTex[16], uint8_t out[4]) const {
-        int32_t regs[4][4];
-        for (int i = 0; i < 4; ++i) for (int k = 0; k < 4; ++k) regs[i][k] = tevReg[i][k];
+    static inline void LoadColor3(uint8_t sel, const int32_t regs[4][4], const int32_t texc[4],
+                                  const int32_t rasS[4], const int32_t konstS[4], int32_t out3[3]) {
+        switch (sel) {
+            case 0:  out3[0] = regs[0][0]; out3[1] = regs[0][1]; out3[2] = regs[0][2]; return;
+            case 1:  out3[0] = out3[1] = out3[2] = regs[0][3]; return;
+            case 2:  out3[0] = regs[1][0]; out3[1] = regs[1][1]; out3[2] = regs[1][2]; return;
+            case 3:  out3[0] = out3[1] = out3[2] = regs[1][3]; return;
+            case 4:  out3[0] = regs[2][0]; out3[1] = regs[2][1]; out3[2] = regs[2][2]; return;
+            case 5:  out3[0] = out3[1] = out3[2] = regs[2][3]; return;
+            case 6:  out3[0] = regs[3][0]; out3[1] = regs[3][1]; out3[2] = regs[3][2]; return;
+            case 7:  out3[0] = out3[1] = out3[2] = regs[3][3]; return;
+            case 8:  out3[0] = texc[0]; out3[1] = texc[1]; out3[2] = texc[2]; return;
+            case 9:  out3[0] = out3[1] = out3[2] = texc[3]; return;
+            case 10: out3[0] = rasS[0]; out3[1] = rasS[1]; out3[2] = rasS[2]; return;
+            case 11: out3[0] = out3[1] = out3[2] = rasS[3]; return;
+            case 12: out3[0] = out3[1] = out3[2] = 255; return;
+            case 13: out3[0] = out3[1] = out3[2] = 128; return;
+            case 14: out3[0] = konstS[0]; out3[1] = konstS[1]; out3[2] = konstS[2]; return;
+            default: out3[0] = out3[1] = out3[2] = 0; return;
+        }
+    }
 
-        for (uint8_t s = 0; s < activeTevStages && s < 16; ++s) {
-            const auto& st = tevStages[s];
-            int32_t texc[4] = {255, 255, 255, 255};
-            if (st.texEnable && stageTex[s]) {
-                uint8_t tc = st.texCoord & 7;
-                uint32_t c = SampleCachedTexture(*stageTex[s], textures[st.texMap & 7], u[tc], v[tc]);
-                int32_t rawT[4] = {
-                    (int32_t)(c & 0xFF), (int32_t)((c >> 8) & 0xFF),
-                    (int32_t)((c >> 16) & 0xFF), (int32_t)((c >> 24) & 0xFF)
-                };
-                const uint8_t* tsw = swapTable[st.tswap & 3];
-                for (int k = 0; k < 4; ++k) texc[k] = rawT[tsw[k]];
+    static inline int32_t LoadAlpha1(uint8_t sel, const int32_t regs[4][4], const int32_t texc[4],
+                                     const int32_t rasS[4], int32_t konstA) {
+        switch (sel) {
+            case 0: return regs[0][3];
+            case 1: return regs[1][3];
+            case 2: return regs[2][3];
+            case 3: return regs[3][3];
+            case 4: return texc[3];
+            case 5: return rasS[3];
+            case 6: return konstA;
+            default: return 0;
+        }
+    }
+
+    static inline int32_t ApplyTevStageOp(int32_t a, int32_t b, int32_t c, int32_t d,
+                                          uint8_t bias, uint8_t op, uint8_t scale, uint8_t clamp) {
+        int32_t sum = (255 - c) * a + c * b;
+        int32_t lerp = ((uint32_t)sum <= 65025u) ? (((sum + 128) * 257) >> 16) : ((sum + 127) / 255);
+        int32_t res = (op == 0) ? (d + lerp) : (d - lerp);
+        if (bias == 1) res += 128;
+        else if (bias == 2) res -= 128;
+        if (scale == 1) res *= 2;
+        else if (scale == 2) res *= 4;
+        else if (scale == 3) res /= 2;
+        if (clamp) res = std::clamp(res, 0, 255);
+        return res;
+    }
+
+    static inline uint32_t EvalTevCompareRGB(uint8_t scale, uint8_t op, const int32_t ca[3], const int32_t cb[3]) {
+        // TEV compare mode (bias == 3): scale=0:R8, 1:GR16, 2:BGR24, 3:RGB8; op=0:GT, 1:EQ
+        if (scale == 3) {
+            uint32_t mask = 0;
+            for (int comp = 0; comp < 3; ++comp) {
+                uint32_t a = (uint32_t)(ca[comp] & 0xFF);
+                uint32_t b = (uint32_t)(cb[comp] & 0xFF);
+                if ((op == 0) ? (a > b) : (a == b)) mask |= (1u << comp);
             }
-            int32_t rasSwapped[4] = {255, 255, 255, 255};
-            if (st.rasChan == 7) {
-                for (int k = 0; k < 4; ++k) rasSwapped[k] = regs[0][k];
+            return mask;
+        }
+        uint32_t a = (uint32_t)(ca[0] & 0xFF);
+        uint32_t b = (uint32_t)(cb[0] & 0xFF);
+        if (scale >= 1) {
+            a |= (uint32_t)(ca[1] & 0xFF) << 8;
+            b |= (uint32_t)(cb[1] & 0xFF) << 8;
+        }
+        if (scale >= 2) {
+            a |= (uint32_t)(ca[2] & 0xFF) << 16;
+            b |= (uint32_t)(cb[2] & 0xFF) << 16;
+        }
+        return ((op == 0) ? (a > b) : (a == b)) ? 7u : 0u;
+    }
+
+    static inline int32_t Mul255(int32_t a, int32_t b) { return ((a * b + 128) * 257) >> 16; }
+    static inline int32_t Lerp255(int32_t a, int32_t b, int32_t c) { return (((255 - c) * a + c * b + 128) * 257) >> 16; }
+    static inline bool IsByte1(int32_t v) { return (uint32_t)v <= 255u; }
+    static inline bool IsByte3(const int32_t v[4]) { return (uint32_t)(v[0] | v[1] | v[2]) <= 255u; }
+    static inline bool IsStdStage(const TEVStage& ts) {
+        return ts.colorBias == 0 && ts.colorOp == 0 && ts.colorScale == 0 && ts.colorClamp == 1 &&
+               ts.alphaBias == 0 && ts.alphaOp == 0 && ts.alphaScale == 0 && ts.alphaClamp == 1 &&
+               ts.colorRegId == 0 && ts.alphaRegId == 0;
+    }
+    static inline uint32_t PackRGBA(const uint8_t s[4]) {
+        return (uint32_t)s[0] | ((uint32_t)s[1] << 8) | ((uint32_t)s[2] << 16) | ((uint32_t)s[3] << 24);
+    }
+    static inline uint32_t Div255_1(uint32_t x) { return (x + (x >> 8) + 1u) >> 8; }
+    static inline uint32_t Div255_RB(uint32_t xRB) {
+        return ((xRB + ((xRB >> 8) & 0x00FF00FFu) + 0x00010001u) >> 8) & 0x00FF00FFu;
+    }
+
+    static inline uint8_t EvalFastAlpha(const QueuedState& st, int32_t ta, int32_t t1a, int32_t ra) {
+        const int32_t c0 = st.tevFastC0[3], c1 = st.tevFastC1[3], c2 = st.tevFastC2[3];
+        switch (st.tevFastAlphaMode) {
+            case ALPHA_TEX_MUL_RAS:     return (uint8_t)Mul255(ta, ra);
+            case ALPHA_TEX:             return (uint8_t)ta;
+            case ALPHA_RAS:             return (uint8_t)ra;
+            case ALPHA_CONST:           return (uint8_t)c0;
+            case ALPHA_TEX_MUL_CONST:   return (uint8_t)Mul255(ta, c0);
+            case ALPHA_RAS_MUL_CONST:   return (uint8_t)Mul255(ra, c0);
+            case ALPHA_TEX_RAS_CONST:   return (uint8_t)Mul255(Mul255(ta, ra), c0);
+            case ALPHA_TEX_CONST_RAS:   return (uint8_t)Mul255(Mul255(ta, c0), ra);
+            case ALPHA_TEX_CONST2:      return (uint8_t)Mul255(Mul255(ta, c0), c1);
+            case ALPHA_RAS_CONST2:      return (uint8_t)Mul255(Mul255(ra, c0), c1);
+            case ALPHA_LERP_TEXA:       return (uint8_t)Lerp255(c0, c1, ta);
+            case ALPHA_LERP_TEXA_CONST: return (uint8_t)Mul255(Lerp255(c0, c1, ta), c2);
+            case ALPHA_LERP_TEXA_RAS:   return (uint8_t)Mul255(Lerp255(c0, c1, ta), ra);
+            case ALPHA_DUAL_TEX_MUL: {
+                const int32_t a0 = (st.tevFastSub == ALPHA_TEX) ? ta : (st.tevFastSub == ALPHA_RAS) ? ra :
+                                   (st.tevFastSub == ALPHA_CONST) ? c0 :
+                                   (st.tevFastSub == ALPHA_TEX_MUL_RAS) ? Mul255(ta, ra) :
+                                   (st.tevFastSub == ALPHA_TEX_MUL_CONST) ? Mul255(ta, c0) : Mul255(ra, c0);
+                return (uint8_t)Mul255(a0, t1a);
+            }
+            default: return (uint8_t)ta;
+        }
+    }
+
+    template <typename SampleFn>
+    static inline void EvalTevStage(const QueuedState& state, const int32_t regs[4][4], const int32_t ras[4],
+                                    SampleFn&& sampleTex, uint8_t s, int32_t nr[4]) {
+        const auto& st = state.tevStages[s];
+        const auto& info = state.stageInfo[s];
+        int32_t texc[4] = {255, 255, 255, 255};
+        if (info.readsTex) {
+            const uint32_t c = sampleTex(s);
+            const int32_t rawT[4] = {
+                (int32_t)(c & 0xFFu), (int32_t)((c >> 8) & 0xFFu),
+                (int32_t)((c >> 16) & 0xFFu), (int32_t)((c >> 24) & 0xFFu)
+            };
+            if (state.identitySwaps) std::memcpy(texc, rawT, sizeof(texc));
+            else { const uint8_t* tsw = state.swapTable[st.tswap & 3]; for (int k = 0; k < 4; ++k) texc[k] = rawT[tsw[k]]; }
+        }
+        int32_t rasSwapped[4];
+        const int32_t* rasS = regs[0];
+        if (info.readsRas) {
+            if (state.identitySwaps) rasS = ras;
+            else { const uint8_t* rsw = state.swapTable[st.rswap & 3]; for (int k = 0; k < 4; ++k) rasSwapped[k] = ras[rsw[k]]; rasS = rasSwapped; }
+        }
+        const int32_t* konstS = state.konstResolved[s];
+
+        int32_t ca[3], cb[3], cc[3], cd[3];
+        if (info.cOpTag == TEVOP_ZERO) { nr[0] = nr[1] = nr[2] = 0; }
+        else if (info.cOpTag == TEVOP_COPY_D) { LoadColor3(st.colorInD, regs, texc, rasS, konstS, nr); }
+        else if (info.cOpTag == TEVOP_MUL_BC) {
+            LoadColor3(st.colorInB, regs, texc, rasS, konstS, cb); LoadColor3(st.colorInC, regs, texc, rasS, konstS, cc);
+            for (int k = 0; k < 3; ++k) nr[k] = Mul255(cb[k], cc[k]);
+        } else if (info.cOpTag == TEVOP_LERP) {
+            LoadColor3(st.colorInA, regs, texc, rasS, konstS, ca); LoadColor3(st.colorInB, regs, texc, rasS, konstS, cb);
+            LoadColor3(st.colorInC, regs, texc, rasS, konstS, cc);
+            for (int k = 0; k < 3; ++k) nr[k] = Lerp255(ca[k], cb[k], cc[k]);
+        } else {
+            LoadColor3(st.colorInA, regs, texc, rasS, konstS, ca); LoadColor3(st.colorInB, regs, texc, rasS, konstS, cb);
+            LoadColor3(st.colorInC, regs, texc, rasS, konstS, cc); LoadColor3(st.colorInD, regs, texc, rasS, konstS, cd);
+            if (info.cOpTag == TEVOP_FULL_CLAMP) {
+                for (int k = 0; k < 3; ++k) nr[k] = ApplyTevStageOp(ca[k], cb[k], cc[k], cd[k], 0, 0, 0, 1);
+            } else if (st.colorBias == 3) {
+                const uint32_t cmask = EvalTevCompareRGB(st.colorScale, st.colorOp, ca, cb);
+                for (int k = 0; k < 3; ++k) { int32_t res = cd[k] + ((cmask & (1u << k)) ? cc[k] : 0); nr[k] = st.colorClamp ? std::clamp(res, 0, 255) : res; }
             } else {
-                const uint8_t* rsw = swapTable[st.rswap & 3];
-                for (int k = 0; k < 4; ++k) rasSwapped[k] = ras[rsw[k]];
+                for (int k = 0; k < 3; ++k) nr[k] = ApplyTevStageOp(ca[k], cb[k], cc[k], cd[k], st.colorBias, st.colorOp, st.colorScale, st.colorClamp);
             }
-
-            uint32_t kraw = kSelRaw[s >> 1];
-            uint8_t kcsel = (s & 1) ? ((kraw >> 14) & 0x1F) : ((kraw >> 4) & 0x1F);
-            uint8_t kasel = (s & 1) ? ((kraw >> 19) & 0x1F) : ((kraw >> 9) & 0x1F);
-
-            auto PickColor = [&](uint8_t sel, int comp) -> int32_t {
-                switch (sel) {
-                    case 0:  return regs[0][comp];
-                    case 1:  return regs[0][3];
-                    case 2:  return regs[1][comp];
-                    case 3:  return regs[1][3];
-                    case 4:  return regs[2][comp];
-                    case 5:  return regs[2][3];
-                    case 6:  return regs[3][comp];
-                    case 7:  return regs[3][3];
-                    case 8:  return texc[comp];
-                    case 9:  return texc[3];
-                    case 10: return rasSwapped[comp];
-                    case 11: return rasSwapped[3];
-                    case 12: return 255; // ONE
-                    case 13: return 128; // HALF
-                    case 14: return GetKonstComp(kcsel, comp);
-                    default: return 0;   // ZERO
-                }
-            };
-            auto PickAlpha = [&](uint8_t sel) -> int32_t {
-                switch (sel) {
-                    case 0: return regs[0][3];
-                    case 1: return regs[1][3];
-                    case 2: return regs[2][3];
-                    case 3: return regs[3][3];
-                    case 4: return texc[3];
-                    case 5: return rasSwapped[3];
-                    case 6: return GetKonstComp(kasel, 3);
-                    default: return 0;  // ZERO
-                }
-            };
-
-            auto ApplyStage = [](int32_t a, int32_t b, int32_t c, int32_t d, uint8_t bias, uint8_t op, uint8_t scale, uint8_t clamp) -> int32_t {
-                int32_t lerp = ((255 - c) * a + c * b + 127) / 255;
-                int32_t res = (op == 0) ? (d + lerp) : (d - lerp);
-                if (bias == 1) res += 128;
-                else if (bias == 2) res -= 128;
-                if (scale == 1) res *= 2;
-                else if (scale == 2) res *= 4;
-                else if (scale == 3) res /= 2;
-                if (clamp) res = std::clamp(res, 0, 255);
-                return res;
-            };
-
-            auto EvalTevCompare = [&](uint8_t scale, uint8_t op, bool isAlpha) -> uint32_t {
-                // TEV compare mode (colorBias/alphaBias == 3): scale=0:R8, 1:GR16, 2:BGR24, 3:RGB8/A8; op=0:GT, 1:EQ
-                auto cmp = [&](uint32_t a, uint32_t b) -> bool { return (op == 0) ? (a > b) : (a == b); };
-                if (scale == 3 && isAlpha) {
-                    uint32_t a = (uint32_t)(PickAlpha(st.alphaInA) & 0xFF);
-                    uint32_t b = (uint32_t)(PickAlpha(st.alphaInB) & 0xFF);
-                    return cmp(a, b) ? 1u : 0u;
-                }
-                if (scale == 3 && !isAlpha) {
-                    uint32_t mask = 0;
-                    for (int comp = 0; comp < 3; ++comp) {
-                        uint32_t a = (uint32_t)(PickColor(st.colorInA, comp) & 0xFF);
-                        uint32_t b = (uint32_t)(PickColor(st.colorInB, comp) & 0xFF);
-                        if (cmp(a, b)) mask |= (1u << comp);
-                    }
-                    return mask;
-                }
-                uint32_t a = (uint32_t)(PickColor(st.colorInA, 0) & 0xFF);
-                uint32_t b = (uint32_t)(PickColor(st.colorInB, 0) & 0xFF);
-                if (scale >= 1) {
-                    a |= (uint32_t)(PickColor(st.colorInA, 1) & 0xFF) << 8;
-                    b |= (uint32_t)(PickColor(st.colorInB, 1) & 0xFF) << 8;
-                }
-                if (scale >= 2) {
-                    a |= (uint32_t)(PickColor(st.colorInA, 2) & 0xFF) << 16;
-                    b |= (uint32_t)(PickColor(st.colorInB, 2) & 0xFF) << 16;
-                }
-                return cmp(a, b) ? 7u : 0u;
-            };
-
-            int32_t nr[4];
-            if (st.colorBias == 3) {
-                uint32_t cmask = EvalTevCompare(st.colorScale, st.colorOp, false);
-                for (int comp = 0; comp < 3; ++comp) {
-                    int32_t res = PickColor(st.colorInD, comp) + ((cmask & (1u << comp)) ? PickColor(st.colorInC, comp) : 0);
-                    if (st.colorClamp) res = std::clamp(res, 0, 255);
-                    nr[comp] = res;
-                }
-            } else {
-                for (int comp = 0; comp < 3; ++comp) {
-                    nr[comp] = ApplyStage(PickColor(st.colorInA, comp), PickColor(st.colorInB, comp),
-                                          PickColor(st.colorInC, comp), PickColor(st.colorInD, comp),
-                                          st.colorBias, st.colorOp, st.colorScale, st.colorClamp);
-                }
-            }
-            if (st.alphaBias == 3) {
-                uint32_t amask = EvalTevCompare(st.alphaScale, st.alphaOp, true);
-                int32_t res = PickAlpha(st.alphaInD) + ((amask & 1u) ? PickAlpha(st.alphaInC) : 0);
-                if (st.alphaClamp) res = std::clamp(res, 0, 255);
-                nr[3] = res;
-            } else {
-                nr[3] = ApplyStage(PickAlpha(st.alphaInA), PickAlpha(st.alphaInB),
-                                   PickAlpha(st.alphaInC), PickAlpha(st.alphaInD),
-                                   st.alphaBias, st.alphaOp, st.alphaScale, st.alphaClamp);
-            }
-            uint8_t cDest = st.colorRegId & 3;
-            uint8_t aDest = st.alphaRegId & 3;
-            regs[cDest][0] = nr[0]; regs[cDest][1] = nr[1]; regs[cDest][2] = nr[2];
-            regs[aDest][3] = nr[3];
         }
 
+        if (info.aOpTag == TEVOP_ZERO) { nr[3] = 0; }
+        else if (info.aOpTag == TEVOP_COPY_D) { nr[3] = LoadAlpha1(st.alphaInD, regs, texc, rasS, konstS[3]); }
+        else if (info.aOpTag == TEVOP_MUL_BC) {
+            nr[3] = Mul255(LoadAlpha1(st.alphaInB, regs, texc, rasS, konstS[3]), LoadAlpha1(st.alphaInC, regs, texc, rasS, konstS[3]));
+        } else if (info.aOpTag == TEVOP_LERP) {
+            nr[3] = Lerp255(LoadAlpha1(st.alphaInA, regs, texc, rasS, konstS[3]),
+                            LoadAlpha1(st.alphaInB, regs, texc, rasS, konstS[3]),
+                            LoadAlpha1(st.alphaInC, regs, texc, rasS, konstS[3]));
+        } else {
+            const int32_t aa = LoadAlpha1(st.alphaInA, regs, texc, rasS, konstS[3]);
+            const int32_t ab = LoadAlpha1(st.alphaInB, regs, texc, rasS, konstS[3]);
+            const int32_t ac = LoadAlpha1(st.alphaInC, regs, texc, rasS, konstS[3]);
+            const int32_t ad = LoadAlpha1(st.alphaInD, regs, texc, rasS, konstS[3]);
+            if (info.aOpTag == TEVOP_FULL_CLAMP) {
+                nr[3] = ApplyTevStageOp(aa, ab, ac, ad, 0, 0, 0, 1);
+            } else if (st.alphaBias == 3) {
+                uint32_t amask = 0;
+                if (st.alphaScale == 3) {
+                    uint32_t a = (uint32_t)(aa & 0xFF), b = (uint32_t)(ab & 0xFF);
+                    amask = ((st.alphaOp == 0) ? (a > b) : (a == b)) ? 1u : 0u;
+                } else {
+                    if (info.cOpTag < TEVOP_LERP) { LoadColor3(st.colorInA, regs, texc, rasS, konstS, ca); LoadColor3(st.colorInB, regs, texc, rasS, konstS, cb); }
+                    amask = EvalTevCompareRGB(st.alphaScale, st.alphaOp, ca, cb);
+                }
+                int32_t res = ad + ((amask & 1u) ? ac : 0);
+                nr[3] = st.alphaClamp ? std::clamp(res, 0, 255) : res;
+            } else {
+                nr[3] = ApplyTevStageOp(aa, ab, ac, ad, st.alphaBias, st.alphaOp, st.alphaScale, st.alphaClamp);
+            }
+        }
+    }
+
+    template <typename SampleFn>
+    static void EvaluateTEVGeneric(const QueuedState& state, const int32_t ras[4], SampleFn&& sampleTex, uint8_t out[4]) {
+        const uint8_t nStages = std::min<uint8_t>(state.activeTevStages, 16);
+        int32_t regs[4][4];
+        if (state.usesRegs123) std::memcpy(regs, state.tevReg, sizeof(regs));
+        else std::memcpy(regs[0], state.tevReg[0], sizeof(regs[0]));
+        for (uint8_t s = 0; s < nStages; ++s) {
+            int32_t nr[4];
+            EvalTevStage(state, regs, ras, sampleTex, s, nr);
+            const uint8_t cD = state.usesRegs123 ? (state.tevStages[s].colorRegId & 3) : 0;
+            const uint8_t aD = state.usesRegs123 ? (state.tevStages[s].alphaRegId & 3) : 0;
+            regs[cD][0] = nr[0]; regs[cD][1] = nr[1]; regs[cD][2] = nr[2]; regs[aD][3] = nr[3];
+        }
         for (int k = 0; k < 4; ++k) out[k] = (uint8_t)std::clamp(regs[0][k], 0, 255);
     }
 
-    static bool TestAlpha(uint8_t a, uint8_t ref, uint8_t comp) {
+    template <typename SampleFn>
+    static inline void EvaluateTEVImpl(const QueuedState& state, const int32_t ras[4], SampleFn&& sampleTex, uint8_t out[4]) {
+        switch (state.tevFastMode) {
+            case TEV_CONST:
+                std::memcpy(out, state.tevFastC0, 4); return;
+            case TEV_PASS_RAS:
+                for (int k = 0; k < 4; ++k) out[k] = (uint8_t)std::clamp(ras[k], 0, 255);
+                return;
+            case TEV_REPLACE_TEX: {
+                const uint32_t c = sampleTex(state.tevFastTexS0);
+                out[0] = (uint8_t)c; out[1] = (uint8_t)(c >> 8); out[2] = (uint8_t)(c >> 16); out[3] = (uint8_t)(c >> 24);
+                return;
+            }
+            case TEV_TEX_MUL_RAS: {
+                const uint32_t c = sampleTex(state.tevFastTexS0);
+                out[0] = (uint8_t)Mul255((int32_t)(c & 0xFFu), ras[0]);
+                out[1] = (uint8_t)Mul255((int32_t)((c >> 8) & 0xFFu), ras[1]);
+                out[2] = (uint8_t)Mul255((int32_t)((c >> 16) & 0xFFu), ras[2]);
+                out[3] = EvalFastAlpha(state, (int32_t)((c >> 24) & 0xFFu), 0, ras[3]);
+                return;
+            }
+            case TEV_TEX_MUL_CONST: {
+                const uint32_t c = sampleTex(state.tevFastTexS0);
+                int32_t r = Mul255((int32_t)(c & 0xFFu), state.tevFastC0[0]);
+                int32_t g = Mul255((int32_t)((c >> 8) & 0xFFu), state.tevFastC0[1]);
+                int32_t b = Mul255((int32_t)((c >> 16) & 0xFFu), state.tevFastC0[2]);
+                if (state.tevFastFlags) { r = Mul255(r, state.tevFastC1[0]); g = Mul255(g, state.tevFastC1[1]); b = Mul255(b, state.tevFastC1[2]); }
+                out[0] = (uint8_t)r; out[1] = (uint8_t)g; out[2] = (uint8_t)b;
+                out[3] = EvalFastAlpha(state, (int32_t)((c >> 24) & 0xFFu), 0, ras[3]);
+                return;
+            }
+            case TEV_TEX_MUL_RAS_CONST: {
+                const uint32_t c = sampleTex(state.tevFastTexS0);
+                for (int k = 0; k < 3; ++k) {
+                    const int32_t tc = (int32_t)((c >> (k * 8)) & 0xFFu);
+                    const int32_t a = state.tevFastFlags ? state.tevFastC0[k] : ras[k];
+                    const int32_t b = state.tevFastFlags ? ras[k] : state.tevFastC0[k];
+                    out[k] = (uint8_t)Mul255(Mul255(tc, a), b);
+                }
+                out[3] = EvalFastAlpha(state, (int32_t)((c >> 24) & 0xFFu), 0, ras[3]);
+                return;
+            }
+            case TEV_TEX_LERP_CONST: {
+                const uint32_t c = sampleTex(state.tevFastTexS0);
+                const int32_t ta = (int32_t)((c >> 24) & 0xFFu);
+                const bool useA = (state.tevFastFlags & 1) != 0;
+                int32_t r = Lerp255(state.tevFastC0[0], state.tevFastC1[0], useA ? ta : (int32_t)(c & 0xFFu));
+                int32_t g = Lerp255(state.tevFastC0[1], state.tevFastC1[1], useA ? ta : (int32_t)((c >> 8) & 0xFFu));
+                int32_t b = Lerp255(state.tevFastC0[2], state.tevFastC1[2], useA ? ta : (int32_t)((c >> 16) & 0xFFu));
+                const uint8_t post = state.tevFastFlags >> 1;
+                if (post == 1) { r = Mul255(r, ras[0]); g = Mul255(g, ras[1]); b = Mul255(b, ras[2]); }
+                else if (post == 2) { r = Mul255(r, state.tevFastC2[0]); g = Mul255(g, state.tevFastC2[1]); b = Mul255(b, state.tevFastC2[2]); }
+                out[0] = (uint8_t)r; out[1] = (uint8_t)g; out[2] = (uint8_t)b;
+                out[3] = EvalFastAlpha(state, ta, 0, ras[3]);
+                return;
+            }
+            case TEV_DUAL_TEX_MOD: {
+                const uint32_t c0px = sampleTex(state.tevFastTexS0), c1px = sampleTex(state.tevFastTexS1);
+                int32_t r = (int32_t)(c0px & 0xFFu), g = (int32_t)((c0px >> 8) & 0xFFu), b = (int32_t)((c0px >> 16) & 0xFFu);
+                const int32_t t0a = (int32_t)((c0px >> 24) & 0xFFu), t1a = (int32_t)((c1px >> 24) & 0xFFu);
+                const uint8_t s0Mode = state.tevFastFlags & 3;
+                if (s0Mode == 1) { r = Mul255(r, ras[0]); g = Mul255(g, ras[1]); b = Mul255(b, ras[2]); }
+                else if (s0Mode == 2) { r = Mul255(r, state.tevFastC0[0]); g = Mul255(g, state.tevFastC0[1]); b = Mul255(b, state.tevFastC0[2]); }
+                const bool s1TexA = (state.tevFastFlags & 16) != 0;
+                const int32_t f0 = s1TexA ? t1a : (int32_t)(c1px & 0xFFu);
+                const int32_t f1 = s1TexA ? t1a : (int32_t)((c1px >> 8) & 0xFFu);
+                const int32_t f2 = s1TexA ? t1a : (int32_t)((c1px >> 16) & 0xFFu);
+                const uint8_t s1Op = (state.tevFastFlags >> 2) & 3;
+                if (s1Op == 0) { r = Mul255(r, f0); g = Mul255(g, f1); b = Mul255(b, f2); }
+                else if (s1Op == 1) { r = Lerp255(r, state.tevFastC1[0], f0); g = Lerp255(g, state.tevFastC1[1], f1); b = Lerp255(b, state.tevFastC1[2], f2); }
+                else if (s1Op == 2) { r = Lerp255(state.tevFastC1[0], r, f0); g = Lerp255(state.tevFastC1[1], g, f1); b = Lerp255(state.tevFastC1[2], b, f2); }
+                else { r = std::min(r + f0, 255); g = std::min(g + f1, 255); b = std::min(b + f2, 255); }
+                out[0] = (uint8_t)r; out[1] = (uint8_t)g; out[2] = (uint8_t)b;
+                out[3] = (state.tevFastFlags & 32) ? EvalFastAlpha(state, t1a, t1a, ras[3]) : EvalFastAlpha(state, t0a, t1a, ras[3]);
+                return;
+            }
+            default:
+                EvaluateTEVGeneric(state, ras, std::forward<SampleFn>(sampleTex), out);
+                return;
+        }
+    }
+
+    static void EvaluateTEV(const QueuedState& state, const int32_t ras[4], const float u[8], const float v[8],
+                            uint8_t out[4]) {
+        EvaluateTEVImpl(state, ras, [&](uint8_t s) -> uint32_t {
+            const uint8_t tc = state.tevStages[s].texCoord & 7;
+            return SampleCachedTextureFast(*state.stageTex[s], state.textures[state.tevStages[s].texMap & 7], u[tc], v[tc]);
+        }, out);
+    }
+
+    static inline bool TestAlpha(uint8_t a, uint8_t ref, uint8_t comp) {
         switch (comp) {
             case 0: return false;
             case 1: return a < ref;
@@ -1412,91 +1736,477 @@ private:
         }
     }
 
-    void WritePixelEFB(uint32_t x, uint32_t y, float z, const uint8_t src[4]) {
-        if (x >= EFB_MAX_W || y >= EFB_MAX_H) return;
+    static inline bool AlphaPass(uint8_t a, const QueuedState& st) {
+        bool pass0 = TestAlpha(a, st.alphaRef0, st.alphaComp0);
+        bool pass1 = TestAlpha(a, st.alphaRef1, st.alphaComp1);
+        return (st.alphaLogic == 0) ? (pass0 && pass1) :
+               (st.alphaLogic == 1) ? (pass0 || pass1) :
+               (st.alphaLogic == 2) ? (pass0 != pass1) : (pass0 == pass1);
+    }
 
-        auto CmpA = [&](uint8_t comp, uint8_t ref) { return TestAlpha(src[3], ref, comp); };
-        bool pass0 = CmpA(alphaComp0, alphaRef0);
-        bool pass1 = CmpA(alphaComp1, alphaRef1);
-        bool aPass = (alphaLogic == 0) ? (pass0 && pass1) :
-                     (alphaLogic == 1) ? (pass0 || pass1) :
-                     (alphaLogic == 2) ? (pass0 != pass1) : (pass0 == pass1);
-        if (!aPass) return;
+    static inline bool ZPass24(uint32_t z24, uint32_t curZ24, uint8_t zFunc) {
+        switch (zFunc) {
+            case 0: return false;
+            case 1: return z24 < curZ24;
+            case 2: return z24 == curZ24;
+            case 3: return z24 <= curZ24;
+            case 4: return z24 > curZ24;
+            case 5: return z24 != curZ24;
+            case 6: return z24 >= curZ24;
+            default: return true;
+        }
+    }
+
+    static inline void BlendSrcAlphaInvSrcAlpha(uint32_t& dstSlot, const uint8_t src[4], bool alphaUpdate) {
+        const uint32_t a = src[3];
+        if (a == 0) {
+            if (alphaUpdate) dstSlot &= 0x00FFFFFFu;
+            return;
+        }
+        if (a == 255) {
+            const uint32_t rgb = (uint32_t)src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16);
+            dstSlot = alphaUpdate ? (rgb | 0xFF000000u) : ((dstSlot & 0xFF000000u) | rgb);
+            return;
+        }
+        const uint32_t dstPx = dstSlot;
+        const uint32_t ia = 255u - a;
+        const uint32_t srcRB = (uint32_t)src[0] | ((uint32_t)src[2] << 16);
+        const uint32_t outRB = Div255_RB(srcRB * a + (dstPx & 0x00FF00FFu) * ia);
+        const uint32_t outG  = Div255_1((uint32_t)src[1] * a + ((dstPx >> 8) & 0xFFu) * ia) << 8;
+        const uint32_t outA  = alphaUpdate ? (a << 24) : (dstPx & 0xFF000000u);
+        dstSlot = outRB | outG | outA;
+    }
+
+    inline void WriteColorEFB(size_t idx, const QueuedState& st, const uint8_t src[4]) {
+        if (!st.colorUpdate && !st.alphaUpdate) return;
+        if (!st.blendEnable) {
+            if (st.colorUpdate && st.alphaUpdate) { efbColor[idx] = PackRGBA(src); return; }
+            if (st.colorUpdate) {
+                efbColor[idx] = (efbColor[idx] & 0xFF000000u) | src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16);
+                return;
+            }
+        }
+        if (st.blendEnable && !st.blendSubtract && st.colorUpdate) {
+            const uint32_t a = src[3];
+            if (st.srcFactor == 4 && st.dstFactor == 5) { BlendSrcAlphaInvSrcAlpha(efbColor[idx], src, st.alphaUpdate); return; }
+            const uint32_t dstPx = efbColor[idx];
+            const uint32_t outA = st.alphaUpdate ? (a << 24) : (dstPx & 0xFF000000u);
+            if (st.srcFactor == 1 && st.dstFactor == 5) {
+                if (a == 255) { efbColor[idx] = (PackRGBA(src) & 0x00FFFFFFu) | outA; return; }
+                const uint32_t ia = 255u - a;
+                const uint32_t qRB = (a == 0) ? (dstPx & 0x00FF00FFu) : Div255_RB((dstPx & 0x00FF00FFu) * ia);
+                const uint32_t qG  = (a == 0) ? ((dstPx >> 8) & 0xFFu) : Div255_1(((dstPx >> 8) & 0xFFu) * ia);
+                efbColor[idx] = std::min<uint32_t>(src[0] + (qRB & 0xFFu), 255u) |
+                                (std::min<uint32_t>(src[1] + qG, 255u) << 8) |
+                                (std::min<uint32_t>(src[2] + (qRB >> 16), 255u) << 16) | outA;
+                return;
+            }
+            if (st.srcFactor == 4 && st.dstFactor == 1) {
+                if (a == 0) { if (st.alphaUpdate) efbColor[idx] = dstPx & 0x00FFFFFFu; return; }
+                const uint32_t qRB = Div255_RB(((uint32_t)src[0] | ((uint32_t)src[2] << 16)) * a);
+                const uint32_t qG  = Div255_1((uint32_t)src[1] * a);
+                efbColor[idx] = std::min<uint32_t>((qRB & 0xFFu) + (dstPx & 0xFFu), 255u) |
+                                (std::min<uint32_t>(qG + ((dstPx >> 8) & 0xFFu), 255u) << 8) |
+                                (std::min<uint32_t>((qRB >> 16) + ((dstPx >> 16) & 0xFFu), 255u) << 16) | outA;
+                return;
+            }
+            if (st.srcFactor == 0 && st.dstFactor == 5) {
+                if (a == 0) { if (st.alphaUpdate) efbColor[idx] = dstPx & 0x00FFFFFFu; return; }
+                if (a == 255) { efbColor[idx] = outA; return; }
+                const uint32_t ia = 255u - a;
+                efbColor[idx] = Div255_RB((dstPx & 0x00FF00FFu) * ia) | (Div255_1(((dstPx >> 8) & 0xFFu) * ia) << 8) | outA;
+                return;
+            }
+            if (st.srcFactor == 0 && st.dstFactor == 2) {
+                efbColor[idx] = Div255_1((dstPx & 0xFFu) * src[0]) | (Div255_1(((dstPx >> 8) & 0xFFu) * src[1]) << 8) |
+                                (Div255_1(((dstPx >> 16) & 0xFFu) * src[2]) << 16) | outA;
+                return;
+            }
+            if (st.srcFactor == 1 && st.dstFactor == 1) {
+                efbColor[idx] = std::min<uint32_t>(src[0] + (dstPx & 0xFFu), 255u) |
+                                (std::min<uint32_t>(src[1] + ((dstPx >> 8) & 0xFFu), 255u) << 8) |
+                                (std::min<uint32_t>(src[2] + ((dstPx >> 16) & 0xFFu), 255u) << 16) | outA;
+                return;
+            }
+        }
+        uint32_t dstPx = efbColor[idx];
+        uint8_t dst[4] = {(uint8_t)dstPx, (uint8_t)(dstPx >> 8), (uint8_t)(dstPx >> 16), (uint8_t)(dstPx >> 24)};
+        uint8_t out[4] = {src[0], src[1], src[2], src[3]};
+        if (st.blendEnable) {
+            auto Factor = [&](uint8_t f, bool isDst, uint8_t o[3]) {
+                const uint8_t* c = isDst ? src : dst;
+                if (f <= 1) o[0] = o[1] = o[2] = f ? 255 : 0;
+                else if (f == 2) { o[0] = c[0]; o[1] = c[1]; o[2] = c[2]; }
+                else if (f == 3) { o[0] = 255 - c[0]; o[1] = 255 - c[1]; o[2] = 255 - c[2]; }
+                else { o[0] = o[1] = o[2] = (f == 4) ? src[3] : (f == 5) ? (255 - src[3]) : (f == 6) ? dst[3] : (255 - dst[3]); }
+            };
+            uint8_t sf[3], df[3]; Factor(st.srcFactor, false, sf); Factor(st.dstFactor, true, df);
+            for (int k = 0; k < 3; ++k) {
+                int v = st.blendSubtract ? (src[k] * sf[k] - dst[k] * df[k]) : (src[k] * sf[k] + dst[k] * df[k]);
+                int q = (v >= 0) ? (int)(((uint64_t)(uint32_t)v * 0x80808081ULL) >> 39) : (v / 255);
+                out[k] = (uint8_t)std::clamp(q, 0, 255);
+            }
+        }
+        if (!st.colorUpdate) { out[0] = dst[0]; out[1] = dst[1]; out[2] = dst[2]; }
+        if (!st.alphaUpdate) { out[3] = dst[3]; }
+        efbColor[idx] = PackRGBA(out);
+    }
+
+    static inline int64_t FastRoundI64(double x) {
+        return (int64_t)(x + (x >= 0.0 ? 0.5 : -0.5));
+    }
+    static inline uint32_t FloatZToZ24(double z) {
+        if (!(z > 0.0)) return 0u;
+        if (z >= 16777215.0) return 0x00FFFFFFu;
+        return (uint32_t)(z + 0.5);
+    }
+
+    inline void WritePixelEFB(uint32_t x, uint32_t y, float z, const QueuedState& st, const uint8_t src[4]) {
+        if (x >= EFB_MAX_W || y >= EFB_MAX_H) return;
+        if (!st.alphaAlways && !AlphaPass(src[3], st)) return;
 
         size_t idx = (size_t)y * EFB_MAX_W + x;
-        if (zEnable) {
-            uint32_t z24 = (uint32_t)(std::clamp(z, 0.0f, 1.0f) * 16777215.0f + 0.5f);
-            uint32_t curZ24 = (uint32_t)(std::clamp(efbDepth[idx], 0.0f, 1.0f) * 16777215.0f + 0.5f);
-            bool zPass = true;
-            switch (zFunc) {
-                case 0: zPass = false; break;
-                case 1: zPass = z24 < curZ24; break;
-                case 2: zPass = z24 == curZ24; break;
-                case 3: zPass = z24 <= curZ24; break;
-                case 4: zPass = z24 > curZ24; break;
-                case 5: zPass = z24 != curZ24; break;
-                case 6: zPass = z24 >= curZ24; break;
-                default: zPass = true; break;
-            }
-            if (!zPass) return;
-            if (zUpdate) efbDepth[idx] = (float)z24 / 16777215.0f;
+        if (st.zEnable) {
+            uint32_t z24 = FloatZToZ24(z);
+            if (!ZPass24(z24, efbDepth24[idx], st.zFunc)) return;
+            if (st.zUpdate) efbDepth24[idx] = z24;
         }
+        WriteColorEFB(idx, st, src);
+    }
 
-        uint32_t dstPx = efbColor[idx];
-        uint8_t dst[4] = {
-            (uint8_t)(dstPx & 0xFF),
-            (uint8_t)((dstPx >> 8) & 0xFF),
-            (uint8_t)((dstPx >> 16) & 0xFF),
-            (uint8_t)((dstPx >> 24) & 0xFF)
-        };
+    static bool TryConstColor3(const QueuedState& st, uint8_t sel, uint8_t s, uint8_t out[3]) {
+        if (sel >= 2 && sel <= 7) {
+            const int32_t* r = st.tevReg[sel >> 1];
+            if (sel & 1) { if (!IsByte1(r[3])) return false; out[0] = out[1] = out[2] = (uint8_t)r[3]; return true; }
+            if (!IsByte3(r)) return false;
+            out[0] = (uint8_t)r[0]; out[1] = (uint8_t)r[1]; out[2] = (uint8_t)r[2]; return true;
+        }
+        if (sel == 12 || sel == 13 || sel == 15) { out[0] = out[1] = out[2] = (sel == 12 ? 255 : sel == 13 ? 128 : 0); return true; }
+        if (sel == 14 && (st.kcsel[s] <= 7 || st.kcsel[s] >= 12) && IsByte3(st.konstResolved[s])) {
+            out[0] = (uint8_t)st.konstResolved[s][0]; out[1] = (uint8_t)st.konstResolved[s][1]; out[2] = (uint8_t)st.konstResolved[s][2]; return true;
+        }
+        return false;
+    }
+    static bool TryConstAlpha1(const QueuedState& st, uint8_t sel, uint8_t s, uint8_t& out) {
+        if (sel >= 1 && sel <= 3 && IsByte1(st.tevReg[sel][3])) { out = (uint8_t)st.tevReg[sel][3]; return true; }
+        if (sel == 6 && (st.kasel[s] <= 7 || st.kasel[s] >= 12) && IsByte1(st.konstResolved[s][3])) { out = (uint8_t)st.konstResolved[s][3]; return true; }
+        if (sel == 7) { out = 0; return true; }
+        return false;
+    }
+    static inline bool IsPassOp(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t z, uint8_t sel, bool hasOne) {
+        return (a == z && b == z && d == sel) || (a == sel && b == z && c == z && d == z) ||
+               (hasOne && a == z && d == z && ((b == sel && c == 12) || (b == 12 && c == sel)));
+    }
+    static inline bool IsMulOp(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t z, uint8_t x, uint8_t y) {
+        return a == z && d == z && ((b == x && c == y) || (b == y && c == x));
+    }
+    static inline bool MatchMulConstC(const QueuedState& st, uint8_t s, uint8_t sel, uint8_t outC[3]) {
+        const auto& ts = st.tevStages[s];
+        return ts.colorInA == 15 && ts.colorInD == 15 &&
+               ((ts.colorInB == sel && TryConstColor3(st, ts.colorInC, s, outC)) ||
+                (ts.colorInC == sel && TryConstColor3(st, ts.colorInB, s, outC)));
+    }
+    static bool MatchAlphaSingle(const QueuedState& st, uint8_t s, bool hasTex, bool hasRas,
+                                 uint8_t& mode, uint8_t& c0a, uint8_t& c1a, bool allowLerp) {
+        const auto& ts = st.tevStages[s];
+        uint8_t a1, a2;
+        if (hasTex && IsPassOp(ts.alphaInA, ts.alphaInB, ts.alphaInC, ts.alphaInD, 7, 4, false)) { mode = ALPHA_TEX; return true; }
+        if (hasRas && IsPassOp(ts.alphaInA, ts.alphaInB, ts.alphaInC, ts.alphaInD, 7, 5, false)) { mode = ALPHA_RAS; return true; }
+        if ((ts.alphaInA == 7 && ts.alphaInB == 7 && TryConstAlpha1(st, ts.alphaInD, s, c0a)) ||
+            (ts.alphaInD == 7 && ts.alphaInB == 7 && ts.alphaInC == 7 && TryConstAlpha1(st, ts.alphaInA, s, c0a))) { mode = ALPHA_CONST; return true; }
+        if (ts.alphaInA == 7 && ts.alphaInD == 7 && TryConstAlpha1(st, ts.alphaInB, s, a1) && TryConstAlpha1(st, ts.alphaInC, s, a2)) {
+            c0a = (uint8_t)Mul255(a1, a2); mode = ALPHA_CONST; return true;
+        }
+        if (hasTex && hasRas && IsMulOp(ts.alphaInA, ts.alphaInB, ts.alphaInC, ts.alphaInD, 7, 4, 5)) { mode = ALPHA_TEX_MUL_RAS; return true; }
+        if (hasTex && ts.alphaInA == 7 && ts.alphaInD == 7 && ((ts.alphaInB == 4 && TryConstAlpha1(st, ts.alphaInC, s, c0a)) || (ts.alphaInC == 4 && TryConstAlpha1(st, ts.alphaInB, s, c0a)))) { mode = ALPHA_TEX_MUL_CONST; return true; }
+        if (hasRas && ts.alphaInA == 7 && ts.alphaInD == 7 && ((ts.alphaInB == 5 && TryConstAlpha1(st, ts.alphaInC, s, c0a)) || (ts.alphaInC == 5 && TryConstAlpha1(st, ts.alphaInB, s, c0a)))) { mode = ALPHA_RAS_MUL_CONST; return true; }
+        if (allowLerp && hasTex && ts.alphaInD == 7 && ts.alphaInC == 4 && TryConstAlpha1(st, ts.alphaInA, s, c0a) && TryConstAlpha1(st, ts.alphaInB, s, c1a)) { mode = ALPHA_LERP_TEXA; return true; }
+        return false;
+    }
 
-        uint8_t out[4] = {src[0], src[1], src[2], src[3]};
-        if (blendEnable) {
-            auto Factor = [&](uint8_t f, uint8_t outF[3]) {
-                switch (f) {
-                    case 0: outF[0] = outF[1] = outF[2] = 0; break;
-                    case 1: outF[0] = outF[1] = outF[2] = 255; break;
-                    case 2: outF[0] = dst[0]; outF[1] = dst[1]; outF[2] = dst[2]; break;
-                    case 3: outF[0] = 255 - dst[0]; outF[1] = 255 - dst[1]; outF[2] = 255 - dst[2]; break;
-                    case 4: outF[0] = outF[1] = outF[2] = src[3]; break;
-                    case 5: outF[0] = outF[1] = outF[2] = 255 - src[3]; break;
-                    case 6: outF[0] = outF[1] = outF[2] = dst[3]; break;
-                    default: outF[0] = outF[1] = outF[2] = 255 - dst[3]; break;
+    static void ClassifyTevFastMode(QueuedState& st, uint8_t nStages) {
+        st.tevFastMode = TEV_GENERIC; st.tevFastAlphaMode = ALPHA_TEX;
+        st.tevFastTexS0 = 0; st.tevFastTexS1 = 1; st.tevFastFlags = 0; st.tevFastSub = 0;
+        std::memset(st.tevFastC0, 0, 4); std::memset(st.tevFastC1, 0, 4); std::memset(st.tevFastC2, 0, 4);
+        if (nStages == 0) { for (int k = 0; k < 4; ++k) st.tevFastC0[k] = (uint8_t)std::clamp(st.tevReg[0][k], 0, 255); st.tevFastMode = TEV_CONST; return; }
+        if (!st.hasAnyTex && !st.needRas) { const int32_t zr[4] = {}; EvaluateTEVGeneric(st, zr, [](uint8_t) -> uint32_t { return 0xFFFFFFFFu; }, st.tevFastC0); st.tevFastMode = TEV_CONST; return; }
+        if (!st.identitySwaps) return;
+
+        auto PassC = [](const TEVStage& ts, uint8_t sel) { return IsPassOp(ts.colorInA, ts.colorInB, ts.colorInC, ts.colorInD, 15, sel, true); };
+        auto MulC = [](const TEVStage& ts, uint8_t a, uint8_t b) { return IsMulOp(ts.colorInA, ts.colorInB, ts.colorInC, ts.colorInD, 15, a, b); };
+        if (nStages == 1) {
+            const auto& s0 = st.tevStages[0];
+            const bool hasTex0 = st.stageInfo[0].readsTex, hasRas0 = (s0.rasChan != 7);
+            if (!IsStdStage(s0)) return;
+            if (hasRas0 && PassC(s0, 10) && IsPassOp(s0.alphaInA, s0.alphaInB, s0.alphaInC, s0.alphaInD, 7, 5, false)) { st.tevFastMode = TEV_PASS_RAS; return; }
+            if (!hasTex0) return;
+            if (PassC(s0, 8) && IsPassOp(s0.alphaInA, s0.alphaInB, s0.alphaInC, s0.alphaInD, 7, 4, false)) { st.tevFastMode = TEV_REPLACE_TEX; return; }
+            if (!MatchAlphaSingle(st, 0, true, hasRas0, st.tevFastAlphaMode, st.tevFastC0[3], st.tevFastC1[3], true)) return;
+            if (hasRas0 && MulC(s0, 8, 10)) { st.tevFastMode = TEV_TEX_MUL_RAS; return; }
+            if (MatchMulConstC(st, 0, 8, st.tevFastC0)) { st.tevFastMode = TEV_TEX_MUL_CONST; return; }
+            if (s0.colorInD == 15 && (s0.colorInC == 8 || s0.colorInC == 9) &&
+                TryConstColor3(st, s0.colorInA, 0, st.tevFastC0) && TryConstColor3(st, s0.colorInB, 0, st.tevFastC1)) {
+                st.tevFastMode = TEV_TEX_LERP_CONST; st.tevFastFlags = (s0.colorInC == 9) ? 1 : 0;
+            }
+            return;
+        }
+        if (nStages != 2) return;
+        const auto &s0 = st.tevStages[0], &s1 = st.tevStages[1];
+        if (!IsStdStage(s0) || !IsStdStage(s1)) return;
+        const bool hasTex0 = st.stageInfo[0].readsTex, hasTex1 = st.stageInfo[1].readsTex, hasRas0 = (s0.rasChan != 7), hasRas1 = (s1.rasChan != 7);
+        uint8_t a0Mode = 0, a1Mode = 0, a1c0 = 0, a1c1 = 0, cbA = 0;
+        if (!MatchAlphaSingle(st, 0, hasTex0, hasRas0, a0Mode, st.tevFastC0[3], st.tevFastC1[3], !hasTex1)) return;
+        bool useTex1Alpha = false;
+        if (IsPassOp(s1.alphaInA, s1.alphaInB, s1.alphaInC, s1.alphaInD, 7, 0, false)) { st.tevFastAlphaMode = a0Mode; }
+        else if (MatchAlphaSingle(st, 1, hasTex1, hasRas1, a1Mode, a1c0, a1c1, false)) {
+            st.tevFastAlphaMode = a1Mode;
+            if (a1Mode == ALPHA_CONST || a1Mode == ALPHA_TEX_MUL_CONST || a1Mode == ALPHA_RAS_MUL_CONST) st.tevFastC0[3] = a1c0;
+            useTex1Alpha = (a1Mode == ALPHA_TEX || a1Mode == ALPHA_TEX_MUL_RAS || a1Mode == ALPHA_TEX_MUL_CONST);
+        } else if (s1.alphaInA == 7 && s1.alphaInD == 7 &&
+                   ((s1.alphaInB == 0 && TryConstAlpha1(st, s1.alphaInC, 1, cbA)) || (s1.alphaInC == 0 && TryConstAlpha1(st, s1.alphaInB, 1, cbA)))) {
+            if (a0Mode == ALPHA_TEX) { st.tevFastAlphaMode = ALPHA_TEX_MUL_CONST; st.tevFastC0[3] = cbA; }
+            else if (a0Mode == ALPHA_RAS) { st.tevFastAlphaMode = ALPHA_RAS_MUL_CONST; st.tevFastC0[3] = cbA; }
+            else if (a0Mode == ALPHA_CONST) { st.tevFastAlphaMode = ALPHA_CONST; st.tevFastC0[3] = (uint8_t)Mul255(st.tevFastC0[3], cbA); }
+            else if (a0Mode == ALPHA_TEX_MUL_RAS) { st.tevFastAlphaMode = ALPHA_TEX_RAS_CONST; st.tevFastC0[3] = cbA; }
+            else if (a0Mode == ALPHA_TEX_MUL_CONST) { st.tevFastAlphaMode = ALPHA_TEX_CONST2; st.tevFastC1[3] = cbA; }
+            else if (a0Mode == ALPHA_RAS_MUL_CONST) { st.tevFastAlphaMode = ALPHA_RAS_CONST2; st.tevFastC1[3] = cbA; }
+            else if (a0Mode == ALPHA_LERP_TEXA) { st.tevFastAlphaMode = ALPHA_LERP_TEXA_CONST; st.tevFastC2[3] = cbA; }
+            else return;
+        } else if (hasRas1 && IsMulOp(s1.alphaInA, s1.alphaInB, s1.alphaInC, s1.alphaInD, 7, 0, 5)) {
+            if (a0Mode == ALPHA_TEX) st.tevFastAlphaMode = ALPHA_TEX_MUL_RAS;
+            else if (a0Mode == ALPHA_CONST) st.tevFastAlphaMode = ALPHA_RAS_MUL_CONST;
+            else if (a0Mode == ALPHA_TEX_MUL_CONST) st.tevFastAlphaMode = ALPHA_TEX_CONST_RAS;
+            else if (a0Mode == ALPHA_LERP_TEXA) st.tevFastAlphaMode = ALPHA_LERP_TEXA_RAS;
+            else return;
+        } else if (hasTex1 && IsMulOp(s1.alphaInA, s1.alphaInB, s1.alphaInC, s1.alphaInD, 7, 0, 4) && a0Mode <= ALPHA_RAS_MUL_CONST) {
+            st.tevFastAlphaMode = ALPHA_DUAL_TEX_MUL; st.tevFastSub = a0Mode;
+        } else return;
+
+        if (hasTex0 && !hasTex1) {
+            if (PassC(s0, 8)) {
+                if (PassC(s1, 0)) {
+                    if (st.tevFastAlphaMode == ALPHA_TEX) { st.tevFastMode = TEV_REPLACE_TEX; return; }
+                    st.tevFastC0[0] = st.tevFastC0[1] = st.tevFastC0[2] = 255; st.tevFastMode = TEV_TEX_MUL_CONST; return;
                 }
-            };
-            uint8_t sf[3], df[3];
-            Factor(srcFactor, sf);
-            Factor(dstFactor, df);
-            for (int k = 0; k < 3; ++k) {
-                int v = blendSubtract
-                    ? ((src[k] * sf[k] - dst[k] * df[k]) / 255)
-                    : ((src[k] * sf[k] + dst[k] * df[k]) / 255);
-                out[k] = (uint8_t)std::clamp(v, 0, 255);
+                if (hasRas1 && MulC(s1, 0, 10)) { st.tevFastMode = TEV_TEX_MUL_RAS; return; }
+                if (MatchMulConstC(st, 1, 0, st.tevFastC0)) { st.tevFastMode = TEV_TEX_MUL_CONST; return; }
+            } else if (hasRas0 && MulC(s0, 8, 10)) {
+                if (PassC(s1, 0)) { st.tevFastMode = TEV_TEX_MUL_RAS; return; }
+                if (MatchMulConstC(st, 1, 0, st.tevFastC0)) { st.tevFastMode = TEV_TEX_MUL_RAS_CONST; return; }
+            } else if (MatchMulConstC(st, 0, 8, st.tevFastC0)) {
+                if (PassC(s1, 0)) { st.tevFastMode = TEV_TEX_MUL_CONST; return; }
+                if (MatchMulConstC(st, 1, 0, st.tevFastC1)) { st.tevFastMode = TEV_TEX_MUL_CONST; st.tevFastFlags = 1; return; }
+                if (hasRas1 && MulC(s1, 0, 10)) { st.tevFastMode = TEV_TEX_MUL_RAS_CONST; st.tevFastFlags = 1; return; }
+            } else if (s0.colorInD == 15 && (s0.colorInC == 8 || s0.colorInC == 9) &&
+                       TryConstColor3(st, s0.colorInA, 0, st.tevFastC0) && TryConstColor3(st, s0.colorInB, 0, st.tevFastC1)) {
+                const uint8_t bf = (s0.colorInC == 9) ? 1 : 0;
+                if (PassC(s1, 0)) { st.tevFastMode = TEV_TEX_LERP_CONST; st.tevFastFlags = bf; return; }
+                if (hasRas1 && MulC(s1, 0, 10)) { st.tevFastMode = TEV_TEX_LERP_CONST; st.tevFastFlags = bf | 2; return; }
+                if (MatchMulConstC(st, 1, 0, st.tevFastC2)) { st.tevFastMode = TEV_TEX_LERP_CONST; st.tevFastFlags = bf | 4; return; }
+            }
+        } else if (hasTex0 && hasTex1) {
+            if (st.tevFastAlphaMode >= ALPHA_LERP_TEXA && st.tevFastAlphaMode <= ALPHA_LERP_TEXA_RAS) return;
+            uint8_t s0M = PassC(s0, 8) ? 0 : (hasRas0 && MulC(s0, 8, 10)) ? 1 : MatchMulConstC(st, 0, 8, st.tevFastC0) ? 2 : 255;
+            if (s0M == 255) return;
+            for (uint8_t t1 = 8; t1 <= 9; ++t1) {
+                uint8_t op = MulC(s1, 0, t1) ? 0 :
+                             (s1.colorInD == 15 && s1.colorInC == t1 && s1.colorInA == 0 && TryConstColor3(st, s1.colorInB, 1, st.tevFastC1)) ? 1 :
+                             (s1.colorInD == 15 && s1.colorInC == t1 && s1.colorInB == 0 && TryConstColor3(st, s1.colorInA, 1, st.tevFastC1)) ? 2 :
+                             (s1.colorInA == 15 && s1.colorInD == 0 && ((s1.colorInB == 12 && s1.colorInC == t1) || (s1.colorInC == 12 && s1.colorInB == t1))) ? 3 : 255;
+                if (op != 255) {
+                    st.tevFastMode = TEV_DUAL_TEX_MOD;
+                    st.tevFastFlags = s0M | (uint8_t)(op << 2) | (uint8_t)(t1 == 9 ? 16 : 0) | (uint8_t)(useTex1Alpha ? 32 : 0);
+                    return;
+                }
+            }
+        } else if (!hasTex0 && hasTex1) {
+            st.tevFastTexS0 = 1;
+            if (hasRas0 && PassC(s0, 10) && MulC(s1, 0, 8)) { st.tevFastMode = TEV_TEX_MUL_RAS; return; }
+            uint8_t ca[3], cb[3];
+            bool okC = (s0.colorInA == 15 && s0.colorInB == 15 && TryConstColor3(st, s0.colorInD, 0, st.tevFastC0)) ||
+                       (s0.colorInD == 15 && s0.colorInB == 15 && s0.colorInC == 15 && TryConstColor3(st, s0.colorInA, 0, st.tevFastC0));
+            if (!okC && s0.colorInA == 15 && s0.colorInD == 15 && TryConstColor3(st, s0.colorInB, 0, ca) && TryConstColor3(st, s0.colorInC, 0, cb)) {
+                for (int k = 0; k < 3; ++k) st.tevFastC0[k] = (uint8_t)Mul255(ca[k], cb[k]);
+                okC = true;
+            }
+            if (okC && MulC(s1, 0, 8)) st.tevFastMode = TEV_TEX_MUL_CONST;
+            else if (okC && PassC(s1, 8)) {
+                if (useTex1Alpha && st.tevFastAlphaMode == ALPHA_TEX) st.tevFastMode = TEV_REPLACE_TEX;
+                else { st.tevFastC0[0] = st.tevFastC0[1] = st.tevFastC0[2] = 255; st.tevFastMode = TEV_TEX_MUL_CONST; }
             }
         }
-        if (!colorUpdate) { out[0] = dst[0]; out[1] = dst[1]; out[2] = dst[2]; }
-        if (!alphaUpdate) { out[3] = dst[3]; }
-        efbColor[idx] = out[0] | (out[1] << 8) | (out[2] << 16) | ((uint32_t)out[3] << 24);
+    }
+
+    template <typename IsByteFn>
+    static inline uint8_t ClassifyOpTag(uint8_t inA, uint8_t inB, uint8_t inC, uint8_t inD,
+                                        uint8_t bias, uint8_t op, uint8_t scale, uint8_t clamp,
+                                        uint8_t zSel, IsByteFn&& isByte) {
+        if (bias != 0 || op != 0 || scale != 0 || clamp != 1) return TEVOP_GENERIC;
+        if (inA == zSel && ((inB == zSel && inD == zSel) || (inC == zSel && inD == zSel))) return TEVOP_ZERO;
+        if (inA == zSel && inB == zSel && isByte(inD)) return TEVOP_COPY_D;
+        if (inA == zSel && inD == zSel && isByte(inB) && isByte(inC)) return TEVOP_MUL_BC;
+        if (inD == zSel && isByte(inA) && isByte(inB) && isByte(inC)) return TEVOP_LERP;
+        return TEVOP_FULL_CLAMP;
+    }
+
+    void BuildQueuedState(QueuedState& st, const CachedTexture* const* preTex = nullptr) {
+        st.scissorX0 = scissorX0; st.scissorY0 = scissorY0; st.scissorX1 = scissorX1; st.scissorY1 = scissorY1;
+        st.activeTevStages = activeTevStages; st.numTexGens = numTexGens;
+        st.zEnable = zEnable; st.zUpdate = zUpdate; st.zFunc = zFunc;
+        st.blendEnable = blendEnable; st.colorUpdate = colorUpdate; st.alphaUpdate = alphaUpdate;
+        st.srcFactor = srcFactor; st.dstFactor = dstFactor; st.blendSubtract = blendSubtract;
+        st.alphaComp0 = alphaComp0; st.alphaComp1 = alphaComp1; st.alphaLogic = alphaLogic;
+        st.alphaRef0 = alphaRef0; st.alphaRef1 = alphaRef1;
+        bool c0A = (alphaComp0 == 7), c1A = (alphaComp1 == 7), c0N = (alphaComp0 == 0), c1N = (alphaComp1 == 0);
+        st.alphaAlways = (alphaLogic == 0) ? (c0A && c1A) : (alphaLogic == 1) ? (c0A || c1A) :
+                         (alphaLogic == 2) ? ((c0A && c1N) || (c0N && c1A)) : ((c0A && c1A) || (c0N && c1N));
+        st.peFastKind = (st.alphaAlways && !st.zEnable && !st.blendEnable && st.colorUpdate && st.alphaUpdate) ? PE_NOZ_OPAQUE :
+                        (st.alphaAlways && !st.zEnable && st.blendEnable && !st.blendSubtract && st.colorUpdate && st.srcFactor == 4 && st.dstFactor == 5) ? PE_NOZ_BLEND45 :
+                        (st.alphaAlways && st.zEnable && st.zUpdate && st.zFunc == 3 && !st.blendEnable && st.colorUpdate && st.alphaUpdate) ? PE_Z_LEQUAL_OPAQUE : PE_GENERIC;
+
+        std::memcpy(st.tevStages, tevStages, sizeof(tevStages)); std::memcpy(st.tevReg, tevReg, sizeof(tevReg));
+        std::memcpy(st.tevKonst, tevKonst, sizeof(tevKonst)); std::memcpy(st.kSelRaw, kSelRaw, sizeof(kSelRaw));
+        std::memcpy(st.swapTable, swapTable, sizeof(swapTable)); std::memcpy(st.textures, textures, sizeof(textures));
+
+        const uint8_t nStages = std::min<uint8_t>(activeTevStages, 16);
+        auto IsIdSwap = [&](uint8_t i) { const uint8_t* w = swapTable[i & 3]; return w[0] == 0 && w[1] == 1 && w[2] == 2 && w[3] == 3; };
+        st.identitySwaps = true;
+        for (uint8_t s = 0; s < nStages; ++s) {
+            if ((tevStages[s].texEnable && !IsIdSwap(tevStages[s].tswap)) ||
+                (tevStages[s].rasChan != 7 && !IsIdSwap(tevStages[s].rswap))) { st.identitySwaps = false; break; }
+        }
+        st.hasAnyTex = st.needRas = st.usesRegs123 = false;
+        st.usedTcMask = st.singleTexCoord = st.texStageCount = 0;
+        st.singleTexPtr = nullptr; st.singleTexWrapS = st.singleTexWrapT = 0;
+        bool singleTexOk = true, regByteC[4], regByteA[4];
+        for (int r = 0; r < 4; ++r) { regByteC[r] = IsByte3(tevReg[r]); regByteA[r] = IsByte1(tevReg[r][3]); }
+
+        for (uint8_t s = 0; s < 16; ++s) {
+            uint32_t kraw = kSelRaw[s >> 1];
+            st.kcsel[s] = (s & 1) ? ((kraw >> 14) & 0x1F) : ((kraw >> 4) & 0x1F);
+            st.kasel[s] = (s & 1) ? ((kraw >> 19) & 0x1F) : ((kraw >> 9) & 0x1F);
+            st.konstResolved[s][0] = GetKonstComp(st, st.kcsel[s], 0); st.konstResolved[s][1] = GetKonstComp(st, st.kcsel[s], 1);
+            st.konstResolved[s][2] = GetKonstComp(st, st.kcsel[s], 2); st.konstResolved[s][3] = GetKonstComp(st, st.kasel[s], 3);
+            st.stageTex[s] = (s < nStages && tevStages[s].texEnable)
+                ? (preTex ? preTex[s] : &GetDecodedTexture(tevStages[s].texMap)) : nullptr;
+            if (s >= nStages) { st.stageInfo[s] = {}; continue; }
+
+            const auto& ts = tevStages[s];
+            auto& info = st.stageInfo[s];
+            const bool cNoC = (ts.colorInA == 15 && ts.colorInB == 15 && ts.colorBias != 3);
+            const bool aNoC = (ts.alphaInA == 7 && ts.alphaInB == 7 && ts.alphaBias != 3);
+            auto UsesC = [&](uint8_t x) { return ts.colorInA == x || ts.colorInB == x || (!cNoC && ts.colorInC == x) || ts.colorInD == x; };
+            auto UsesA = [&](uint8_t x) { return ts.alphaInA == x || ts.alphaInB == x || (!aNoC && ts.alphaInC == x) || ts.alphaInD == x; };
+            info.readsTex = (st.stageTex[s] != nullptr) && (UsesC(8) || UsesC(9) || UsesA(4));
+            info.readsRas = (ts.rasChan != 7) && (UsesC(10) || UsesC(11) || UsesA(5));
+            if (info.readsRas) st.needRas = true;
+            if ((ts.colorRegId & 3) || (ts.alphaRegId & 3) ||
+                (ts.colorInA >= 2 && ts.colorInA <= 7) || (ts.colorInB >= 2 && ts.colorInB <= 7) ||
+                (ts.colorInC >= 2 && ts.colorInC <= 7) || (ts.colorInD >= 2 && ts.colorInD <= 7) ||
+                (ts.alphaInA >= 1 && ts.alphaInA <= 3) || (ts.alphaInB >= 1 && ts.alphaInB <= 3) ||
+                (ts.alphaInC >= 1 && ts.alphaInC <= 3) || (ts.alphaInD >= 1 && ts.alphaInD <= 3)) st.usesRegs123 = true;
+
+            info.cOpTag = ClassifyOpTag(ts.colorInA, ts.colorInB, ts.colorInC, ts.colorInD, ts.colorBias, ts.colorOp, ts.colorScale, ts.colorClamp, 15, [&](uint8_t sel) {
+                if (sel == 0) return regByteC[0]; if (sel == 1) return regByteA[0];
+                if (sel >= 2 && sel <= 7) return (sel & 1) ? regByteA[sel >> 1] : regByteC[sel >> 1];
+                if (sel == 10) return ts.rasChan != 7 || regByteC[0]; if (sel == 11) return ts.rasChan != 7 || regByteA[0];
+                return sel != 14 || ((st.kcsel[s] <= 7 || st.kcsel[s] >= 12) && IsByte3(st.konstResolved[s]));
+            });
+            info.aOpTag = ClassifyOpTag(ts.alphaInA, ts.alphaInB, ts.alphaInC, ts.alphaInD, ts.alphaBias, ts.alphaOp, ts.alphaScale, ts.alphaClamp, 7, [&](uint8_t sel) {
+                if (sel <= 3) return regByteA[sel];
+                if (sel == 5) return ts.rasChan != 7 || regByteA[0];
+                return sel != 6 || ((st.kasel[s] <= 7 || st.kasel[s] >= 12) && IsByte1(st.konstResolved[s][3]));
+            });
+            regByteC[ts.colorRegId & 3] = (ts.colorClamp == 1); regByteA[ts.alphaRegId & 3] = (ts.alphaClamp == 1);
+            if (info.readsTex) {
+                st.hasAnyTex = true; st.texStageIdx[st.texStageCount++] = s;
+                const uint8_t tc = ts.texCoord & 7; st.usedTcMask |= (uint8_t)(1u << tc);
+                const auto& tx = textures[ts.texMap & 7];
+                if (!st.singleTexPtr) { st.singleTexPtr = st.stageTex[s]; st.singleTexCoord = tc; st.singleTexWrapS = tx.wrapS; st.singleTexWrapT = tx.wrapT; }
+                else if (st.singleTexPtr != st.stageTex[s] || st.singleTexCoord != tc || st.singleTexWrapS != tx.wrapS || st.singleTexWrapT != tx.wrapT) singleTexOk = false;
+            }
+        }
+        if (!singleTexOk || !st.hasAnyTex) st.singleTexPtr = nullptr;
+        ClassifyTevFastMode(st, nStages);
+        if (pendingStates.size() <= 4096) {
+            static std::atomic<uint32_t> s_peLogCnt{0}, s_tevLogCnt{0};
+            static uint64_t s_seenPe[32]{};
+            static uint64_t s_seenTev[32]{};
+            if (onDebugLog && st.peFastKind == PE_GENERIC && s_peLogCnt.load(std::memory_order_relaxed) < 12) {
+                uint64_t pk = (uint64_t)st.zEnable | ((uint64_t)st.zFunc << 1) | ((uint64_t)st.zUpdate << 4) |
+                              ((uint64_t)st.blendEnable << 5) | ((uint64_t)st.srcFactor << 6) | ((uint64_t)st.dstFactor << 9) |
+                              ((uint64_t)st.blendSubtract << 12) | ((uint64_t)st.colorUpdate << 13) | ((uint64_t)st.alphaUpdate << 14) |
+                              ((uint64_t)st.alphaAlways << 15) | ((uint64_t)st.alphaComp0 << 16) | ((uint64_t)st.alphaRef0 << 20) |
+                              ((uint64_t)st.alphaComp1 << 28) | ((uint64_t)st.alphaRef1 << 32) | ((uint64_t)st.alphaLogic << 40);
+                uint32_t c = s_peLogCnt.load(std::memory_order_relaxed);
+                bool found = false;
+                for (uint32_t i = 0; i < c; ++i) if (s_seenPe[i] == pk) { found = true; break; }
+                if (!found && c < 12) {
+                    uint32_t slot = s_peLogCnt.fetch_add(1);
+                    if (slot < 12) {
+                        s_seenPe[slot] = pk;
+                        char lb[256];
+                        std::snprintf(lb, sizeof(lb), "[PE-GEN #%u] zEn=%d zF=%u zUp=%d bld=%d src=%u dst=%u sub=%d colU=%d alpU=%d alpAlw=%d a0=(%u,%u) a1=(%u,%u) op=%u",
+                            slot, st.zEnable, st.zFunc, st.zUpdate, st.blendEnable, st.srcFactor, st.dstFactor, st.blendSubtract,
+                            st.colorUpdate, st.alphaUpdate, st.alphaAlways, st.alphaComp0, st.alphaRef0, st.alphaComp1, st.alphaRef1, st.alphaLogic);
+                        onDebugLog(lb);
+                    }
+                }
+            }
+            if (onDebugLog && st.tevFastMode == TEV_GENERIC && s_tevLogCnt.load(std::memory_order_relaxed) < 12) {
+                uint64_t tk = nStages | ((uint64_t)st.identitySwaps << 5);
+                for (uint8_t s = 0; s < std::min<uint8_t>(nStages, 4); ++s) {
+                    const auto& ts = st.tevStages[s];
+                    tk ^= ((uint64_t)ts.colorInA | ((uint64_t)ts.colorInB << 4) | ((uint64_t)ts.colorInC << 8) | ((uint64_t)ts.colorInD << 12) |
+                           ((uint64_t)ts.alphaInA << 16) | ((uint64_t)ts.alphaInB << 19) | ((uint64_t)ts.alphaInC << 22) | ((uint64_t)ts.alphaInD << 25) |
+                           ((uint64_t)ts.texEnable << 28) | ((uint64_t)ts.rasChan << 29)) * (0x9E3779B97F4A7C15ULL + s);
+                }
+                uint32_t c = s_tevLogCnt.load(std::memory_order_relaxed);
+                bool found = false;
+                for (uint32_t i = 0; i < c; ++i) if (s_seenTev[i] == tk) { found = true; break; }
+                if (!found && c < 12) {
+                    uint32_t slot = s_tevLogCnt.fetch_add(1);
+                    if (slot < 12) {
+                        s_seenTev[slot] = tk;
+                        char lb[512];
+                        std::snprintf(lb, sizeof(lb), "[TEV-GEN #%u] n=%u idSw=%d s0:tx=%d ras=%u C=(%u,%u,%u,%u b%u o%u s%u c%u r%u) A=(%u,%u,%u,%u b%u o%u s%u c%u r%u) kc=%u ka=%u",
+                            slot, nStages, st.identitySwaps, st.tevStages[0].texEnable, st.tevStages[0].rasChan,
+                            st.tevStages[0].colorInA, st.tevStages[0].colorInB, st.tevStages[0].colorInC, st.tevStages[0].colorInD,
+                            st.tevStages[0].colorBias, st.tevStages[0].colorOp, st.tevStages[0].colorScale, st.tevStages[0].colorClamp, st.tevStages[0].colorRegId,
+                            st.tevStages[0].alphaInA, st.tevStages[0].alphaInB, st.tevStages[0].alphaInC, st.tevStages[0].alphaInD,
+                            st.tevStages[0].alphaBias, st.tevStages[0].alphaOp, st.tevStages[0].alphaScale, st.tevStages[0].alphaClamp, st.tevStages[0].alphaRegId,
+                            st.kcsel[0], st.kasel[0]);
+                        onDebugLog(lb);
+                        if (nStages >= 2) {
+                            std::snprintf(lb, sizeof(lb), "  [TEV-GEN #%u s1] tx=%d ras=%u C=(%u,%u,%u,%u b%u o%u s%u c%u r%u) A=(%u,%u,%u,%u b%u o%u s%u c%u r%u) kc=%u ka=%u",
+                                slot, st.tevStages[1].texEnable, st.tevStages[1].rasChan,
+                                st.tevStages[1].colorInA, st.tevStages[1].colorInB, st.tevStages[1].colorInC, st.tevStages[1].colorInD,
+                                st.tevStages[1].colorBias, st.tevStages[1].colorOp, st.tevStages[1].colorScale, st.tevStages[1].colorClamp, st.tevStages[1].colorRegId,
+                                st.tevStages[1].alphaInA, st.tevStages[1].alphaInB, st.tevStages[1].alphaInC, st.tevStages[1].alphaInD,
+                                st.tevStages[1].alphaBias, st.tevStages[1].alphaOp, st.tevStages[1].alphaScale, st.tevStages[1].alphaClamp, st.tevStages[1].alphaRegId,
+                                st.kcsel[1], st.kasel[1]);
+                            onDebugLog(lb);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     void RasterizeLine(const RasterVertex& a, const RasterVertex& b) {
         if (!std::isfinite(a.sx) || !std::isfinite(a.sy) || !std::isfinite(b.sx) || !std::isfinite(b.sy)) return;
+        if (!pendingTris.empty()) FlushRasterBatch();
+        QueuedState st;
+        BuildQueuedState(st);
         int x0 = (int)std::lround(a.sx), y0 = (int)std::lround(a.sy);
         int x1 = (int)std::lround(b.sx), y1 = (int)std::lround(b.sy);
         int steps = std::min(2048, std::max(std::abs(x1 - x0), std::abs(y1 - y0)));
-        int32_t ras[4] = {
-            (int32_t)(a.r * 255.0f), (int32_t)(a.g * 255.0f),
-            (int32_t)(a.b * 255.0f), (int32_t)(a.a * 255.0f)
-        };
-        const CachedTexture* stageTex[16] = {};
-        for (uint8_t s = 0; s < activeTevStages && s < 16; ++s) {
-            if (tevStages[s].texEnable) stageTex[s] = &GetDecodedTexture(tevStages[s].texMap);
-        }
+        int32_t ras[4] = {(int32_t)a.c[0], (int32_t)a.c[1], (int32_t)a.c[2], (int32_t)a.c[3]};
         uint8_t px[4];
-        EvaluateTEV(ras, a.u, a.v, stageTex, px);
+        EvaluateTEV(st, ras, a.u, a.v, px);
         if (steps == 0) {
-            if (x0 >= scissorX0 && x0 <= scissorX1 && y0 >= scissorY0 && y0 <= scissorY1) {
-                WritePixelEFB((uint32_t)x0, (uint32_t)y0, a.sz, px);
+            if (x0 >= st.scissorX0 && x0 <= st.scissorX1 && y0 >= st.scissorY0 && y0 <= st.scissorY1) {
+                WritePixelEFB((uint32_t)x0, (uint32_t)y0, a.sz, st, px);
             }
             return;
         }
@@ -1504,13 +2214,14 @@ private:
             float t = (float)s / (float)steps;
             int x = (int)std::lround(a.sx + (b.sx - a.sx) * t);
             int y = (int)std::lround(a.sy + (b.sy - a.sy) * t);
-            if (x >= scissorX0 && x <= scissorX1 && y >= scissorY0 && y <= scissorY1) {
-                WritePixelEFB((uint32_t)x, (uint32_t)y, a.sz, px);
+            if (x >= st.scissorX0 && x <= st.scissorX1 && y >= st.scissorY0 && y <= st.scissorY1) {
+                WritePixelEFB((uint32_t)x, (uint32_t)y, a.sz, st, px);
             }
         }
     }
 
-    void RasterizeTriangle(const RasterVertex& v0, const RasterVertex& v1, const RasterVertex& v2) {
+    void QueueTriangle(const RasterVertex& v0, const RasterVertex& v1, const RasterVertex& v2) {
+        g_Prof.triCount++;
         if (!std::isfinite(v0.sx) || !std::isfinite(v0.sy) ||
             !std::isfinite(v1.sx) || !std::isfinite(v1.sy) ||
             !std::isfinite(v2.sx) || !std::isfinite(v2.sy)) return;
@@ -1520,61 +2231,561 @@ private:
         if (cullMode == 1 && area < 0.0f) return;
         if (cullMode == 2 && area > 0.0f) return;
 
-        int32_t minX = (std::max<int32_t>)({0, scissorX0, (int32_t)std::floor((std::min)({v0.sx, v1.sx, v2.sx}))});
-        int32_t maxX = (std::min<int32_t>)({(int32_t)EFB_MAX_W - 1, scissorX1, (int32_t)std::ceil((std::max)({v0.sx, v1.sx, v2.sx}))});
-        int32_t minY = (std::max<int32_t>)({0, scissorY0, (int32_t)std::floor((std::min)({v0.sy, v1.sy, v2.sy}))});
-        int32_t maxY = (std::min<int32_t>)({(int32_t)EFB_MAX_H - 1, scissorY1, (int32_t)std::ceil((std::max)({v0.sy, v1.sy, v2.sy}))});
+        const float loX = std::ceil((std::min)({v0.sx, v1.sx, v2.sx}) - 0.501f);
+        const float hiX = std::floor((std::max)({v0.sx, v1.sx, v2.sx}) - 0.499f);
+        const float loY = std::ceil((std::min)({v0.sy, v1.sy, v2.sy}) - 0.501f);
+        const float hiY = std::floor((std::max)({v0.sy, v1.sy, v2.sy}) - 0.499f);
+        const int32_t cMinX = (std::max<int32_t>)(0, scissorX0);
+        const int32_t cMaxX = (std::min<int32_t>)((int32_t)EFB_MAX_W - 1, scissorX1);
+        const int32_t cMinY = (std::max<int32_t>)(0, scissorY0);
+        const int32_t cMaxY = (std::min<int32_t>)((int32_t)EFB_MAX_H - 1, scissorY1);
+        if (hiX < (float)cMinX || loX > (float)cMaxX || hiY < (float)cMinY || loY > (float)cMaxY) return;
+        const int32_t minX = (loX > (float)cMinX) ? (int32_t)loX : cMinX;
+        const int32_t maxX = (hiX < (float)cMaxX) ? (int32_t)hiX : cMaxX;
+        const int32_t minY = (loY > (float)cMinY) ? (int32_t)loY : cMinY;
+        const int32_t maxY = (hiY < (float)cMaxY) ? (int32_t)hiY : cMaxY;
         if (minX > maxX || minY > maxY) return;
 
-        const CachedTexture* stageTex[16] = {};
-        for (uint8_t s = 0; s < activeTevStages && s < 16; ++s) {
-            if (tevStages[s].texEnable) stageTex[s] = &GetDecodedTexture(tevStages[s].texMap);
+        if (stateDirty || pendingStates.empty()) {
+            const CachedTexture* preTex[16] = {};
+            const uint8_t nS = std::min<uint8_t>(activeTevStages, 16);
+            for (uint8_t s = 0; s < nS; ++s) {
+                if (tevStages[s].texEnable) preTex[s] = &GetDecodedTexture(tevStages[s].texMap);
+            }
+            pendingStates.emplace_back();
+            BuildQueuedState(pendingStates.back(), preTex);
+            stateDirty = false;
         }
 
-        double invAbsArea = 1.0 / std::abs((double)area);
-        float sign = (area > 0.0f) ? 1.0f : -1.0f;
+        QueuedTri t;
+        t.v0 = v0; t.v1 = v1; t.v2 = v2;
+        t.stateIdx = (uint32_t)(pendingStates.size() - 1);
+        t.minX = minX; t.maxX = maxX; t.minY = minY; t.maxY = maxY;
+        t.area = area;
+        t.invArea = 1.0 / std::abs((double)area);
+        t.sign = (area > 0.0f) ? 1.0f : -1.0f;
+        const float iwMin = (std::min)({v0.invW, v1.invW, v2.invW});
+        const float iwMax = (std::max)({v0.invW, v1.invW, v2.invW});
+        const bool sameNonZeroSign = (iwMin > 0.0f) || (iwMax < 0.0f);
+        const float minAbsIW = (iwMin > 0.0f) ? iwMin : -iwMax;
+        t.affine = sameNonZeroSign && ((iwMax - iwMin) <= (std::max)(1e-6f, 0.002f * minAbsIW));
+        t.flatZ = (v0.sz == v1.sz && v1.sz == v2.sz);
+        if (t.flatZ) t.flatZ24 = FloatZToZ24(v0.sz);
+        t.flatColor = (std::memcmp(v0.c, v1.c, 4) == 0 && std::memcmp(v1.c, v2.c, 4) == 0);
+        if (!t.affine) ++batchPerspTris;
+        if (pendingStates[t.stateIdx].activeTevStages > 1) ++batchSlowTevTris;
+        pendingTris.push_back(t);
+        uint64_t triBbox = (uint64_t)(maxX - minX + 1) * (uint64_t)(maxY - minY + 1);
+        totalBboxPx += triBbox;
+        const auto& qs = pendingStates[t.stateIdx];
+        ++g_Prof.peTriCnt[qs.peFastKind & 3u];
+        g_Prof.peBboxPx[qs.peFastKind & 3u] += triBbox;
+        if (qs.tevFastMode == TEV_GENERIC) { ++g_Prof.tevGenTri; g_Prof.tevGenBbox += triBbox; }
+        if (minY < batchMinY) batchMinY = minY;
+        if (maxY > batchMaxY) batchMaxY = maxY;
+    }
 
-        for (int32_t y = minY; y <= maxY; ++y) {
-            float py = y + 0.5f;
-            for (int32_t x = minX; x <= maxX; ++x) {
-                float px = x + 0.5f;
-                float w0 = ((v2.sx - v1.sx) * (py - v1.sy) - (v2.sy - v1.sy) * (px - v1.sx)) * sign;
-                float w1 = ((v0.sx - v2.sx) * (py - v2.sy) - (v0.sy - v2.sy) * (px - v2.sx)) * sign;
-                float w2 = ((v1.sx - v0.sx) * (py - v0.sy) - (v1.sy - v0.sy) * (px - v0.sx)) * sign;
-                if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
-
-                double b0d = (double)w0 * invAbsArea;
-                double b1d = (double)w1 * invAbsArea;
-                double b2d = std::max(0.0, 1.0 - b0d - b1d);
-                float b0 = (float)b0d;
-                float b1 = (float)b1d;
-                float b2 = (float)b2d;
-
-                float iw0 = b0 * v0.invW, iw1 = b1 * v1.invW, iw2 = b2 * v2.invW;
-                float iwSum = iw0 + iw1 + iw2;
-                float w = (std::abs(iwSum) > 1e-8f) ? (1.0f / iwSum) : 1.0f;
-                float p0 = iw0 * w, p1 = iw1 * w, p2 = iw2 * w;
-
-                float z = std::clamp((float)(b0d * (double)v0.sz + b1d * (double)v1.sz + b2d * (double)v2.sz), 0.0f, 1.0f);
-                int32_t ras[4] = {
-                    (int32_t)std::clamp((p0 * v0.r + p1 * v1.r + p2 * v2.r) * 255.0f, 0.0f, 255.0f),
-                    (int32_t)std::clamp((p0 * v0.g + p1 * v1.g + p2 * v2.g) * 255.0f, 0.0f, 255.0f),
-                    (int32_t)std::clamp((p0 * v0.b + p1 * v1.b + p2 * v2.b) * 255.0f, 0.0f, 255.0f),
-                    (int32_t)std::clamp((p0 * v0.a + p1 * v1.a + p2 * v2.a) * 255.0f, 0.0f, 255.0f)
-                };
-                float iu[8], iv[8];
-                for (uint8_t t = 0; t < numTexGens && t < 8; ++t) {
-                    iu[t] = p0 * v0.u[t] + p1 * v1.u[t] + p2 * v2.u[t];
-                    iv[t] = p0 * v0.v[t] + p1 * v1.v[t] + p2 * v2.v[t];
+    template <typename EvalFn, typename StepFn>
+    inline void RunScanlinePE(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
+                              bool flatZ, uint32_t flatZ24, const QueuedState& st,
+                              EvalFn&& evalTev, StepFn&& stepAll) {
+        if (st.peFastKind == PE_NOZ_OPAQUE) {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx) { uint8_t px[4]; evalTev(px); efbColor[idx] = PackRGBA(px); stepAll(); }
+        } else if (st.peFastKind == PE_NOZ_BLEND45) {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx) { uint8_t px[4]; evalTev(px); BlendSrcAlphaInvSrcAlpha(efbColor[idx], px, st.alphaUpdate); stepAll(); }
+        } else if (st.peFastKind == PE_Z_LEQUAL_OPAQUE) {
+            if (flatZ) {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx) {
+                    if (flatZ24 <= efbDepth24[idx]) { uint8_t px[4]; evalTev(px); efbDepth24[idx] = flatZ24; efbColor[idx] = PackRGBA(px); }
+                    stepAll();
                 }
-                uint8_t outPx[4];
-                EvaluateTEV(ras, iu, iv, stageTex, outPx);
-                WritePixelEFB((uint32_t)x, (uint32_t)y, z, outPx);
+            } else {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
+                    const uint32_t z24 = FloatZToZ24(z);
+                    if (z24 <= efbDepth24[idx]) { uint8_t px[4]; evalTev(px); efbDepth24[idx] = z24; efbColor[idx] = PackRGBA(px); }
+                    stepAll();
+                }
+            }
+        } else {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
+                uint32_t z24 = 0;
+                if (st.zEnable) {
+                    z24 = flatZ ? flatZ24 : FloatZToZ24(z);
+                    if (!ZPass24(z24, efbDepth24[idx], st.zFunc)) { stepAll(); continue; }
+                }
+                uint8_t px[4]; evalTev(px);
+                if (st.alphaAlways || AlphaPass(px[3], st)) { if (st.zEnable && st.zUpdate) efbDepth24[idx] = z24; WriteColorEFB(idx, st, px); }
+                stepAll();
             }
         }
     }
 
+    template <typename SampleTexFn, typename StepFn>
+    inline void RunTexReplacePE(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
+                                bool flatZ, uint32_t flatZ24, const QueuedState& st,
+                                SampleTexFn&& sampleTex0, StepFn&& stepAll) {
+        if (st.peFastKind == PE_NOZ_OPAQUE) {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx) { efbColor[idx] = sampleTex0(); stepAll(); }
+        } else if (flatZ) {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx) {
+                if (flatZ24 <= efbDepth24[idx]) { efbDepth24[idx] = flatZ24; efbColor[idx] = sampleTex0(); }
+                stepAll();
+            }
+        } else {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
+                const uint32_t z24 = FloatZToZ24(z);
+                if (z24 <= efbDepth24[idx]) { efbDepth24[idx] = z24; efbColor[idx] = sampleTex0(); }
+                stepAll();
+            }
+        }
+    }
+
+    void RasterizeTriSlice(const QueuedTri& tri, const QueuedState& st, int32_t y0Band, int32_t y1Band, uint64_t& localPx) {
+        const int32_t yStart = std::max(tri.minY, y0Band), yEnd = std::min(tri.maxY, y1Band - 1);
+        if (yStart > yEnd) return;
+        const RasterVertex &v0 = tri.v0, &v1 = tri.v1, &v2 = tri.v2;
+        const double sign = (double)tri.sign;
+        const double dx0 = (double)v2.sx - (double)v1.sx, dy0 = (double)v2.sy - (double)v1.sy;
+        const double dx1 = (double)v0.sx - (double)v2.sx, dy1 = (double)v0.sy - (double)v2.sy;
+        const double dx2 = (double)v1.sx - (double)v0.sx, dy2 = (double)v1.sy - (double)v0.sy;
+        const double A0 = -dy0 * sign, A1 = -dy1 * sign, A2 = -dy2 * sign;
+        const double db0D = A0 * tri.invArea, db1D = A1 * tri.invArea;
+        const float dw0 = (float)A0, dw1 = (float)A1, invAreaF = (float)tri.invArea, db0 = (float)db0D, db1 = (float)db1D;
+        const double dz = (st.zEnable && !tri.flatZ) ? (db0D * ((double)v0.sz - (double)v2.sz) + db1D * ((double)v1.sz - (double)v2.sz)) : 0.0;
+        const float r0 = (float)v0.c[0], r1 = (float)v1.c[0], r2 = (float)v2.c[0];
+        const float g0 = (float)v0.c[1], g1 = (float)v1.c[1], g2 = (float)v2.c[1];
+        const float b0c = (float)v0.c[2], b1c = (float)v1.c[2], b2c = (float)v2.c[2];
+        const float a0 = (float)v0.c[3], a1 = (float)v1.c[3], a2 = (float)v2.c[3];
+        const int32_t flatRas[4] = {(int32_t)v0.c[0], (int32_t)v0.c[1], (int32_t)v0.c[2], (int32_t)v0.c[3]};
+        const bool smoothRas = st.needRas && !tri.flatColor;
+
+        const bool singleTcPath = (st.singleTexPtr != nullptr) && ((st.usedTcMask & (st.usedTcMask - 1)) == 0);
+        const uint8_t singleTc = st.singleTexCoord;
+        const CachedTexture* singleTex = singleTcPath ? st.singleTexPtr : nullptr;
+        const int32_t texW = singleTex ? (int32_t)singleTex->width : 0, texH = singleTex ? (int32_t)singleTex->height : 0;
+        const uint32_t wrapS = st.singleTexWrapS, wrapT = st.singleTexWrapT;
+        const uint32_t* texRgba = singleTex ? singleTex->rgba.data() : nullptr;
+        const bool replaceTexDirect = (st.tevFastMode == TEV_REPLACE_TEX) &&
+                                      (st.peFastKind == PE_NOZ_OPAQUE || st.peFastKind == PE_Z_LEQUAL_OPAQUE);
+
+        const int64_t affFpDr = (tri.affine && smoothRas) ? FastRoundI64((double)(db0 * (r0 - r2) + db1 * (r1 - r2)) * 65536.0) : 0;
+        const int64_t affFpDg = (tri.affine && smoothRas) ? FastRoundI64((double)(db0 * (g0 - g2) + db1 * (g1 - g2)) * 65536.0) : 0;
+        const int64_t affFpDb = (tri.affine && smoothRas) ? FastRoundI64((double)(db0 * (b0c - b2c) + db1 * (b1c - b2c)) * 65536.0) : 0;
+        const int64_t affFpDa = (tri.affine && smoothRas) ? FastRoundI64((double)(db0 * (a0 - a2) + db1 * (a1 - a2)) * 65536.0) : 0;
+
+        float affDu0 = 0.0f, affDv0 = 0.0f, affDu[8] = {}, affDv[8] = {};
+        bool canAffFixedTex = false, canAffMultiFp = false;
+        int64_t affFpDu = 0, affFpDv = 0, affStFpDu[16] = {}, affStFpDv[16] = {};
+        if (tri.affine && st.hasAnyTex) {
+            if (singleTex) {
+                affDu0 = db0 * (v0.u[singleTc] - v2.u[singleTc]) + db1 * (v1.u[singleTc] - v2.u[singleTc]);
+                affDv0 = db0 * (v0.v[singleTc] - v2.v[singleTc]) + db1 * (v1.v[singleTc] - v2.v[singleTc]);
+                canAffFixedTex = (texW <= 2048 && texH <= 2048 && std::isfinite(affDu0) && std::isfinite(affDv0) && std::abs(affDu0) < 512.0f && std::abs(affDv0) < 512.0f);
+                if (canAffFixedTex) {
+                    affFpDu = FastRoundI64((double)affDu0 * (double)texW * 65536.0);
+                    affFpDv = FastRoundI64((double)affDv0 * (double)texH * 65536.0);
+                }
+            } else {
+                for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                    affDu[t] = db0 * (v0.u[t] - v2.u[t]) + db1 * (v1.u[t] - v2.u[t]);
+                    affDv[t] = db0 * (v0.v[t] - v2.v[t]) + db1 * (v1.v[t] - v2.v[t]);
+                }
+                canAffMultiFp = (st.texStageCount > 0);
+                for (uint8_t k = 0; k < st.texStageCount; ++k) {
+                    const uint8_t s = st.texStageIdx[k], tc = st.tevStages[s].texCoord & 7;
+                    const CachedTexture* tex = st.stageTex[s];
+                    if (tex->width > 2048 || tex->height > 2048 || !std::isfinite(affDu[tc]) || !std::isfinite(affDv[tc]) || std::abs(affDu[tc]) >= 512.0f || std::abs(affDv[tc]) >= 512.0f) {
+                        canAffMultiFp = false; break;
+                    }
+                    affStFpDu[s] = FastRoundI64((double)affDu[tc] * (double)tex->width * 65536.0);
+                    affStFpDv[s] = FastRoundI64((double)affDv[tc] * (double)tex->height * 65536.0);
+                }
+            }
+        }
+
+        const float minTriIW = (std::min)({v0.invW, v1.invW, v2.invW});
+        const bool perspSpanOk = !tri.affine && (st.hasAnyTex || smoothRas) && (minTriIW > 1e-6f);
+        float dq = 0.0f, duq[8] = {}, dvq[8] = {}, drq = 0.0f, dgq = 0.0f, dbq = 0.0f, daq = 0.0f;
+        if (perspSpanOk) {
+            dq = db0 * (v0.invW - v2.invW) + db1 * (v1.invW - v2.invW);
+            for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                duq[t] = db0 * (v0.u[t] * v0.invW - v2.u[t] * v2.invW) + db1 * (v1.u[t] * v1.invW - v2.u[t] * v2.invW);
+                dvq[t] = db0 * (v0.v[t] * v0.invW - v2.v[t] * v2.invW) + db1 * (v1.v[t] * v1.invW - v2.v[t] * v2.invW);
+            }
+            if (smoothRas) {
+                drq = db0 * (r0 * v0.invW - r2 * v2.invW) + db1 * (r1 * v1.invW - r2 * v2.invW);
+                dgq = db0 * (g0 * v0.invW - g2 * v2.invW) + db1 * (g1 * v1.invW - g2 * v2.invW);
+                dbq = db0 * (b0c * v0.invW - b2c * v2.invW) + db1 * (b1c * v1.invW - b2c * v2.invW);
+                daq = db0 * (a0 * v0.invW - a2 * v2.invW) + db1 * (a1 * v1.invW - a2 * v2.invW);
+            }
+        }
+
+        auto EmitLinearSpan = [&](int32_t sx, int32_t ex, size_t idx, double z,
+                                  float u0, float v0c, float du0, float dv0,
+                                  bool preFp1, int64_t preFpDu, int64_t preFpDv,
+                                  const float curU[8], const float curV[8],
+                                  const float duA[8], const float dvA[8],
+                                  bool preMultiFp, const int64_t preStFpDu[16], const int64_t preStFpDv[16],
+                                  int64_t fpR, int64_t fpG, int64_t fpB, int64_t fpA,
+                                  int64_t fpDr, int64_t fpDg, int64_t fpDb, int64_t fpDa) {
+            int32_t dynRas[4];
+            auto GetRas = [&]() -> const int32_t* {
+                if (!smoothRas) return flatRas;
+                dynRas[0] = std::clamp((int32_t)(fpR >> 16), 0, 255);
+                dynRas[1] = std::clamp((int32_t)(fpG >> 16), 0, 255);
+                dynRas[2] = std::clamp((int32_t)(fpB >> 16), 0, 255);
+                dynRas[3] = std::clamp((int32_t)(fpA >> 16), 0, 255);
+                return dynRas;
+            };
+            auto StepRas = [&]() { if (smoothRas) { fpR += fpDr; fpG += fpDg; fpB += fpDb; fpA += fpDa; } };
+            auto EmitTex1 = [&](auto&& sample0, auto&& step0) {
+                if (replaceTexDirect) RunTexReplacePE(sx, ex, idx, z, dz, tri.flatZ, tri.flatZ24, st, sample0, step0);
+                else RunScanlinePE(sx, ex, idx, z, dz, tri.flatZ, tri.flatZ24, st, [&](uint8_t px[4]) {
+                    const uint32_t tpx = sample0();
+                    EvaluateTEVImpl(st, GetRas(), [tpx](uint8_t) -> uint32_t { return tpx; }, px);
+                }, step0);
+            };
+
+            if (!st.hasAnyTex) {
+                RunScanlinePE(sx, ex, idx, z, dz, tri.flatZ, tri.flatZ24, st,
+                              [&](uint8_t px[4]) { EvaluateTEVImpl(st, GetRas(), [](uint8_t) -> uint32_t { return 0xFFFFFFFFu; }, px); }, StepRas);
+                return;
+            }
+            if (singleTex) {
+                bool hasFixed = preFp1;
+                int64_t sFpDu = preFpDu, sFpDv = preFpDv;
+                if (!hasFixed && !tri.affine && texW <= 2048 && texH <= 2048 &&
+                    std::isfinite(du0) && std::isfinite(dv0) && std::abs(du0) < 512.0f && std::abs(dv0) < 512.0f) {
+                    hasFixed = true;
+                    sFpDu = FastRoundI64((double)du0 * (double)texW * 65536.0);
+                    sFpDv = FastRoundI64((double)dv0 * (double)texH * 65536.0);
+                }
+                if (hasFixed && std::isfinite(u0) && std::isfinite(v0c) && std::abs(u0) < 512.0f && std::abs(v0c) < 512.0f) {
+                    int64_t fpU = (int64_t)std::floor((double)u0 * (double)texW * 65536.0);
+                    int64_t fpV = (int64_t)std::floor((double)v0c * (double)texH * 65536.0);
+                    const bool pow2S = (texW > 0) && ((texW & (texW - 1)) == 0);
+                    const bool pow2T = (texH > 0) && ((texH & (texH - 1)) == 0);
+                    if (sFpDv == 0) {
+                        const int32_t ty = WrapCoordFast((int32_t)(fpV >> 16), texH, wrapT);
+                        const uint32_t* texRow = texRgba + (size_t)ty * (size_t)texW;
+                        const int32_t tx0 = (int32_t)(fpU >> 16), tx1 = (int32_t)((fpU + (int64_t)(ex - sx) * sFpDu) >> 16);
+                        auto StepU = [&]() { fpU += sFpDu; StepRas(); };
+                        if (wrapS == 0 && texW > 0 && (uint32_t)tx0 < (uint32_t)texW && (uint32_t)tx1 < (uint32_t)texW)
+                            EmitTex1([&]() { return texRow[(size_t)(fpU >> 16)]; }, StepU);
+                        else if (wrapS == 1 && pow2S) {
+                            const int32_t maskS = texW - 1;
+                            EmitTex1([&]() { return texRow[(size_t)((fpU >> 16) & maskS)]; }, StepU);
+                        } else
+                            EmitTex1([&]() { return texRow[(size_t)WrapCoordFast((int32_t)(fpU >> 16), texW, wrapS)]; }, StepU);
+                    } else {
+                        auto StepUV = [&]() { fpU += sFpDu; fpV += sFpDv; StepRas(); };
+                        const int32_t tx0 = (int32_t)(fpU >> 16), tx1 = (int32_t)((fpU + (int64_t)(ex - sx) * sFpDu) >> 16);
+                        const int32_t ty0 = (int32_t)(fpV >> 16), ty1 = (int32_t)((fpV + (int64_t)(ex - sx) * sFpDv) >> 16);
+                        if (wrapS == 0 && wrapT == 0 && texW > 0 && texH > 0 &&
+                            (uint32_t)tx0 < (uint32_t)texW && (uint32_t)tx1 < (uint32_t)texW &&
+                            (uint32_t)ty0 < (uint32_t)texH && (uint32_t)ty1 < (uint32_t)texH) {
+                            EmitTex1([&]() { return texRgba[(size_t)(fpV >> 16) * (size_t)texW + (size_t)(fpU >> 16)]; }, StepUV);
+                        } else if (wrapS == 1 && wrapT == 1 && pow2S && pow2T) {
+                            const int32_t maskS = texW - 1, maskT = texH - 1;
+                            EmitTex1([&]() { return texRgba[(size_t)((fpV >> 16) & maskT) * (size_t)texW + (size_t)((fpU >> 16) & maskS)]; }, StepUV);
+                        } else {
+                            EmitTex1([&]() {
+                                const int32_t tx = WrapCoordFast((int32_t)(fpU >> 16), texW, wrapS), ty = WrapCoordFast((int32_t)(fpV >> 16), texH, wrapT);
+                                return texRgba[(size_t)ty * (size_t)texW + (size_t)tx];
+                            }, StepUV);
+                        }
+                    }
+                } else {
+                    EmitTex1([&]() { return SampleCachedTextureFast(*singleTex, wrapS, wrapT, u0, v0c); },
+                             [&]() { u0 += du0; v0c += dv0; StepRas(); });
+                }
+                return;
+            }
+
+            float locU[8], locV[8];
+            for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { locU[t] = curU[t]; locV[t] = curV[t]; }
+            bool rowFp = preMultiFp || (!tri.affine && st.texStageCount > 0);
+            int64_t fpU[16], fpV[16], mFpDu[16], mFpDv[16];
+            if (rowFp) {
+                for (uint8_t k = 0; k < st.texStageCount; ++k) {
+                    const uint8_t s = st.texStageIdx[k], tc = st.tevStages[s].texCoord & 7;
+                    const CachedTexture* tex = st.stageTex[s];
+                    if (!std::isfinite(locU[tc]) || !std::isfinite(locV[tc]) || std::abs(locU[tc]) >= 512.0f || std::abs(locV[tc]) >= 512.0f ||
+                        (!preMultiFp && (tex->width > 2048 || tex->height > 2048 || !std::isfinite(duA[tc]) || !std::isfinite(dvA[tc]) || std::abs(duA[tc]) >= 512.0f || std::abs(dvA[tc]) >= 512.0f))) {
+                        rowFp = false; break;
+                    }
+                    fpU[s] = (int64_t)std::floor((double)locU[tc] * (double)tex->width * 65536.0);
+                    fpV[s] = (int64_t)std::floor((double)locV[tc] * (double)tex->height * 65536.0);
+                    if (preMultiFp) { mFpDu[s] = preStFpDu[s]; mFpDv[s] = preStFpDv[s]; }
+                    else { mFpDu[s] = FastRoundI64((double)duA[tc] * (double)tex->width * 65536.0); mFpDv[s] = FastRoundI64((double)dvA[tc] * (double)tex->height * 65536.0); }
+                }
+            }
+            if (rowFp) {
+                RunScanlinePE(sx, ex, idx, z, dz, tri.flatZ, tri.flatZ24, st, [&](uint8_t px[4]) {
+                    EvaluateTEVImpl(st, GetRas(), [&](uint8_t s) -> uint32_t {
+                        const CachedTexture* tex = st.stageTex[s]; const auto& txs = st.textures[st.tevStages[s].texMap & 7];
+                        return tex->rgba[(size_t)WrapCoordFast((int32_t)(fpV[s] >> 16), (int32_t)tex->height, txs.wrapT) * tex->width +
+                                         (size_t)WrapCoordFast((int32_t)(fpU[s] >> 16), (int32_t)tex->width, txs.wrapS)];
+                    }, px);
+                }, [&]() { for (uint8_t k = 0; k < st.texStageCount; ++k) { const uint8_t s = st.texStageIdx[k]; fpU[s] += mFpDu[s]; fpV[s] += mFpDv[s]; } StepRas(); });
+            } else {
+                RunScanlinePE(sx, ex, idx, z, dz, tri.flatZ, tri.flatZ24, st, [&](uint8_t px[4]) { EvaluateTEV(st, GetRas(), locU, locV, px); },
+                              [&]() { for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { locU[t] += duA[t]; locV[t] += dvA[t]; } StepRas(); });
+            }
+        };
+
+        static constexpr float kInvSpan[17] = {
+            0.0f, 1.0f, 0.5f, 1.0f / 3.0f, 0.25f, 0.2f, 1.0f / 6.0f, 1.0f / 7.0f, 0.125f,
+            1.0f / 9.0f, 0.1f, 1.0f / 11.0f, 1.0f / 12.0f, 1.0f / 13.0f, 1.0f / 14.0f, 1.0f / 15.0f, 0.0625f
+        };
+        static const float kZeroUV[8] = {};
+
+        for (int32_t y = yStart; y <= yEnd; ++y) {
+            const float py = (float)y + 0.5f;
+            const double C0 = (dx0 * ((double)py - (double)v1.sy) - dy0 * (0.5 - (double)v1.sx)) * sign;
+            const double C1 = (dx1 * ((double)py - (double)v2.sy) - dy1 * (0.5 - (double)v2.sx)) * sign;
+            const double C2 = (dx2 * ((double)py - (double)v0.sy) - dy2 * (0.5 - (double)v0.sx)) * sign;
+            int32_t sx0 = tri.minX, sx1 = tri.maxX;
+            auto ClipEdge = [&](double A, double C) -> bool {
+                if (A > 0.0) { double xm = std::ceil(-C / A); if (xm > (double)sx1) return false; if (xm > (double)sx0) sx0 = (int32_t)xm; }
+                else if (A < 0.0) { double xM = std::floor(-C / A); if (xM < (double)sx0) return false; if (xM < (double)sx1) sx1 = (int32_t)xM; }
+                else if (C < 0.0) return false;
+                return sx0 <= sx1;
+            };
+            if (!ClipEdge(A0, C0) || !ClipEdge(A1, C1) || !ClipEdge(A2, C2)) continue;
+
+            localPx += (uint64_t)(sx1 - sx0 + 1);
+            const size_t idx0 = (size_t)y * EFB_MAX_W + (uint32_t)sx0;
+            const double w0D = A0 * (double)sx0 + C0, w1D = A1 * (double)sx0 + C1;
+            const double b0D = std::max(0.0, w0D * tri.invArea), b1D = std::max(0.0, w1D * tri.invArea), b2D = std::max(0.0, 1.0 - b0D - b1D);
+            const float b0_0 = (float)b0D, b1_0 = (float)b1D, b2_0 = (float)b2D;
+            const double zStart = (!st.zEnable || tri.flatZ) ? 0.0 : ((double)v2.sz + b0D * ((double)v0.sz - (double)v2.sz) + b1D * ((double)v1.sz - (double)v2.sz));
+
+            if (tri.affine) {
+                const int64_t fpR = smoothRas ? (int64_t)std::floor((double)(b0_0 * r0 + b1_0 * r1 + b2_0 * r2) * 65536.0) : 0;
+                const int64_t fpG = smoothRas ? (int64_t)std::floor((double)(b0_0 * g0 + b1_0 * g1 + b2_0 * g2) * 65536.0) : 0;
+                const int64_t fpB = smoothRas ? (int64_t)std::floor((double)(b0_0 * b0c + b1_0 * b1c + b2_0 * b2c) * 65536.0) : 0;
+                const int64_t fpA = smoothRas ? (int64_t)std::floor((double)(b0_0 * a0 + b1_0 * a1 + b2_0 * a2) * 65536.0) : 0;
+                float u0 = 0.0f, v0c = 0.0f, curU[8] = {}, curV[8] = {};
+                if (singleTex) {
+                    u0 = b0_0 * v0.u[singleTc] + b1_0 * v1.u[singleTc] + b2_0 * v2.u[singleTc];
+                    v0c = b0_0 * v0.v[singleTc] + b1_0 * v1.v[singleTc] + b2_0 * v2.v[singleTc];
+                } else if (st.hasAnyTex) {
+                    for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                        curU[t] = b0_0 * v0.u[t] + b1_0 * v1.u[t] + b2_0 * v2.u[t];
+                        curV[t] = b0_0 * v0.v[t] + b1_0 * v1.v[t] + b2_0 * v2.v[t];
+                    }
+                }
+                EmitLinearSpan(sx0, sx1, idx0, zStart, u0, v0c, affDu0, affDv0, canAffFixedTex, affFpDu, affFpDv,
+                               curU, curV, affDu, affDv, canAffMultiFp, affStFpDu, affStFpDv,
+                               fpR, fpG, fpB, fpA, affFpDr, affFpDg, affFpDb, affFpDa);
+            } else if (!st.hasAnyTex && !smoothRas) {
+                RunScanlinePE(sx0, sx1, idx0, zStart, dz, tri.flatZ, tri.flatZ24, st,
+                              [&](uint8_t px[4]) { EvaluateTEVImpl(st, flatRas, [](uint8_t) -> uint32_t { return 0xFFFFFFFFu; }, px); }, []() {});
+            } else if (perspSpanOk) {
+                float q = b0_0 * v0.invW + b1_0 * v1.invW + b2_0 * v2.invW;
+                float w = 1.0f / q;
+                float uq[8] = {}, vq[8] = {}, uCur[8] = {}, vCur[8] = {};
+                for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                    uq[t] = b0_0 * (v0.u[t] * v0.invW) + b1_0 * (v1.u[t] * v1.invW) + b2_0 * (v2.u[t] * v2.invW);
+                    vq[t] = b0_0 * (v0.v[t] * v0.invW) + b1_0 * (v1.v[t] * v1.invW) + b2_0 * (v2.v[t] * v2.invW);
+                    uCur[t] = uq[t] * w; vCur[t] = vq[t] * w;
+                }
+                float rq = 0.0f, gq = 0.0f, bq = 0.0f, aq = 0.0f, rCur = 0.0f, gCur = 0.0f, bCur = 0.0f, aCur = 0.0f;
+                int64_t fpR = 0, fpG = 0, fpB = 0, fpA = 0;
+                if (smoothRas) {
+                    rq = b0_0 * (r0 * v0.invW) + b1_0 * (r1 * v1.invW) + b2_0 * (r2 * v2.invW);
+                    gq = b0_0 * (g0 * v0.invW) + b1_0 * (g1 * v1.invW) + b2_0 * (g2 * v2.invW);
+                    bq = b0_0 * (b0c * v0.invW) + b1_0 * (b1c * v1.invW) + b2_0 * (b2c * v2.invW);
+                    aq = b0_0 * (a0 * v0.invW) + b1_0 * (a1 * v1.invW) + b2_0 * (a2 * v2.invW);
+                    rCur = rq * w; gCur = gq * w; bCur = bq * w; aCur = aq * w;
+                    fpR = (int64_t)std::floor((double)rCur * 65536.0); fpG = (int64_t)std::floor((double)gCur * 65536.0);
+                    fpB = (int64_t)std::floor((double)bCur * 65536.0); fpA = (int64_t)std::floor((double)aCur * 65536.0);
+                }
+
+                int32_t px = sx0;
+                size_t idxCur = idx0;
+                double zCur = zStart;
+                while (px <= sx1) {
+                    const int32_t rem = sx1 - px + 1;
+                    if (rem == 1) {
+                        EmitLinearSpan(px, px, idxCur, zCur, singleTex ? uCur[singleTc] : 0.0f, singleTex ? vCur[singleTc] : 0.0f,
+                                       0.0f, 0.0f, false, 0, 0, uCur, vCur, kZeroUV, kZeroUV, false, nullptr, nullptr,
+                                       fpR, fpG, fpB, fpA, 0, 0, 0, 0);
+                        break;
+                    }
+                    int32_t spanLen = 4, dxEnd = 4;
+                    auto Fits = [&](int32_t d, float tol) -> bool {
+                        const float qTest = q + (float)d * dq;
+                        return (qTest > 1e-6f) && (std::abs(qTest - q) <= tol * (std::min)(q, qTest));
+                    };
+                    if (rem > 16) {
+                        if (Fits(16, 0.08f)) { spanLen = 16; dxEnd = 16; }
+                        else if (Fits(8, 0.16f)) { spanLen = 8; dxEnd = 8; }
+                    } else if (Fits(rem - 1, 0.08f) || (rem <= 8 && Fits(rem - 1, 0.16f)) || rem <= 4) {
+                        spanLen = rem; dxEnd = rem - 1;
+                    } else if (rem > 8 && Fits(8, 0.16f)) {
+                        spanLen = 8; dxEnd = 8;
+                    }
+                    const float dF = (float)dxEnd, invDx = kInvSpan[dxEnd];
+                    const float qEnd = (std::max)(1e-6f, q + dF * dq), wEnd = 1.0f / qEnd;
+                    float uqEnd[8] = {}, vqEnd[8] = {}, uEnd[8] = {}, vEnd[8] = {}, spDu[8] = {}, spDv[8] = {};
+                    if (singleTex) {
+                        uqEnd[singleTc] = uq[singleTc] + dF * duq[singleTc];
+                        vqEnd[singleTc] = vq[singleTc] + dF * dvq[singleTc];
+                        uEnd[singleTc] = uqEnd[singleTc] * wEnd;
+                        vEnd[singleTc] = vqEnd[singleTc] * wEnd;
+                        spDu[singleTc] = (uEnd[singleTc] - uCur[singleTc]) * invDx;
+                        spDv[singleTc] = (vEnd[singleTc] - vCur[singleTc]) * invDx;
+                    } else {
+                        for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                            uqEnd[t] = uq[t] + dF * duq[t]; vqEnd[t] = vq[t] + dF * dvq[t];
+                            uEnd[t] = uqEnd[t] * wEnd; vEnd[t] = vqEnd[t] * wEnd;
+                            spDu[t] = (uEnd[t] - uCur[t]) * invDx; spDv[t] = (vEnd[t] - vCur[t]) * invDx;
+                        }
+                    }
+                    float rEnd = 0.0f, gEnd = 0.0f, bEnd = 0.0f, aEnd = 0.0f;
+                    float rqEnd = 0.0f, gqEnd = 0.0f, bqEnd = 0.0f, aqEnd = 0.0f;
+                    int64_t fpDr = 0, fpDg = 0, fpDb = 0, fpDa = 0;
+                    if (smoothRas) {
+                        rqEnd = rq + dF * drq; gqEnd = gq + dF * dgq; bqEnd = bq + dF * dbq; aqEnd = aq + dF * daq;
+                        rEnd = rqEnd * wEnd; gEnd = gqEnd * wEnd; bEnd = bqEnd * wEnd; aEnd = aqEnd * wEnd;
+                        fpDr = FastRoundI64((double)(rEnd - rCur) * (double)invDx * 65536.0);
+                        fpDg = FastRoundI64((double)(gEnd - gCur) * (double)invDx * 65536.0);
+                        fpDb = FastRoundI64((double)(bEnd - bCur) * (double)invDx * 65536.0);
+                        fpDa = FastRoundI64((double)(aEnd - aCur) * (double)invDx * 65536.0);
+                    }
+                    EmitLinearSpan(px, px + spanLen - 1, idxCur, zCur,
+                                   singleTex ? uCur[singleTc] : 0.0f, singleTex ? vCur[singleTc] : 0.0f,
+                                   singleTex ? spDu[singleTc] : 0.0f, singleTex ? spDv[singleTc] : 0.0f,
+                                   false, 0, 0, uCur, vCur, spDu, spDv, false, nullptr, nullptr,
+                                   fpR, fpG, fpB, fpA, fpDr, fpDg, fpDb, fpDa);
+                    px += spanLen;
+                    if (px > sx1) break;
+                    idxCur += (size_t)spanLen;
+                    zCur += dz * (double)spanLen;
+                    q = qEnd;
+                    if (singleTex) { uq[singleTc] = uqEnd[singleTc]; vq[singleTc] = vqEnd[singleTc]; uCur[singleTc] = uEnd[singleTc]; vCur[singleTc] = vEnd[singleTc]; }
+                    else for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { uq[t] = uqEnd[t]; vq[t] = vqEnd[t]; uCur[t] = uEnd[t]; vCur[t] = vEnd[t]; }
+                    if (smoothRas) {
+                        rq = rqEnd; gq = gqEnd; bq = bqEnd; aq = aqEnd;
+                        rCur = rEnd; gCur = gEnd; bCur = bEnd; aCur = aEnd;
+                        fpR = (int64_t)std::floor((double)rCur * 65536.0); fpG = (int64_t)std::floor((double)gCur * 65536.0);
+                        fpB = (int64_t)std::floor((double)bCur * 65536.0); fpA = (int64_t)std::floor((double)aCur * 65536.0);
+                    }
+                }
+            } else {
+                float w0 = (float)w0D, w1 = (float)w1D;
+                size_t idx = idx0;
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx, w0 += dw0, w1 += dw1) {
+                    const float b0 = std::max(0.0f, w0 * invAreaF), b1 = std::max(0.0f, w1 * invAreaF), b2 = std::max(0.0f, 1.0f - b0 - b1);
+                    uint32_t z24 = 0;
+                    if (st.zEnable) {
+                        z24 = tri.flatZ ? tri.flatZ24 : FloatZToZ24((double)v2.sz + (double)b0 * ((double)v0.sz - (double)v2.sz) + (double)b1 * ((double)v1.sz - (double)v2.sz));
+                        if (!ZPass24(z24, efbDepth24[idx], st.zFunc)) continue;
+                    }
+                    int32_t dynRas[4]; const int32_t* rasPtr = flatRas; float iu[8] = {}, iv[8] = {};
+                    const float iw0 = b0 * v0.invW, iw1 = b1 * v1.invW, iw2 = b2 * v2.invW, iwSum = iw0 + iw1 + iw2;
+                    const float w = (std::abs(iwSum) > 1e-8f) ? (1.0f / iwSum) : 1.0f, p0 = iw0 * w, p1 = iw1 * w, p2 = iw2 * w;
+                    if (smoothRas) {
+                        dynRas[0] = (int32_t)std::clamp(p0 * r0 + p1 * r1 + p2 * r2, 0.0f, 255.0f);
+                        dynRas[1] = (int32_t)std::clamp(p0 * g0 + p1 * g1 + p2 * g2, 0.0f, 255.0f);
+                        dynRas[2] = (int32_t)std::clamp(p0 * b0c + p1 * b1c + p2 * b2c, 0.0f, 255.0f);
+                        dynRas[3] = (int32_t)std::clamp(p0 * a0 + p1 * a1 + p2 * a2, 0.0f, 255.0f);
+                        rasPtr = dynRas;
+                    }
+                    for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { iu[t] = p0 * v0.u[t] + p1 * v1.u[t] + p2 * v2.u[t]; iv[t] = p0 * v0.v[t] + p1 * v1.v[t] + p2 * v2.v[t]; }
+                    uint8_t px[4]; EvaluateTEV(st, rasPtr, iu, iv, px);
+                    if (st.alphaAlways || AlphaPass(px[3], st)) { if (st.zEnable && st.zUpdate) efbDepth24[idx] = z24; WriteColorEFB(idx, st, px); }
+                }
+            }
+        }
+    }
+
+    void FlushRasterBatch() {
+        if (pendingTris.empty()) return;
+        g_Prof.gxFlushes++;
+        if (batchPerspTris) { g_Prof.perspPx.fetch_add(batchPerspTris, std::memory_order_relaxed); batchPerspTris = 0; }
+        if (batchSlowTevTris) { g_Prof.slowTevPx.fetch_add(batchSlowTevTris, std::memory_order_relaxed); batchSlowTevTris = 0; }
+        uint64_t gr0 = ProfUs();
+        const bool tryWorkers = !workers.empty() && batchMinY <= batchMaxY &&
+                                (totalBboxPx >= 16384 || pendingTris.size() >= 256);
+        bool ranWorkers = false;
+        if (tryWorkers) {
+            std::memset(stripCounts, 0, sizeof(stripCounts));
+            const uint32_t nTris = (uint32_t)pendingTris.size();
+            for (uint32_t ti = 0; ti < nTris; ++ti) {
+                const auto& t = pendingTris[ti];
+                if (t.minY > t.maxY) continue;
+                const uint32_t s0 = (uint32_t)t.minY / (uint32_t)STRIP_H;
+                const uint32_t s1 = std::min<uint32_t>(NUM_STRIPS - 1, (uint32_t)t.maxY / (uint32_t)STRIP_H);
+                for (uint32_t s = s0; s <= s1; ++s) ++stripCounts[s];
+            }
+            activeStrips.clear();
+            uint32_t totalRefs = 0;
+            for (uint32_t s = 0; s < NUM_STRIPS; ++s) {
+                stripOffsets[s] = totalRefs;
+                stripCursor[s] = totalRefs;
+                if (stripCounts[s]) { activeStrips.push_back(s); totalRefs += stripCounts[s]; }
+            }
+            stripOffsets[NUM_STRIPS] = totalRefs;
+            if (activeStrips.size() >= 4) {
+                uint64_t rp0 = ProfUs();
+                stripTriIdx.resize(totalRefs);
+                for (uint32_t ti = 0; ti < nTris; ++ti) {
+                    const auto& t = pendingTris[ti];
+                    if (t.minY > t.maxY) continue;
+                    const uint32_t s0 = (uint32_t)t.minY / (uint32_t)STRIP_H;
+                    const uint32_t s1 = std::min<uint32_t>(NUM_STRIPS - 1, (uint32_t)t.maxY / (uint32_t)STRIP_H);
+                    for (uint32_t s = s0; s <= s1; ++s) stripTriIdx[stripCursor[s]++] = ti;
+                }
+                poolTotalStrips = (uint32_t)activeStrips.size();
+                poolNextStrip.store(0, std::memory_order_relaxed);
+                {
+                    std::lock_guard<std::mutex> lk(poolMtx);
+                    workersActive = (uint32_t)workers.size();
+                    ++workEpoch;
+                }
+                poolCvWork.notify_all();
+                uint64_t rm0 = ProfUs();
+                uint64_t localPx = 0;
+                RunPoolStrips(localPx);
+                g_Prof.usRastMainWork += ProfUs() - rm0;
+                {
+                    std::unique_lock<std::mutex> lk(poolMtx);
+                    poolCvDone.wait(lk, [&] { return workersActive == 0; });
+                }
+                g_Prof.usRastPar += ProfUs() - rp0;
+                ++g_Prof.flPar;
+                g_Prof.pxCount += localPx;
+                for (uint64_t px : workerPx) g_Prof.pxCount += px;
+                ranWorkers = true;
+            }
+        }
+        if (!ranWorkers) {
+            uint64_t rs0 = ProfUs();
+            uint64_t localPx = 0;
+            const int32_t y0 = std::max<int32_t>(0, batchMinY);
+            const int32_t y1 = std::min<int32_t>((int32_t)EFB_MAX_H, batchMaxY + 1);
+            for (const auto& tri : pendingTris) {
+                RasterizeTriSlice(tri, pendingStates[tri.stateIdx], y0, y1, localPx);
+            }
+            g_Prof.pxCount += localPx;
+            g_Prof.usRastSeq += ProfUs() - rs0;
+            ++g_Prof.flSeq;
+        }
+        pendingTris.clear();
+        pendingStates.clear();
+        totalBboxPx = 0;
+        batchMinY = (int32_t)EFB_MAX_H;
+        batchMaxY = -1;
+        stateDirty = true;
+        g_Prof.usGxRaster += ProfUs() - gr0;
+    }
+
     void ExecuteEFBCopy(uint32_t val) {
+        FlushRasterBatch();
+        uint64_t gc0 = ProfUs();
         bool clearAfter = ((val >> 11) & 1) != 0;
         bool copyToXfb  = ((val >> 14) & 1) != 0;
 
@@ -1607,6 +2818,7 @@ private:
                     }
                 }
                 if (onXfbCopy) onXfbCopy(xfbCopyDstAddr, "GX_CopyDisp");
+                g_Prof.xfbCount.fetch_add(1, std::memory_order_relaxed);
             }
         } else if (!copyToXfb && xfbCopyDstAddr != 0) {
             // GX_CopyTex: salva EFB come texture RGBA8 (4x4 tiled) in RAM guest
@@ -1632,15 +2844,30 @@ private:
                         }
                     }
                 }
+                const uint64_t copyStart = xfbCopyDstAddr;
+                const uint64_t copyEnd = copyStart + (uint64_t)bw * bh * 64;
+                for (auto it = texCache.begin(); it != texCache.end(); ) {
+                    const auto& c = it->second;
+                    const uint64_t cStart = c->addr;
+                    const uint64_t cEnd = cStart + c->byteLen;
+                    if (c->byteLen > 0 && cStart < copyEnd && copyStart < cEnd) {
+                        it = texCache.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
         }
 
         if (clearAfter) {
             uint32_t cc = clearColor[0] | (clearColor[1] << 8) | (clearColor[2] << 16) | ((uint32_t)clearColor[3] << 24);
             std::fill(efbColor.begin(), efbColor.end(), cc);
-            std::fill(efbDepth.begin(), efbDepth.end(), (float)clearZ / 16777215.0f);
+            std::fill(efbDepth24.begin(), efbDepth24.end(), clearZ);
         }
-        texCache.clear();
+        if (texCache.size() > 4096) {
+            texCache.clear();
+        }
+        g_Prof.usGxCopy += ProfUs() - gc0;
     }
 };
 

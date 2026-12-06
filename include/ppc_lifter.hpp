@@ -1408,9 +1408,14 @@ private:
                     }
                     case 54: case 86: case 246: case 278: case 306: case 370:
                     case 470: case 566: case 598: case 758: case 854: case 978:
-                    case 982: case 1010:
+                    case 1010:
                         s = "/* sync/cache/tlb nop */;";
                         break;
+                    case 982: { // icbi
+                        std::string addr = (rA == 0) ? RStr(rB) : (RStr(rA) + " + " + RStr(rB));
+                        s = "g_Memory.jit.InvalidateRange(" + addr + ");";
+                        break;
+                    }
                     default:
                         s = "/* Op31 XO: " + std::to_string(xo) + " */;";
                         break;

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include "dol_loader.hpp"
 #include "wbfs_reader.hpp"
 #include "ppc_bitops.hpp"
+#include "ppc_jit_x64.hpp"
 
 namespace WiiPort {
 
@@ -31,6 +33,7 @@ public:
     uint8_t* mem1;
     uint8_t* mem2;
     void (**dispatchTable)(PPCContext*);
+    PPCJitX64 jit;
 
     GXCommandProcessor gx;
     IOSIPCServer ios;
@@ -39,6 +42,7 @@ public:
     // Indirizzo FISICO dell'XFB corrente (0 = nessun framebuffer valido ancora registrato)
     uint32_t currentFramebufferAddress = 0;
     bool frameReady = false;
+    std::atomic<uint64_t> xfbSeq{0};
     uint32_t arenaLo = 0x80130000;   // inizio arena MEM1 libera (dopo il bss del DOL)
 
     // Dimensioni XFB correnti (aggiornate dinamicamente da VI/GX; YUYV 4:2:2, 2 byte per pixel)
@@ -173,6 +177,9 @@ public:
         gx.onDebugLog = [](const char* msg) {
             if (msg) Log(msg);
         };
+        jit.SetWgPipeHandler(this, [](void* o, uint32_t sz, uint32_t v) {
+            static_cast<NativeWiiRuntime*>(o)->HandleWgPipeWrite(sz, v);
+        });
     }
 
     ~NativeWiiRuntime() {
@@ -191,7 +198,7 @@ public:
         }
     }
 
-    bool LoadDol(const std::string& filePath) {
+    bool LoadDol(const std::string& filePath, DolExecutable* outDol = nullptr) {
         DolExecutable dol;
         std::vector<std::string> searchPaths = { filePath };
         {
@@ -231,7 +238,23 @@ public:
             Log(std::string("[RUNTIME] Impossibile caricare il file DOL/WBFS: ") + filePath);
             return false;
         }
+        if (outDol) *outDol = dol;
+        return FinishLoadDol(dol);
+    }
 
+    bool LoadDolFromMemory(const uint8_t* data, size_t size, const std::string& label = "<memory>", DolExecutable* outDol = nullptr) {
+        DolExecutable dol;
+        disc.Close();
+        ios.AttachDisc(nullptr);
+        if (!data || size == 0 || !dol.LoadFromMemory(data, size, label)) {
+            Log(std::string("[RUNTIME] Impossibile caricare il file DOL in memoria: ") + label);
+            return false;
+        }
+        if (outDol) *outDol = dol;
+        return FinishLoadDol(dol);
+    }
+
+    bool FinishLoadDol(const DolExecutable& dol) {
         char buf[256];
         snprintf(buf, sizeof(buf), "[RUNTIME] Caricato %s in memoria... mem1=%p", disc.isOpen ? disc.gameId.c_str() : "DOL", (void*)mem1);
         Log(buf);
@@ -240,6 +263,7 @@ public:
         std::memset(mmioStore, 0, sizeof(mmioStore));
         currentFramebufferAddress = 0;
         frameReady = false;
+        xfbSeq = 0;
         xfbWidth = 640;
         xfbHeight = 480;
         xfbChangeLogCount = 0;
@@ -287,6 +311,7 @@ public:
         deliveringIrq = false;
         fibers.clear();
         gx.ResetState();
+        jit.Reset();
 
         // Zero BSS prima di copiare le sezioni: nei DOL CodeWarrior bss spanna anche .sdata/.sdata2!
         if (dol.bssAddress && dol.bssSize) {
@@ -470,80 +495,118 @@ public:
             }
         }
         frameReady = true;
+        xfbSeq.fetch_add(1, std::memory_order_release);
         return true;
+    }
+
+    inline void MaybeBootstrapBootFiber(uint32_t val) {
+        if (val != 0 && fibers.empty() && GetCurrentFiber() != idleFiber) {
+            EnsureBootFiber();
+            activeGuestThread = val;
+            fibers[val] = GuestFiber{ bootFiber, 0, false, 0 };
+        }
     }
 
     // ================= MEMORY ACCESS PRIMITIVES =================
     inline uint32_t Read32(uint32_t addr) {
-        if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
+        if (addr >= 0x80000000u && addr < 0x81800000u) {
+            return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem1 + (addr - 0x80000000u)));
+        }
+        if (addr >= 0x90000000u && addr < 0x93400000u) {
+            return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem2 + (addr - 0x90000000u)));
+        }
+        if ((addr & 0xFE000000u) == 0xCC000000u) {
             return HandleMMIO_Read(addr);
         }
         uint8_t top = (addr >> 24) & 0xF8;
         if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            uint32_t offset = addr & (MEM1_SIZE - 1);
-            return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem1 + offset));
+            return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem1 + (addr & (MEM1_SIZE - 1))));
         }
         uint8_t top2 = (addr >> 24) & 0xFC;
         if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            uint32_t offset = addr & (MEM2_SIZE - 1);
-            return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem2 + offset));
+            return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem2 + (addr & (MEM2_SIZE - 1))));
         }
         return 0;
     }
 
     inline void Write32(uint32_t addr, uint32_t val) {
+        if (addr >= 0x80000000u && addr < 0x81800000u) {
+            uint32_t offset = addr - 0x80000000u;
+            if (offset == 0x000000E4u) MaybeBootstrapBootFiber(val);
+            *reinterpret_cast<uint32_t*>(mem1 + offset) = WII_BYTESWAP32(val);
+            jit.InvalidateMem1Offset(offset);
+            return;
+        }
+        if (addr >= 0x90000000u && addr < 0x93400000u) {
+            uint32_t offset = addr - 0x90000000u;
+            *reinterpret_cast<uint32_t*>(mem2 + offset) = WII_BYTESWAP32(val);
+            jit.InvalidateMem2Offset(offset);
+            return;
+        }
         if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
             HandleWgPipeWrite(4u, val);
             return;
         }
-        if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
+        if ((addr & 0xFE000000u) == 0xCC000000u) {
             HandleMMIO_Write(addr, val, 4u);
             return;
         }
         uint8_t top = (addr >> 24) & 0xF8;
         if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
             uint32_t offset = addr & (MEM1_SIZE - 1);
-            if (offset == 0x000000E4u) {
-                if (val != 0 && fibers.empty() && GetCurrentFiber() != idleFiber) {
-                    EnsureBootFiber();
-                    activeGuestThread = val;
-                    fibers[val] = GuestFiber{ bootFiber, 0, false, 0 };
-                }
-            }
+            if (offset == 0x000000E4u) MaybeBootstrapBootFiber(val);
             *reinterpret_cast<uint32_t*>(mem1 + offset) = WII_BYTESWAP32(val);
+            jit.InvalidateMem1Offset(offset);
             return;
         }
         uint8_t top2 = (addr >> 24) & 0xFC;
         if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
             uint32_t offset = addr & (MEM2_SIZE - 1);
             *reinterpret_cast<uint32_t*>(mem2 + offset) = WII_BYTESWAP32(val);
+            jit.InvalidateMem2Offset(offset);
             return;
         }
     }
 
     inline uint16_t Read16(uint32_t addr) {
-        if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
+        if (addr >= 0x80000000u && addr < 0x81800000u) {
+            return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem1 + (addr - 0x80000000u)));
+        }
+        if (addr >= 0x90000000u && addr < 0x93400000u) {
+            return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem2 + (addr - 0x90000000u)));
+        }
+        if ((addr & 0xFE000000u) == 0xCC000000u) {
             return (uint16_t)HandleMMIO_Read(addr);
         }
         uint8_t top = (addr >> 24) & 0xF8;
         if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            uint32_t offset = addr & (MEM1_SIZE - 1);
-            return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem1 + offset));
+            return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem1 + (addr & (MEM1_SIZE - 1))));
         }
         uint8_t top2 = (addr >> 24) & 0xFC;
         if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            uint32_t offset = addr & (MEM2_SIZE - 1);
-            return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem2 + offset));
+            return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem2 + (addr & (MEM2_SIZE - 1))));
         }
         return 0;
     }
 
     inline void Write16(uint32_t addr, uint16_t val) {
+        if (addr >= 0x80000000u && addr < 0x81800000u) {
+            uint32_t offset = addr - 0x80000000u;
+            *reinterpret_cast<uint16_t*>(mem1 + offset) = WII_BYTESWAP16(val);
+            jit.InvalidateMem1Offset(offset);
+            return;
+        }
+        if (addr >= 0x90000000u && addr < 0x93400000u) {
+            uint32_t offset = addr - 0x90000000u;
+            *reinterpret_cast<uint16_t*>(mem2 + offset) = WII_BYTESWAP16(val);
+            jit.InvalidateMem2Offset(offset);
+            return;
+        }
         if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
             HandleWgPipeWrite(2u, val);
             return;
         }
-        if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
+        if ((addr & 0xFE000000u) == 0xCC000000u) {
             HandleMMIO_Write(addr, val, 2u);
             return;
         }
@@ -551,18 +614,26 @@ public:
         if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
             uint32_t offset = addr & (MEM1_SIZE - 1);
             *reinterpret_cast<uint16_t*>(mem1 + offset) = WII_BYTESWAP16(val);
+            jit.InvalidateMem1Offset(offset);
             return;
         }
         uint8_t top2 = (addr >> 24) & 0xFC;
         if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
             uint32_t offset = addr & (MEM2_SIZE - 1);
             *reinterpret_cast<uint16_t*>(mem2 + offset) = WII_BYTESWAP16(val);
+            jit.InvalidateMem2Offset(offset);
             return;
         }
     }
 
     inline uint8_t Read8(uint32_t addr) {
-        if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
+        if (addr >= 0x80000000u && addr < 0x81800000u) {
+            return mem1[addr - 0x80000000u];
+        }
+        if (addr >= 0x90000000u && addr < 0x93400000u) {
+            return mem2[addr - 0x90000000u];
+        }
+        if ((addr & 0xFE000000u) == 0xCC000000u) {
             return (uint8_t)HandleMMIO_Read(addr);
         }
         uint8_t top = (addr >> 24) & 0xF8;
@@ -577,22 +648,38 @@ public:
     }
 
     inline void Write8(uint32_t addr, uint8_t val) {
+        if (addr >= 0x80000000u && addr < 0x81800000u) {
+            uint32_t offset = addr - 0x80000000u;
+            mem1[offset] = val;
+            jit.InvalidateMem1Offset(offset);
+            return;
+        }
+        if (addr >= 0x90000000u && addr < 0x93400000u) {
+            uint32_t offset = addr - 0x90000000u;
+            mem2[offset] = val;
+            jit.InvalidateMem2Offset(offset);
+            return;
+        }
         if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
             HandleWgPipeWrite(1u, val);
             return;
         }
-        if ((addr & 0xFF000000) == 0xCC000000 || (addr & 0xFF000000) == 0xCD000000) {
+        if ((addr & 0xFE000000u) == 0xCC000000u) {
             HandleMMIO_Write(addr, val, 1u);
             return;
         }
         uint8_t top = (addr >> 24) & 0xF8;
         if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            mem1[addr & (MEM1_SIZE - 1)] = val;
+            uint32_t offset = addr & (MEM1_SIZE - 1);
+            mem1[offset] = val;
+            jit.InvalidateMem1Offset(offset);
             return;
         }
         uint8_t top2 = (addr >> 24) & 0xFC;
         if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            mem2[addr & (MEM2_SIZE - 1)] = val;
+            uint32_t offset = addr & (MEM2_SIZE - 1);
+            mem2[offset] = val;
+            jit.InvalidateMem2Offset(offset);
             return;
         }
     }
@@ -700,15 +787,26 @@ public:
         if (base == 0u || end <= base || rptr < base || rptr > end + 3u || wptr < base || wptr > end + 3u) return;
         if (rptr == wptr) return;
         uint32_t limit = (end - base) + 4u;
-        for (uint32_t n = 0; n < limit && rptr != wptr; ++n) {
-            uint32_t va = (rptr >= 0x10000000u) ? (0x90000000u | (rptr & 0x03FFFFFFu)) : (0x80000000u | (rptr & 0x01FFFFFFu));
-            gx.WriteByte(Read8(va));
-            ++rptr;
-            if (rptr > end + 3u) rptr = base;
-            if ((cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed && rptr == brk) {
-                cpBpArmed = true;
-                cpBpReadyTb = GetTimeBaseTicks() + 12000ULL;
-                break;
+        const bool checkBp = (cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed;
+        if (!checkBp) {
+            for (uint32_t n = 0; n < limit && rptr != wptr; ++n) {
+                uint32_t va = (rptr >= 0x10000000u) ? (0x90000000u | (rptr & 0x03FFFFFFu)) : (0x80000000u | (rptr & 0x01FFFFFFu));
+                gx.EnqueueByte(Read8(va));
+                ++rptr;
+                if (rptr > end + 3u) rptr = base;
+            }
+            gx.FlushFifo();
+        } else {
+            for (uint32_t n = 0; n < limit && rptr != wptr; ++n) {
+                uint32_t va = (rptr >= 0x10000000u) ? (0x90000000u | (rptr & 0x03FFFFFFu)) : (0x80000000u | (rptr & 0x01FFFFFFu));
+                gx.WriteByte(Read8(va));
+                ++rptr;
+                if (rptr > end + 3u) rptr = base;
+                if (rptr == brk) {
+                    cpBpArmed = true;
+                    cpBpReadyTb = GetTimeBaseTicks() + 12000ULL;
+                    break;
+                }
             }
         }
         SetCp32(0x38u, rptr);
@@ -717,6 +815,7 @@ public:
     }
 
     inline void HandleWgPipeWrite(uint32_t sizeBytes, uint32_t val) {
+        ++g_Prof.wgCalls;
         if (!disc.isOpen) {
             if (sizeBytes == 4u) gx.WriteWord(val);
             else if (sizeBytes == 2u) gx.WriteHalf((uint16_t)val);
@@ -796,6 +895,8 @@ public:
     }
 
     inline void ProcessAxCommandList(uint32_t listAddr) {
+        ++g_Prof.axCalls;
+        struct AxScope { uint64_t t0; ~AxScope() { g_Prof.usAx += ProfUs() - t0; } } axScope{ ProfUs() };
         if (!disc.isOpen || listAddr == 0u) return;
 
         auto readU8P = [&](uint32_t phys) -> uint8_t {
@@ -1406,7 +1507,8 @@ public:
     }
 
     // ================= ESECUZIONE NATIVA & FALLBACK CPU =================
-    bool Step(PPCContext* ctx, bool* outReturned = nullptr, std::vector<uint32_t>* interpCallStack = nullptr);
+    bool Step(PPCContext* ctx, bool* outReturned = nullptr, std::vector<uint32_t>* interpCallStack = nullptr,
+              bool* outBranched = nullptr, uint32_t preInstr = 0, bool hasPreInstr = false);
 
     void Execute(PPCContext* ctx, uint32_t startAddr, uint64_t maxInstructions = 0) {
         ctx->pc = startAddr;
@@ -1433,6 +1535,7 @@ public:
     }
 
     inline void DispatchIndirectBranch(PPCContext* ctx, uint32_t targetAddress) {
+        ++g_Prof.dispCalls;
         if (targetAddress == MAGIC_IRQ_RETURN) {
             ctx->pc = MAGIC_IRQ_RETURN;
             return;
@@ -1469,41 +1572,142 @@ public:
                     " r3=" + HexStr(ctx->r[3]) + " r4=" + HexStr(ctx->r[4]));
             }
         }
+        ++g_Prof.dispLoopCalls;
         ctx->pc = targetAddress;
         std::vector<uint32_t> interpCallStack;
         interpCallStack.reserve(64);
-        uint64_t maxSteps = 2000000000ULL;
-        while (ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN && maxSteps-- > 0) {
+        uint32_t cachedPage = ~0u;
+        const uint8_t* cachedPagePtr = nullptr;
+        auto unwindCallStack = [&](uint32_t targetPc) -> bool {
+            if (interpCallStack.empty() || targetPc == MAGIC_IRQ_RETURN) return false;
+            if (targetPc == interpCallStack.back()) { interpCallStack.pop_back(); return true; }
+            for (size_t k = interpCallStack.size(); k > 0; --k) {
+                if (interpCallStack[k - 1] == targetPc) { interpCallStack.resize(k - 1); return true; }
+            }
+            return false;
+        };
+        while (ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
+            if (interpCallStack.size() >= 180) {
+                Log("[RSO] Stopping runaway RSO recursion depth=" + std::to_string(interpCallStack.size()) + " sp=" + HexStr(ctx->r[1]));
+                break;
+            }
+            uint64_t jitSteps = 0;
+            uint8_t jitExit = 0;
+            if (jit.RunOrCompile(ctx, mem1, mem2, dispatchTable, (uint32_t)(MEM1_SIZE / 4), jitSteps, jitExit)) {
+                g_Prof.stepCalls += jitSteps;
+                g_Prof.jitSteps += jitSteps;
+                uint32_t prevBucket = pollCounter >> 10;
+                pollCounter += (uint32_t)jitSteps;
+                bool needIrq = (prevBucket != (pollCounter >> 10));
+                bool shouldReturn = false;
+
+                if (jitExit == PPCJitX64::EXIT_RETURN) {
+                    if (!interpCallStack.empty() && ctx->pc != MAGIC_IRQ_RETURN) {
+                        unwindCallStack(ctx->pc);
+                    } else {
+                        shouldReturn = true;
+                    }
+                } else if (jitExit == PPCJitX64::EXIT_CALL) {
+                    uint32_t target = ctx->pc;
+                    if (!IsValidCodeTarget(target)) {
+                        static uint32_t s_badJitCallLogs = 0;
+                        if (s_badJitCallLogs < 16) {
+                            ++s_badJitCallLogs;
+                            Log("[WARN] Branch indiretto non valido: target=" + HexStr(target) + " LR=" + HexStr(ctx->lr));
+                        }
+                        ctx->pc = ctx->lr;
+                    } else if (target != MAGIC_IRQ_RETURN) {
+                        uint8_t top = (target >> 24) & 0xF8;
+                        bool calledNative = false;
+                        if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
+                            uint32_t idx = (target & (MEM1_SIZE - 1)) >> 2;
+                            if (idx < (MEM1_SIZE / 4) && dispatchTable[idx]) {
+                                uint32_t retPc = ctx->lr;
+                                dispatchTable[idx](ctx);
+                                calledNative = true;
+                                if (rfiUnwind) return;
+                                if (ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) ctx->pc = retPc;
+                            }
+                        }
+                        if (!calledNative) {
+                            interpCallStack.push_back(ctx->lr);
+                        }
+                    }
+                } else if (jitExit == PPCJitX64::EXIT_BRANCH && ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
+                    uint8_t curTop = (ctx->pc >> 24) & 0xF8;
+                    if (IsValidCodeTarget(ctx->pc) && (curTop == 0x80 || curTop == 0x00 || curTop == 0xC0 || curTop == 0xE0)) {
+                        uint32_t curIdx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
+                        if (curIdx < (MEM1_SIZE / 4) && dispatchTable[curIdx]) {
+                            dispatchTable[curIdx](ctx);
+                            if (rfiUnwind) return;
+                            if (!interpCallStack.empty()) {
+                                ctx->pc = ctx->lr;
+                                unwindCallStack(ctx->pc);
+                            } else {
+                                shouldReturn = true;
+                            }
+                        }
+                    }
+                }
+
+                if (needIrq && disc.isOpen && !deliveringIrq && (ctx->msr & 0x8000u) && ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
+                    CheckPendingInterrupts(ctx);
+                    if (rfiUnwind || ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) return;
+                }
+                if (shouldReturn) return;
+                continue;
+            }
             if (disc.isOpen && !deliveringIrq && (ctx->msr & 0x8000u) && ((++pollCounter & 0x3FFu) == 0u)) {
-                if ((pollCounter & 0xFFFFu) == 0u) Sleep(1);
                 CheckPendingInterrupts(ctx);
                 if (rfiUnwind || ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) return;
             }
-            uint8_t curTop = (ctx->pc >> 24) & 0xF8;
-            if (curTop == 0x80 || curTop == 0x00 || curTop == 0xC0 || curTop == 0xE0) {
-                uint32_t curIdx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
-                if (curIdx < (MEM1_SIZE / 4)) {
-                    auto func = dispatchTable[curIdx];
-                    if (func) {
-                        func(ctx);
+            uint32_t page = ctx->pc & ~0xFFFu;
+            if (page != cachedPage) {
+                cachedPage = page;
+                if (page >= 0x80000000u && page < 0x88000000u) {
+                    cachedPagePtr = mem1 + (page - 0x80000000u);
+                } else if (page >= 0x90000000u && page < 0x93400000u) {
+                    cachedPagePtr = mem2 + (page - 0x90000000u);
+                } else if (page < 0x01800000u) {
+                    cachedPagePtr = mem1 + page;
+                } else if (page >= 0x10000000u && page < 0x13400000u) {
+                    cachedPagePtr = mem2 + (page - 0x10000000u);
+                } else {
+                    cachedPagePtr = nullptr;
+                }
+            }
+            uint32_t instr = cachedPagePtr
+                ? WII_BYTESWAP32(*reinterpret_cast<const uint32_t*>(cachedPagePtr + (ctx->pc & 0xFFFu)))
+                : Read32(ctx->pc);
+
+            bool returned = false;
+            bool branched = false;
+            ++g_Prof.stepCalls;
+            ++g_Prof.interpSteps;
+            uint32_t opTop = (instr >> 26) & 63u;
+            ++g_Prof.stepOpCounts[opTop];
+            if (opTop == 31u) ++g_Prof.xo31Counts[(instr >> 1) & 0x3FFu];
+            else if (opTop == 63u) ++g_Prof.xo63Counts[(instr >> 1) & 0x3FFu];
+            bool ok = Step(ctx, &returned, &interpCallStack, &branched, instr, true);
+            if (!ok) break;
+            if (rfiUnwind) return;
+            if (returned && interpCallStack.empty()) return;
+            if (branched && ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
+                uint8_t curTop = (ctx->pc >> 24) & 0xF8;
+                if (IsValidCodeTarget(ctx->pc) && (curTop == 0x80 || curTop == 0x00 || curTop == 0xC0 || curTop == 0xE0)) {
+                    uint32_t curIdx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
+                    if (curIdx < (MEM1_SIZE / 4) && dispatchTable[curIdx]) {
+                        dispatchTable[curIdx](ctx);
                         if (rfiUnwind) return;
                         if (!interpCallStack.empty()) {
                             ctx->pc = ctx->lr;
-                            if (ctx->pc == interpCallStack.back()) interpCallStack.pop_back();
+                            unwindCallStack(ctx->pc);
                             continue;
                         }
                         return;
                     }
                 }
             }
-            if (interpCallStack.size() >= 180) {
-                Log("[RSO] Stopping runaway RSO recursion depth=" + std::to_string(interpCallStack.size()) + " sp=" + HexStr(ctx->r[1]));
-                break;
-            }
-            bool returned = false;
-            if (!Step(ctx, &returned, &interpCallStack)) break;
-            if (rfiUnwind) return;
-            if (returned && interpCallStack.empty()) return;
         }
     }
 
@@ -1536,7 +1740,9 @@ inline void CALLBACK GuestIdleFiberTrampoline(LPVOID) {
             g_Memory.rfiUnwind = false;
             g_Memory.deliveringIrq = false;
             if (g_Memory.activeGuestThread == 0) {
+                uint64_t ti0 = ProfUs();
                 Sleep(1);
+                g_Prof.usSleepIdle += ProfUs() - ti0;
             }
         }
     }
@@ -1689,6 +1895,7 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
 
     deliveringIrq = true;
     for (int iter = 0; iter < 32; ++iter) {
+        deliveringIrq = true;
         uint32_t srNow = ComputePiIntSr();
         uint32_t pending = srNow & piIntMr;
         if (pending == 0 || !(ctx->msr & 0x8000u)) break;
@@ -1736,9 +1943,6 @@ inline void PumpInterruptsIfNeeded(PPCContext* ctx) {
     if (!g_Memory.disc.isOpen || g_Memory.deliveringIrq) return;
     if ((ctx->msr & 0x8000u) == 0) return;
     if ((++g_Memory.pollCounter & 0x3FFu) == 0u) {
-        if ((g_Memory.pollCounter & 0xFFFFu) == 0u) {
-            Sleep(1);
-        }
         g_Memory.CheckPendingInterrupts(ctx);
     }
 }
@@ -2214,7 +2418,9 @@ inline void QuantizeStore(PPCContext* ctx, uint32_t fS, uint32_t addr, bool w, u
     }
 }
 
-inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vector<uint32_t>* interpCallStack) {
+inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vector<uint32_t>* interpCallStack,
+                                   bool* outBranched, uint32_t preInstr, bool hasPreInstr) {
+    if (outBranched) *outBranched = false;
     auto DispatchCallInLoop = [&](uint32_t target) -> uint32_t {
         if (interpCallStack) {
             if (!IsValidCodeTarget(target)) {
@@ -2244,21 +2450,23 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vect
         return 0;
     };
 
-    uint8_t top = (ctx->pc >> 24) & 0xF8;
-    if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
-        uint32_t idx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
-        if (idx < (MEM1_SIZE / 4)) {
-            auto func = dispatchTable[idx];
-            if (func) {
-                func(ctx);
-                if (!rfiUnwind) ctx->pc = ctx->lr;
-                if (outReturned) *outReturned = true;
-                return true;
+    if (!interpCallStack) {
+        uint8_t top = (ctx->pc >> 24) & 0xF8;
+        if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
+            uint32_t idx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
+            if (idx < (MEM1_SIZE / 4)) {
+                auto func = dispatchTable[idx];
+                if (func) {
+                    func(ctx);
+                    if (!rfiUnwind) ctx->pc = ctx->lr;
+                    if (outReturned) *outReturned = true;
+                    return true;
+                }
             }
         }
     }
 
-    uint32_t instr = Read32(ctx->pc);
+    uint32_t instr = hasPreInstr ? preInstr : Read32(ctx->pc);
     if (instr == 0) {
         ctx->pc += 4;
         return true;
@@ -2301,10 +2509,12 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vect
                     uint32_t flatTarget = DispatchCallInLoop(target);
                     if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
                     if (flatTarget != 0) { ctx->pc = flatTarget; return true; }
-                    if (ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
+                    if (ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
                     ctx->pc = next_pc;
                     return true;
                 }
+            } else {
+                if (outBranched) *outBranched = true;
             }
             next_pc = target;
             break;
@@ -2315,17 +2525,19 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vect
             uint32_t target = (instr & 2) ? bd : (ctx->pc + bd);
             uint32_t bo = (instr >> 21) & 0x1F;
             uint32_t bi = (instr >> 16) & 0x1F;
+            if (instr & 1) ctx->lr = next_pc;
             if (EvaluateCondition(ctx, bo, bi)) {
                 if (instr & 1) {
-                    ctx->lr = next_pc;
                     if (target != next_pc) {
                         uint32_t flatTarget = DispatchCallInLoop(target);
                         if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
                         if (flatTarget != 0) { ctx->pc = flatTarget; return true; }
-                        if (ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
+                        if (ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
                         ctx->pc = next_pc;
                         return true;
                     }
+                } else {
+                    if (outBranched) *outBranched = true;
                 }
                 next_pc = target;
             }
@@ -2342,7 +2554,7 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vect
                         uint32_t flatTarget = DispatchCallInLoop(target);
                         if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
                         if (flatTarget != 0) { ctx->pc = flatTarget; return true; }
-                        if (ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
+                        if (ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
                         ctx->pc = next_pc;
                         return true;
                     }
@@ -2366,17 +2578,18 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vect
             } else if (xo10 == 528) { // bctr / bctrl
                 uint32_t bo = (instr >> 21) & 0x1F;
                 uint32_t bi = (instr >> 16) & 0x1F;
+                if (instr & 1) ctx->lr = next_pc;
                 if (EvaluateCondition(ctx, bo, bi)) {
                     uint32_t target = ctx->ctr;
                     if (instr & 1) {
-                        ctx->lr = next_pc;
                         uint32_t flatTarget = DispatchCallInLoop(target);
                         if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
                         if (flatTarget != 0) { ctx->pc = flatTarget; return true; }
-                        if (ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
+                        if (ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) { if (outReturned) *outReturned = true; return true; }
                         ctx->pc = next_pc;
                         return true;
                     }
+                    if (outBranched) *outBranched = true;
                     next_pc = target;
                 }
             } else if (xo10 == 0) { // mcrf
@@ -3086,6 +3299,21 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vect
                     break;
                 case 146: // mtmsr
                     PPC_SetMSR(ctx, ctx->r[rD]);
+                    if (ConsumeWokeFromIdle(ctx)) {
+                        if (ctx->pc == MAGIC_IRQ_RETURN || ctx->pc == 0) {
+                            if (outReturned) *outReturned = true;
+                            return true;
+                        }
+                        if (interpCallStack) {
+                            for (size_t k = interpCallStack->size(); k > 0; --k) {
+                                if ((*interpCallStack)[k - 1] == ctx->pc) {
+                                    interpCallStack->resize(k - 1);
+                                    break;
+                                }
+                            }
+                        }
+                        next_pc = ctx->pc;
+                    }
                     break;
                 case 210: // mtsr
                     ctx->sr[rA & 15u] = ctx->r[rD];
@@ -3121,9 +3349,12 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vect
                 case 1014: // dcbz
                     PPC_Dcbz((rA == 0 ? 0 : ctx->r[rA]) + ctx->r[rB]);
                     break;
+                case 982: // icbi
+                    jit.InvalidateRange((rA == 0 ? 0u : ctx->r[rA]) + ctx->r[rB]);
+                    break;
                 case 54: case 86: case 246: case 278: case 306: case 370:
                 case 470: case 566: case 598: case 758: case 854: case 978:
-                case 982: case 1010:
+                case 1010:
                     // cache / sync / tlb nops
                     break;
                 default: {

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include "wii_types.hpp"
 #include "wbfs_reader.hpp"
 
@@ -652,6 +653,8 @@ public:
     uint64_t lastHidTick = 0;
     int btLogCount = 0;
     uint64_t aclReportsDelivered = 0;
+    std::atomic<uint8_t> playerLeds{0};
+    std::atomic<bool> rumbleActive{false};
 
     void PushLog(const std::string& s) {
         if (btLogCount < 96) {
@@ -725,7 +728,8 @@ public:
 
     std::vector<uint8_t> BuildStatusReport(const WiiBtPadInput& pad) {
         uint16_t b = WiimoteWireButtons(pad.buttons);
-        uint8_t flags = extNunchukAttached ? 0x02 : 0x00;
+        uint8_t leds = (uint8_t)(playerLeds.load(std::memory_order_relaxed) & 0x0Fu);
+        uint8_t flags = (uint8_t)((extNunchukAttached ? 0x02u : 0x00u) | (leds << 4));
         return { 0xA1, 0x20, (uint8_t)(b & 0xFF), (uint8_t)(b >> 8), flags, 0x00, 0x00, 0xFF };
     }
 
@@ -750,6 +754,8 @@ public:
                 extCryptoEnabled = false;
                 extCryptoReady = false;
                 extKeyMask = 0;
+                playerLeds.store(0, std::memory_order_relaxed);
+                rumbleActive.store(false, std::memory_order_relaxed);
                 PushCmdComplete(opcode, { 0x00 });
                 break;
             case 0x1001: // Read_Local_Version_Information
@@ -843,6 +849,8 @@ public:
                 aclConnected = false;
                 ctrlOpen = false;
                 intrOpen = false;
+                playerLeds.store(0, std::memory_order_relaxed);
+                rumbleActive.store(false, std::memory_order_relaxed);
                 hciEventQueue.push_back({
                     0x05, 0x04, 0x00,
                     (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
@@ -1024,6 +1032,25 @@ public:
             char logbuf[64];
             snprintf(logbuf, sizeof(logbuf), "[BT-HID] cid=0x%04X hdr=0x%02X rep=0x%02X len=%u", cid, hdr, repId, len);
             PushLog(logbuf);
+            // Bit 0 of payload byte 0 sets rumble on every Wiimote output report (0x10..0x1A).
+            if (repId >= 0x10 && repId <= 0x1A && len >= 11) {
+                const bool newRumble = (data[10] & 0x01u) != 0;
+                const bool rumbleChanged = (newRumble != rumbleActive.load(std::memory_order_relaxed));
+                rumbleActive.store(newRumble, std::memory_order_relaxed);
+                bool ledsChanged = false;
+                if (repId == 0x11) {
+                    const uint8_t newLeds = (uint8_t)((data[10] >> 4) & 0x0Fu);
+                    ledsChanged = (newLeds != playerLeds.load(std::memory_order_relaxed));
+                    playerLeds.store(newLeds, std::memory_order_relaxed);
+                }
+                if (rumbleChanged || ledsChanged) {
+                    char fbuf[64];
+                    snprintf(fbuf, sizeof(fbuf), "[BT-HID] LED=0x%X rumble=%d",
+                             (unsigned)playerLeds.load(std::memory_order_relaxed),
+                             rumbleActive.load(std::memory_order_relaxed) ? 1 : 0);
+                    PushLog(fbuf);
+                }
+            }
             if (repId == 0x12 && len >= 12) { // Set Data Reporting Mode
                 reportMode = data[11];
                 PushAclL2cap(intrDcid, { 0xA1, 0x22, (uint8_t)(pad.buttons & 0xFF), (uint8_t)(pad.buttons >> 8), 0x12, 0x00 });

@@ -43,24 +43,77 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
     )
 endif()
 
-# 4. Interfaccia Grafica con Console in Tempo Reale (Studio GUI)
+# 3b. Runtime Standalone Universale (JIT x86-64 per conversione 2-click senza compilatore)
+add_executable(WiiRuntimeStub WIN32
+    src/runtime/native_main.cpp
+    src/runtime/standalone_entry.cpp
+)
+target_compile_definitions(WiiRuntimeStub PRIVATE WII_STANDALONE_RUNTIME)
+if(MSVC)
+    target_compile_options(WiiRuntimeStub PRIVATE /bigobj /MP)
+    set_property(TARGET WiiRuntimeStub PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+target_link_libraries(WiiRuntimeStub PRIVATE
+    WiiNativeRuntime
+    d3d12
+    dxgi
+    d3dcompiler
+    xaudio2
+    xinput
+    bcrypt
+)
+add_custom_command(TARGET WiiRuntimeStub POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:WiiRuntimeStub>"
+        "${CMAKE_CURRENT_BINARY_DIR}/WiiRuntimeStub_embed.exe"
+    COMMENT "Staging WiiRuntimeStub_embed.exe for WiiRecomp_Studio resources"
+)
+
+# 4. Interfaccia Grafica con Console in Tempo Reale (Studio GUI standalone 2-click)
+set_source_files_properties(src/gui/studio.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/WiiRuntimeStub_embed.exe"
+)
 add_executable(WiiRecomp_Studio WIN32
     src/gui/main_gui.cpp
+    src/gui/studio.rc
 )
+add_dependencies(WiiRecomp_Studio WiiRuntimeStub)
+target_include_directories(WiiRecomp_Studio PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+if(MSVC)
+    target_compile_options(WiiRecomp_Studio PRIVATE /MP)
+    set_property(TARGET WiiRecomp_Studio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 target_link_libraries(WiiRecomp_Studio PRIVATE
     comctl32
     dwmapi
     shell32
 )
 
-# 5. Test di regressione del loader REL (richiede Python 3 per generare il modulo)
-option(WII_BUILD_TESTS "Build REL loader regression test" ON)
+# 5. Test di regressione (REL loader, Wiimote feedback, WiiPack)
+option(WII_BUILD_TESTS "Build regression tests" ON)
 if(WII_BUILD_TESTS)
+    enable_testing()
+
     add_executable(test_rel_loader tests/test_rel_loader.cpp)
     target_include_directories(test_rel_loader PRIVATE include)
     if(MSVC)
         target_compile_options(test_rel_loader PRIVATE /MP)
     endif()
+
+    add_executable(test_wiimote_feedback tests/test_wiimote_feedback.cpp)
+    target_include_directories(test_wiimote_feedback PRIVATE include)
+    target_link_libraries(test_wiimote_feedback PRIVATE bcrypt xinput)
+    if(MSVC)
+        target_compile_options(test_wiimote_feedback PRIVATE /MP)
+    endif()
+    add_test(NAME wiimote_feedback COMMAND test_wiimote_feedback)
+
+    add_executable(test_wiipack tests/test_wiipack.cpp)
+    target_include_directories(test_wiipack PRIVATE include)
+    if(MSVC)
+        target_compile_options(test_wiipack PRIVATE /MP)
+    endif()
+    add_test(NAME wiipack COMMAND test_wiipack)
 
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.
     add_library(rel_runtime_compile_check OBJECT tests/rel_runtime_compile.cpp)
@@ -81,7 +134,6 @@ if(WII_BUILD_TESTS)
         add_custom_target(generate_test_rel DEPENDS "${WII_TEST_REL}")
         add_dependencies(test_rel_loader generate_test_rel)
 
-        enable_testing()
         add_test(NAME rel_loader COMMAND test_rel_loader "${WII_TEST_REL}")
     else()
         message(WARNING "Python 3 not found: test_rel_loader built but not registered with CTest")

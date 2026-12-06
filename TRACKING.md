@@ -1,10 +1,10 @@
 # AnyWii Tracking
 
-**Analyzed:** 2026-12-05
+**Analyzed:** 2026-12-06
 
-**Summary:** 60 total, 28 done, 22 wip, 10 todo
+**Summary:** 60 total, 29 done, 22 wip, 9 todo
 
-**Progress:** `[###########-------------]` 47%
+**Progress:** `[############------------]` 48%
 
 ## CPU Broadway (PowerPC 750CL)
 
@@ -80,7 +80,7 @@
 | `wip` | `06.043` Nunchuk | stick e accelerometro | Stick and C/Z work. The Nunchuk accelerometer is not exposed to the host and extension hot-plug is fixed. | `include/input_manager.hpp (nunchukStickX/Y, btnC/btnZ)`<br>`include/ios_ipc.hpp (Nunchuk extension ID/calibration and reports)` |
 | `todo` | `06.044` Classic Controller | stick analogici e trigger | No Classic Controller extension report or host mapping. Games requiring it see no attachment. |  |
 | `todo` | `06.045` Wii MotionPlus | giroscopio | MotionPlus register space (0xA60000) is explicitly answered with a HID read error. No gyro support. |  |
-| `todo` | `06.046` Rumble e LED del Wiimote | vibrazione e indicatore giocatore | Output report 0x11 (rumble/LED) is received but only ACKed; rumble and player LEDs are never applied. Wire it to XInput vibration and a status indicator. |  |
+| `done` | `06.046` Rumble e LED del Wiimote | vibrazione e indicatore giocatore | Player 1-4 LEDs and rumble are wired to the window title indicator and XInput slot 0. Only slot 0 is mapped, matching InputManager. | `include/ios_ipc.hpp (DeviceUsbBt::HandleAclOut decodes 0x11 LEDs and bit-0 rumble on 0x10-0x1A; BuildStatusReport reflects LED flags)`<br>`include/input_manager.hpp (InputManager::ApplyFeedback/Shutdown -&gt; XInputSetState; FormatWiimoteWindowTitle)`<br>`src/runtime/native_main.cpp (syncs playerLeds/rumble to g_Input.ApplyFeedback and SetWindowTextW; calls g_Input.Shutdown on exit)`<br>`tests/test_wiimote_feedback.cpp + native_runtime.log ([BT-HID] LED=0x1 rumble=0 on FIFA 15)` |
 | `todo` | `06.047` Controller GameCube | porte PAD per i giochi retrocompatibili | No SI/PAD emulation or GameCube controller host mapping. Retrocompatible titles cannot use the PAD ports. |  |
 
 ## Strumenti del progetto
@@ -126,4 +126,4 @@
 | --- | --- | --- | --- | --- |
 | `wip` | `X006` Motore mod (widescreen/FPS/FOV) | hook C++ e patch di aspect ratio, framerate e FOV | Hooks are used for diagnostics. PatchProjectionMatrix and framerate/FOV patches are not wired into the GX pipeline. | `include/mod_engine.hpp (ModEngine::RegisterPreHook/RegisterPostHook, PatchProjectionMatrix)`<br>`src/runtime/native_main.cpp (g_ModEngine.RegisterPreHook(0x80024C60))` |
 | `done` | `X007` Profiler runtime | contatori FPS, passi JIT, tempi GX/AX e heartbeat | Per-subsystem timings are coarse and always-on; there is no in-game overlay or export. | `include/wii_types.hpp (ProfCounters, g_Prof, ProfUs)`<br>`src/runtime/native_main.cpp ([PROF] and [HEARTBEAT] logging)`<br>`native_runtime.log ([PROF] xfb=120(60.0fps) ... gxProc/gxRast/gxTex)` |
-| `done` | `X008` WiiRecomp Studio (GUI) | GUI Win32 per selezionare il DOL, ricompilare e avviare il gioco | Basic Win32 GUI. No project/settings editor or per-game profiles. | `src/gui/main_gui.cpp (CMake pipeline, console pipe, build/run buttons)`<br>`WiiRecomp_Studio.exe and WiiRecompStudio.exe present` |
+| `done` | `X008` WiiRecomp Studio (GUI) | GUI Win32 per selezionare il DOL, ricompilare e avviare il gioco | Supports 2-click standalone Windows .exe export without a compiler as well as developer AOT C++/MSVC builds. No per-game profile editor yet. | `src/gui/main_gui.cpp + src/gui/studio.rc (standalone 2-click converter embedding WiiRuntimeStub, plus AOT CMake pipeline)`<br>`include/wiipack.hpp + src/runtime/standalone_entry.cpp (self-contained .dol/.wbfs/.iso packing and JIT runtime)`<br>`tests/test_wiipack.cpp (round-trip pack/unpack regression test)` |

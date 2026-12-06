@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 #include <mutex>
+#include <atomic>
 #include <cstdio>
 #include <iostream>
 #include <windows.h>
@@ -174,5 +175,43 @@ struct alignas(64) PPCContext {
 };
 
 extern PPCContext g_GameContext;
+
+struct ProfCounters {
+    uint64_t stepCalls = 0;
+    uint64_t usSleepIdle = 0;
+    uint64_t usGxProcess = 0;
+    uint64_t usGxRaster = 0;
+    uint64_t usGxTex = 0;
+    uint64_t usGxCopy = 0;
+    uint64_t triCount = 0;
+    uint64_t pxCount = 0;
+    uint64_t gxFlushes = 0;
+    std::atomic<uint64_t> slowTevPx{0};
+    std::atomic<uint64_t> perspPx{0};
+    uint64_t texHits = 0;
+    uint64_t texMisses = 0;
+    std::atomic<uint64_t> xfbCount{0};
+    uint64_t uiFrames = 0;
+    uint64_t usUiRender = 0;
+    uint64_t usSaveBmp = 0;
+    uint64_t jitSteps = 0;
+    uint64_t interpSteps = 0;
+    uint64_t jitCompiles = 0;
+    uint64_t jitInvals = 0;
+    uint64_t stepOpCounts[64]{};
+    uint64_t usWgPipe = 0, wgCalls = 0, usStep = 0, usJitRaw = 0, usAx = 0, axCalls = 0, usIrqPoll = 0;
+    uint64_t dispCalls = 0, dispLoopCalls = 0;
+    uint64_t usRastPar = 0, usRastMainWork = 0, usRastSeq = 0, flPar = 0, flSeq = 0;
+    uint64_t peBboxPx[4]{}, peTriCnt[4]{}, tevGenTri = 0, tevGenBbox = 0;
+    uint64_t xo31Counts[1024]{}, xo63Counts[1024]{};
+};
+inline ProfCounters g_Prof{};
+
+inline uint64_t ProfUs() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (uint64_t)((double)c.QuadPart * 1000000.0 / (double)f.QuadPart);
+}
 
 } // namespace WiiPort

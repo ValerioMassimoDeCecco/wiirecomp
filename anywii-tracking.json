@@ -17,13 +17,13 @@
   "project": {
     "name": "AnyWii",
     "target": "native conversion of Wii executables (PowerPC Broadway to x86-64)",
-    "analyzed_at": "2026-12-05"
+    "analyzed_at": "2026-12-06"
   },
   "summary": {
     "total": 60,
-    "done": 28,
+    "done": 29,
     "wip": 22,
-    "todo": 10
+    "todo": 9
   },
   "items": [
     {
@@ -550,9 +550,14 @@
       "category": "Input",
       "name": "Rumble e LED del Wiimote",
       "description": "vibrazione e indicatore giocatore",
-      "status": "todo",
-      "evidence": [],
-      "notes": "Output report 0x11 (rumble/LED) is received but only ACKed; rumble and player LEDs are never applied. Wire it to XInput vibration and a status indicator."
+      "status": "done",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceUsbBt::HandleAclOut decodes 0x11 LEDs and bit-0 rumble on 0x10-0x1A; BuildStatusReport reflects LED flags)",
+        "include/input_manager.hpp (InputManager::ApplyFeedback/Shutdown -> XInputSetState; FormatWiimoteWindowTitle)",
+        "src/runtime/native_main.cpp (syncs playerLeds/rumble to g_Input.ApplyFeedback and SetWindowTextW; calls g_Input.Shutdown on exit)",
+        "tests/test_wiimote_feedback.cpp + native_runtime.log ([BT-HID] LED=0x1 rumble=0 on FIFA 15)"
+      ],
+      "notes": "Player 1-4 LEDs and rumble are wired to the window title indicator and XInput slot 0. Only slot 0 is mapped, matching InputManager."
     },
     {
       "id": "06.047",
@@ -710,10 +715,11 @@
       "description": "GUI Win32 per selezionare il DOL, ricompilare e avviare il gioco",
       "status": "done",
       "evidence": [
-        "src/gui/main_gui.cpp (CMake pipeline, console pipe, build/run buttons)",
-        "WiiRecomp_Studio.exe and WiiRecompStudio.exe present"
+        "src/gui/main_gui.cpp + src/gui/studio.rc (standalone 2-click converter embedding WiiRuntimeStub, plus AOT CMake pipeline)",
+        "include/wiipack.hpp + src/runtime/standalone_entry.cpp (self-contained .dol/.wbfs/.iso packing and JIT runtime)",
+        "tests/test_wiipack.cpp (round-trip pack/unpack regression test)"
       ],
-      "notes": "Basic Win32 GUI. No project/settings editor or per-game profiles."
+      "notes": "Supports 2-click standalone Windows .exe export without a compiler as well as developer AOT C++/MSVC builds. No per-game profile editor yet."
     },
     {
       "id": "X009",

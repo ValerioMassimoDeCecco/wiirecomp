@@ -16,6 +16,9 @@ public:
     // Hooks per sostituire o estendere funzioni originali a runtime
     std::unordered_map<uint32_t, FunctionHookCallback> preHooks;
     std::unordered_map<uint32_t, std::function<void(PPCContext*)>> postHooks;
+    uint32_t singlePreAddr = 0;
+    bool singlePreOnly = false;
+    FunctionHookCallback singlePreCb;
 
     // Impostazioni Widescreen e Frame Pacing
     float targetAspectRatio = 16.0f / 9.0f; // Supporto 16:9 nativo o 21:9 Ultrawide
@@ -25,6 +28,14 @@ public:
     // Registra un hook C++ prima che una specifica funzione venga eseguita
     void RegisterPreHook(uint32_t ppcAddress, FunctionHookCallback callback) {
         preHooks[ppcAddress] = callback;
+        if (preHooks.size() == 1) {
+            singlePreAddr = ppcAddress;
+            singlePreCb = callback;
+            singlePreOnly = true;
+        } else {
+            singlePreOnly = false;
+            singlePreCb = nullptr;
+        }
     }
 
     // Registra un hook C++ al termine dell'esecuzione di una funzione
@@ -44,6 +55,8 @@ public:
     // Esegue il pre-hook se presente
     inline bool ExecutePreHook(uint32_t addr, PPCContext* ctx) {
         ctx->pc = addr;
+        if (preHooks.empty()) return false;
+        if (singlePreOnly) return (addr == singlePreAddr) ? singlePreCb(ctx) : false;
         auto it = preHooks.find(addr);
         if (it != preHooks.end()) {
             return it->second(ctx); // Se true, salta l'implementazione originale
@@ -53,6 +66,7 @@ public:
 
     // Esegue il post-hook se presente
     inline void ExecutePostHook(uint32_t addr, PPCContext* ctx) {
+        if (postHooks.empty()) return;
         auto it = postHooks.find(addr);
         if (it != postHooks.end()) {
             it->second(ctx);

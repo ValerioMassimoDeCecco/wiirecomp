@@ -12,6 +12,7 @@
 #include <sstream>
 #include <filesystem>
 #include <iostream>
+#include "wiipack.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -28,18 +29,21 @@
 #define WM_APP_BUILD_DONE   (WM_APP + 2)
 
 // UI IDs
+#define IDR_RUNTIME_STUB    101
 #define IDC_EDIT_DOL_PATH   101
 #define IDC_BTN_BROWSE      102
-#define IDC_BTN_COMPILE     103
+#define IDC_BTN_CONVERT     103
 #define IDC_BTN_RUN         104
 #define IDC_EDIT_CONSOLE    105
 #define IDC_STATIC_STATUS   106
+#define IDC_BTN_COMPILE     107
 
 // Global State
 HINSTANCE g_hInstance = nullptr;
 HWND g_hWndMain = nullptr;
 HWND g_hEditDol = nullptr;
 HWND g_hBtnBrowse = nullptr;
+HWND g_hBtnConvert = nullptr;
 HWND g_hBtnCompile = nullptr;
 HWND g_hBtnRun = nullptr;
 HWND g_hEditConsole = nullptr;
@@ -53,7 +57,9 @@ std::mutex g_LogMutex;
 std::queue<std::wstring> g_LogQueue;
 std::thread g_WorkerThread;
 std::wstring g_SelectedDolPath;
+std::filesystem::path g_LastBuiltExe;
 std::filesystem::path g_ProjectRoot;
+bool g_HasRepoSources = false;
 
 void AppendConsoleLog(const std::wstring& line) {
     {
@@ -66,10 +72,11 @@ void AppendConsoleLog(const std::wstring& line) {
 }
 
 // Trova la root del progetto cercando CMakeLists.txt
-std::filesystem::path FindProjectRoot() {
+std::filesystem::path FindProjectRoot(bool& outHasRepo) {
     std::filesystem::path cur = std::filesystem::current_path();
     for (int i = 0; i < 4; ++i) {
         if (std::filesystem::exists(cur / "CMakeLists.txt")) {
+            outHasRepo = true;
             return cur;
         }
         if (cur.has_parent_path() && cur.parent_path() != cur) {
@@ -78,7 +85,92 @@ std::filesystem::path FindProjectRoot() {
             break;
         }
     }
+    outHasRepo = false;
     return std::filesystem::current_path();
+}
+
+static bool LoadEmbeddedStub(const void*& outPtr, DWORD& outSize) {
+    HRSRC hRes = FindResourceW(g_hInstance, MAKEINTRESOURCEW(IDR_RUNTIME_STUB), MAKEINTRESOURCEW(10)); // 10 = RT_RCDATA
+    if (!hRes) return false;
+    HGLOBAL hData = LoadResource(g_hInstance, hRes);
+    if (!hData) return false;
+    outPtr = LockResource(hData);
+    outSize = SizeofResource(g_hInstance, hRes);
+    return outPtr != nullptr && outSize > 0;
+}
+
+static void FlushConsoleQueueNow() {
+    std::wstring textToAppend;
+    {
+        std::lock_guard<std::mutex> lock(g_LogMutex);
+        while (!g_LogQueue.empty()) {
+            textToAppend += g_LogQueue.front() + L"\r\n";
+            g_LogQueue.pop();
+        }
+    }
+    if (!textToAppend.empty() && g_hEditConsole) {
+        int len = GetWindowTextLengthW(g_hEditConsole);
+        SendMessageW(g_hEditConsole, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+        SendMessageW(g_hEditConsole, EM_REPLACESEL, FALSE, (LPARAM)textToAppend.c_str());
+        SendMessageW(g_hEditConsole, EM_SCROLLCARET, 0, 0);
+    }
+}
+
+static bool ConvertTwoClickExe(HWND hwnd, const std::filesystem::path& inputPath) {
+    const void* stubPtr = nullptr;
+    DWORD stubSize = 0;
+    if (!LoadEmbeddedStub(stubPtr, stubSize)) {
+        MessageBoxW(hwnd, L"Risorsa runtime interna mancante nell'eseguibile.", L"Errore", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    std::filesystem::path outExe = inputPath.parent_path() / (inputPath.stem().wstring() + L"_Windows.exe");
+    std::wstring err;
+    if (!WiiPort::WritePackedExecutable(stubPtr, (size_t)stubSize, outExe, inputPath, err)) {
+        // Fallback: chiedi dove salvare se la cartella di origine non e' scrivibile
+        wchar_t saveBuf[MAX_PATH] = L"";
+        std::wstring defName = inputPath.stem().wstring() + L"_Windows.exe";
+        wcsncpy_s(saveBuf, defName.c_str(), _TRUNCATE);
+        OPENFILENAMEW sfn = {};
+        sfn.lStructSize = sizeof(sfn);
+        sfn.hwndOwner = hwnd;
+        sfn.lpstrFilter = L"Eseguibile Windows (*.exe)\0*.exe\0";
+        sfn.lpstrFile = saveBuf;
+        sfn.nMaxFile = MAX_PATH;
+        sfn.lpstrDefExt = L"exe";
+        sfn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+        if (!GetSaveFileNameW(&sfn)) {
+            AppendConsoleLog(L"[ERRORE] Conversione annullata: " + err);
+            FlushConsoleQueueNow();
+            return false;
+        }
+        outExe = saveBuf;
+        if (!WiiPort::WritePackedExecutable(stubPtr, (size_t)stubSize, outExe, inputPath, err)) {
+            AppendConsoleLog(L"[ERRORE] " + err);
+            FlushConsoleQueueNow();
+            MessageBoxW(hwnd, err.c_str(), L"Errore conversione", MB_OK | MB_ICONERROR);
+            return false;
+        }
+    }
+
+    g_LastBuiltExe = outExe;
+    std::wstring ext = inputPath.extension().wstring();
+    for (wchar_t& ch : ext) ch = (wchar_t)towlower(ch);
+
+    AppendConsoleLog(L"============================================================");
+    AppendConsoleLog(L"  CONVERSIONE WINDOWS COMPLETATA IN 2 CLICK!");
+    AppendConsoleLog(L"============================================================");
+    AppendConsoleLog(L"[INPUT]  " + inputPath.wstring());
+    AppendConsoleLog(L"[OUTPUT] " + outExe.wstring());
+    if (ext == L".dol") {
+        AppendConsoleLog(L"[MODO]   .DOL incorporato + Runtime JIT x86-64 + DirectX 12 (file singolo portatile).");
+    } else {
+        AppendConsoleLog(L"[MODO]   Immagine disco collegata + Runtime JIT x86-64 + DirectX 12.");
+        AppendConsoleLog(L"[NOTA]   Se sposti il gioco su un altro PC, copia anche il file " + inputPath.filename().wstring() + L" accanto all'EXE.");
+    }
+    AppendConsoleLog(L"Pronto! Clicca 'Avvia Gioco (.exe)' oppure fai doppio clic sul file generato.");
+    FlushConsoleQueueNow();
+    return true;
 }
 
 // Esegue un comando da riga di comando e cattura stdout/stderr in streaming
@@ -178,9 +270,7 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
 }
 
 static bool IsSupportedWiiInput(const std::filesystem::path& p) {
-    std::wstring ext = p.extension().wstring();
-    for (auto& ch : ext) ch = (wchar_t)towlower(ch);
-    return ext == L".dol" || ext == L".wbfs" || ext == L".iso";
+    return WiiPort::IsSupportedWiiFile(p);
 }
 
 // Procedura di compilazione asincrona
@@ -294,8 +384,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hConsoleBgBrush = CreateSolidBrush(RGB(18, 20, 24));
 
             // Label File DOL / WBFS / ISO
-            HWND hLbl = CreateWindowW(L"STATIC", L"File Gioco Wii (.wbfs, .iso, .dol):",
-                WS_CHILD | WS_VISIBLE, 20, 18, 280, 22, hwnd, nullptr, g_hInstance, nullptr);
+            HWND hLbl = CreateWindowW(L"STATIC", L"1. Seleziona o trascina un file Wii (.wbfs, .iso, .dol):",
+                WS_CHILD | WS_VISIBLE, 20, 18, 420, 22, hwnd, nullptr, g_hInstance, nullptr);
             SendMessageW(hLbl, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
 
             // Edit Path DOL
@@ -304,24 +394,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessageW(g_hEditDol, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
 
             // Tasto Sfoglia
-            g_hBtnBrowse = CreateWindowW(L"BUTTON", L"Sfoglia...",
+            g_hBtnBrowse = CreateWindowW(L"BUTTON", L"1. Sfoglia...",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 680, 41, 130, 32, hwnd, (HMENU)IDC_BTN_BROWSE, g_hInstance, nullptr);
             SendMessageW(g_hBtnBrowse, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
 
-            // Tasto Compila
-            g_hBtnCompile = CreateWindowW(L"BUTTON", L"Avvia Ricompilazione e Build",
-                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 20, 85, 260, 38, hwnd, (HMENU)IDC_BTN_COMPILE, g_hInstance, nullptr);
-            SendMessageW(g_hBtnCompile, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
+            // Tasto Conversione 2-Click Standalone (nessun compilatore richiesto)
+            g_hBtnConvert = CreateWindowW(L"BUTTON", L"2. Converti in EXE Windows",
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 20, 85, 240, 38, hwnd, (HMENU)IDC_BTN_CONVERT, g_hInstance, nullptr);
+            SendMessageW(g_hBtnConvert, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
 
             // Tasto Esegui Gioco
-            g_hBtnRun = CreateWindowW(L"BUTTON", L"Avvia Gioco Ricompilato",
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 295, 85, 230, 38, hwnd, (HMENU)IDC_BTN_RUN, g_hInstance, nullptr);
+            g_hBtnRun = CreateWindowW(L"BUTTON", L"Avvia Gioco (.exe)",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 270, 85, 170, 38, hwnd, (HMENU)IDC_BTN_RUN, g_hInstance, nullptr);
             SendMessageW(g_hBtnRun, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
             EnableWindow(g_hBtnRun, FALSE);
 
+            // Tasto Build AOT (solo per sviluppatori con repo + MSVC/CMake)
+            g_hBtnCompile = CreateWindowW(L"BUTTON", L"Build AOT (MSVC)",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 450, 85, 145, 38, hwnd, (HMENU)IDC_BTN_COMPILE, g_hInstance, nullptr);
+            SendMessageW(g_hBtnCompile, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
+            EnableWindow(g_hBtnCompile, g_HasRepoSources ? TRUE : FALSE);
+
             // Label Stato
-            g_hStaticStatus = CreateWindowW(L"STATIC", L"Stato: Pronto. Seleziona o trascina un file .wbfs, .iso o .dol.",
-                WS_CHILD | WS_VISIBLE, 540, 95, 270, 24, hwnd, (HMENU)IDC_STATIC_STATUS, g_hInstance, nullptr);
+            g_hStaticStatus = CreateWindowW(L"STATIC",
+                g_HasRepoSources ? L"Pronto: scegli il file (1) e converti in EXE (2)." : L"Modalita' Standalone: 2 click senza compilatore!",
+                WS_CHILD | WS_VISIBLE, 605, 92, 225, 28, hwnd, (HMENU)IDC_STATIC_STATUS, g_hInstance, nullptr);
             SendMessageW(g_hStaticStatus, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
 
             // Label Console
@@ -338,23 +435,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Abilita Drag and Drop
             DragAcceptFiles(hwnd, TRUE);
 
-            // Verifica se esiste un boot.dol (cerca nel percorso di test o nella cartella di build)
-            std::filesystem::path defaultDol = g_ProjectRoot / "channel-test" / "betterpii" / "apps" / "betterpii" / "boot.dol";
-            if (!std::filesystem::exists(defaultDol)) {
-                defaultDol = g_ProjectRoot / "build" / "Release" / "boot.dol";
+            // Se passato da riga di comando (es. trascinando un .wbfs/.dol sull'icona dell'exe), precompila il campo
+            int argc = 0;
+            LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+            if (argv && argc >= 2) {
+                std::filesystem::path cliPath(argv[1]);
+                if (std::filesystem::exists(cliPath) && IsSupportedWiiInput(cliPath)) {
+                    g_SelectedDolPath = cliPath.wstring();
+                    SetWindowTextW(g_hEditDol, g_SelectedDolPath.c_str());
+                    SetWindowTextW(g_hStaticStatus, L"File pronto: clicca '2. Converti in EXE Windows'.");
+                }
             }
-            if (!std::filesystem::exists(defaultDol)) {
-                defaultDol = g_ProjectRoot / "boot.dol";
-            }
-            if (std::filesystem::exists(defaultDol)) {
-                g_SelectedDolPath = defaultDol.wstring();
-                SetWindowTextW(g_hEditDol, g_SelectedDolPath.c_str());
+            if (argv) LocalFree(argv);
+
+            if (g_SelectedDolPath.empty() && g_HasRepoSources) {
+                std::filesystem::path defaultDol = g_ProjectRoot / "channel-test" / "betterpii" / "apps" / "betterpii" / "boot.dol";
+                if (!std::filesystem::exists(defaultDol)) {
+                    defaultDol = g_ProjectRoot / "build" / "Release" / "boot.dol";
+                }
+                if (!std::filesystem::exists(defaultDol)) {
+                    defaultDol = g_ProjectRoot / "boot.dol";
+                }
+                if (std::filesystem::exists(defaultDol)) {
+                    g_SelectedDolPath = defaultDol.wstring();
+                    SetWindowTextW(g_hEditDol, g_SelectedDolPath.c_str());
+                }
             }
 
-            // Verifica se Game_Native.exe esiste già
-            std::filesystem::path gameExe = g_ProjectRoot / "build" / "Release" / "Game_Native.exe";
-            if (std::filesystem::exists(gameExe)) {
-                EnableWindow(g_hBtnRun, TRUE);
+            // Verifica se Game_Native.exe esiste già (solo repo)
+            if (g_HasRepoSources) {
+                std::filesystem::path gameExe = g_ProjectRoot / "build" / "Release" / "Game_Native.exe";
+                if (std::filesystem::exists(gameExe)) {
+                    g_LastBuiltExe = gameExe;
+                    EnableWindow(g_hBtnRun, TRUE);
+                }
             }
 
             return 0;
@@ -366,6 +480,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (width > 300 && height > 250) {
                 SetWindowPos(g_hEditDol, nullptr, 20, 42, width - 180, 30, SWP_NOZORDER);
                 SetWindowPos(g_hBtnBrowse, nullptr, width - 150, 41, 130, 32, SWP_NOZORDER);
+                SetWindowPos(g_hStaticStatus, nullptr, 605, 92, (width > 640) ? (width - 625) : 120, 28, SWP_NOZORDER);
                 SetWindowPos(g_hEditConsole, nullptr, 20, 160, width - 40, height - 180, SWP_NOZORDER);
             }
             return 0;
@@ -414,9 +529,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (GetOpenFileNameW(&ofn)) {
                     g_SelectedDolPath = szFile;
                     SetWindowTextW(g_hEditDol, szFile);
-                    SetWindowTextW(g_hStaticStatus, L"Stato: File pronto per la compilazione.");
+                    SetWindowTextW(g_hStaticStatus, L"File pronto: clicca '2. Converti in EXE Windows'.");
+                }
+            } else if (id == IDC_BTN_CONVERT) {
+                wchar_t curPath[MAX_PATH] = L"";
+                GetWindowTextW(g_hEditDol, curPath, MAX_PATH);
+                g_SelectedDolPath = curPath;
+
+                if (g_SelectedDolPath.empty() || !std::filesystem::exists(g_SelectedDolPath)) {
+                    MessageBoxW(hwnd, L"Seleziona prima un file .wbfs, .iso o .dol valido!", L"Attenzione", MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                std::filesystem::path checkPath(g_SelectedDolPath);
+                if (!IsSupportedWiiInput(checkPath)) {
+                    MessageBoxW(hwnd, L"Formato non supportato! Usa un file .wbfs, .iso o .dol.", L"File non valido", MB_OK | MB_ICONERROR);
+                    return 0;
+                }
+
+                SetWindowTextW(g_hEditConsole, L"");
+                if (ConvertTwoClickExe(hwnd, checkPath)) {
+                    EnableWindow(g_hBtnRun, TRUE);
+                    SetWindowTextW(g_hStaticStatus, L"EXE creato! Clicca 'Avvia Gioco (.exe)'.");
+                } else {
+                    SetWindowTextW(g_hStaticStatus, L"Conversione non riuscita. Controlla il log.");
                 }
             } else if (id == IDC_BTN_COMPILE) {
+                if (!g_HasRepoSources) {
+                    MessageBoxW(hwnd, L"Build AOT C++ disponibile solo nella cartella sorgenti con CMake/Visual Studio.\nUsa '2. Converti in EXE Windows' per conversione immediata senza compilatore!", L"Modalita' Standalone", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
                 wchar_t curPath[MAX_PATH] = L"";
                 GetWindowTextW(g_hEditDol, curPath, MAX_PATH);
                 g_SelectedDolPath = curPath;
@@ -433,6 +574,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
 
                 // Disabilita controlli durante la compilazione
+                EnableWindow(g_hBtnConvert, FALSE);
                 EnableWindow(g_hBtnCompile, FALSE);
                 EnableWindow(g_hBtnBrowse, FALSE);
                 EnableWindow(g_hBtnRun, FALSE);
@@ -445,49 +587,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
                 g_WorkerThread = std::thread(CompilationTask, g_SelectedDolPath);
             } else if (id == IDC_BTN_RUN) {
-                std::filesystem::path gameExe = g_ProjectRoot / "build" / "Release" / "Game_Native.exe";
+                std::filesystem::path gameExe = g_LastBuiltExe;
+                if (gameExe.empty() || !std::filesystem::exists(gameExe)) {
+                    gameExe = g_ProjectRoot / "build" / "Release" / "Game_Native.exe";
+                }
                 if (!std::filesystem::exists(gameExe)) {
                     gameExe = g_ProjectRoot / "Game_Native.exe";
                 }
 
                 if (std::filesystem::exists(gameExe)) {
                     ShellExecuteW(nullptr, L"open", gameExe.c_str(), nullptr, gameExe.parent_path().c_str(), SW_SHOW);
-                    SetWindowTextW(g_hStaticStatus, L"Stato: Gioco avviato con successo!");
+                    SetWindowTextW(g_hStaticStatus, L"Gioco avviato con successo!");
                 } else {
-                    MessageBoxW(hwnd, L"Game_Native.exe non trovato! Esegui prima la compilazione.", L"Errore", MB_OK | MB_ICONERROR);
+                    MessageBoxW(hwnd, L"Eseguibile non trovato! Premi prima '2. Converti in EXE Windows'.", L"Errore", MB_OK | MB_ICONERROR);
                 }
             }
             return 0;
         }
 
         case WM_APP_APPEND_LOG: {
-            std::wstring textToAppend;
-            {
-                std::lock_guard<std::mutex> lock(g_LogMutex);
-                while (!g_LogQueue.empty()) {
-                    textToAppend += g_LogQueue.front() + L"\r\n";
-                    g_LogQueue.pop();
-                }
-            }
-
-            if (!textToAppend.empty() && g_hEditConsole) {
-                int len = GetWindowTextLengthW(g_hEditConsole);
-                SendMessageW(g_hEditConsole, EM_SETSEL, (WPARAM)len, (LPARAM)len);
-                SendMessageW(g_hEditConsole, EM_REPLACESEL, FALSE, (LPARAM)textToAppend.c_str());
-                SendMessageW(g_hEditConsole, EM_SCROLLCARET, 0, 0);
-            }
+            FlushConsoleQueueNow();
             return 0;
         }
 
         case WM_APP_BUILD_DONE: {
             BOOL ok = (BOOL)wParam;
-            EnableWindow(g_hBtnCompile, TRUE);
+            EnableWindow(g_hBtnConvert, TRUE);
+            EnableWindow(g_hBtnCompile, g_HasRepoSources ? TRUE : FALSE);
             EnableWindow(g_hBtnBrowse, TRUE);
             if (ok) {
+                g_LastBuiltExe = g_ProjectRoot / "build" / "Release" / "Game_Native.exe";
                 EnableWindow(g_hBtnRun, TRUE);
-                SetWindowTextW(g_hStaticStatus, L"Stato: Compilazione completata con successo! Pronto.");
+                SetWindowTextW(g_hStaticStatus, L"Build AOT completata! Pronto.");
             } else {
-                SetWindowTextW(g_hStaticStatus, L"Stato: Errore durante la compilazione. Controlla la console.");
+                SetWindowTextW(g_hStaticStatus, L"Errore build AOT. Controlla la console.");
             }
             return 0;
         }
@@ -510,7 +643,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_hInstance = hInstance;
-    g_ProjectRoot = FindProjectRoot();
+    g_ProjectRoot = FindProjectRoot(g_HasRepoSources);
 
     INITCOMMONCONTROLSEX icex = {};
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
@@ -531,7 +664,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         CLASS_NAME,
-        L"Wii Universal AOT Recompiler - Studio GUI",
+        L"WiiRecomp Studio - Convertitore Wii -> Windows (.exe) [2 Click]",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, 860, 640,
         nullptr, nullptr, hInstance, nullptr
