@@ -115,6 +115,13 @@ if(WII_BUILD_TESTS)
     endif()
     add_test(NAME wiipack COMMAND test_wiipack)
 
+    add_executable(test_jit_gx_runtime tests/test_jit_gx_runtime.cpp)
+    target_include_directories(test_jit_gx_runtime PRIVATE include)
+    if(MSVC)
+        target_compile_options(test_jit_gx_runtime PRIVATE /MP)
+    endif()
+    add_test(NAME jit_gx_runtime COMMAND test_jit_gx_runtime)
+
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.
     add_library(rel_runtime_compile_check OBJECT tests/rel_runtime_compile.cpp)
     target_include_directories(rel_runtime_compile_check PRIVATE include)

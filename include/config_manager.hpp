@@ -23,6 +23,7 @@ struct GameConfig {
     // Input & Wiimote
     float    irSensitivity = 1.0f;
     float    stickDeadzone = 0.15f;
+    std::string extension  = "nunchuk"; // "none", "nunchuk", "classic"
 
     // File System
     std::string nandDirectory = "./nand/";
@@ -50,6 +51,7 @@ struct GameConfig {
             // Trim
             while (!key.empty() && key.back() == ' ') key.pop_back();
             while (!val.empty() && val.front() == ' ') val.erase(val.begin());
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\r')) val.pop_back();
 
             if (key == "width") windowWidth = std::stoul(val);
             else if (key == "height") windowHeight = std::stoul(val);
@@ -58,6 +60,7 @@ struct GameConfig {
             else if (key == "aspectRatio") aspectRatio = std::stof(val);
             else if (key == "targetFps") targetFps = std::stoul(val);
             else if (key == "masterVolume") masterVolume = std::stof(val);
+            else if (key == "extension") extension = val;
         }
 
         std::cout << "[CONFIG] Caricata configurazione: " << windowWidth << "x" << windowHeight 
@@ -77,6 +80,7 @@ struct GameConfig {
         file << "aspectRatio=" << aspectRatio << "\n";
         file << "targetFps=" << targetFps << "\n";
         file << "masterVolume=" << masterVolume << "\n";
+        file << "extension=" << extension << "\n";
     }
 };
 

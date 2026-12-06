@@ -66,9 +66,9 @@ struct DecodedGXVertex {
 };
 
 struct RasterVertex {
-    float sx = 0, sy = 0, sz = 0, invW = 1.0f;
-    uint8_t c[4] = {255, 255, 255, 255};
-    float u[8] = {}, v[8] = {};
+    float sx, sy, sz, invW;
+    uint8_t c[4];
+    float u[8], v[8];
 };
 
 /// Processore completo della pipeline GPU Hollywood (GX FIFO, CP, XF, BP, TEV, Texture e copia EFB->XFB).
@@ -105,6 +105,13 @@ public:
     uint8_t srcFactor = 4, dstFactor = 5, blendSubtract = 0; // SRC_ALPHA, INV_SRC_ALPHA
     uint8_t alphaComp0 = 7, alphaComp1 = 7, alphaLogic = 0;
     uint8_t alphaRef0 = 0, alphaRef1 = 0;
+
+    // Fog (BP 0xEE..0xF2)
+    float    fogA = 0.0f, fogC = 0.0f;
+    uint32_t fogBMag = 0, fogBShft = 0;
+    bool     fogProj = false; // false=perspective, true=ortho
+    uint8_t  fogFsel = 0;     // 0=off, 2=lin, 4=exp, 5=exp2, 6=bexp, 7=bexp2
+    uint8_t  fogColor[3] = {0, 0, 0}; // R, G, B
 
     // Scissor (offset 342 su Flipper/Hollywood)
     int32_t scissorX0 = 0, scissorY0 = 0, scissorX1 = 639, scissorY1 = 479;
@@ -159,6 +166,7 @@ public:
     uint32_t tlutEpoch = 1;
 
     GXCommandProcessor() {
+        fifoStream.reserve(1u << 20);
         efbColor.assign(EFB_MAX_W * EFB_MAX_H, 0xFF000000u);
         efbDepth24.assign(EFB_MAX_W * EFB_MAX_H, clearZ);
         ResetState();
@@ -186,6 +194,11 @@ public:
         tevStages[0].alphaClamp = 1;
         tevStages[0].rasChan = 0;
         activeTevStages = 1;
+        fogA = fogC = 0.0f;
+        fogBMag = fogBShft = 0;
+        fogProj = false;
+        fogFsel = 0;
+        fogColor[0] = fogColor[1] = fogColor[2] = 0;
         for (int i = 0; i < 4; ++i) {
             tevReg[i][0] = tevReg[i][1] = tevReg[i][2] = tevReg[i][3] = 255;
             tevKonst[i][0] = tevKonst[i][1] = tevKonst[i][2] = tevKonst[i][3] = 255;
@@ -227,27 +240,29 @@ public:
         FlushFifo();
     }
 
-    inline void WriteByte(uint8_t byte) {
+    WII_FORCEINLINE void WriteByte(uint8_t byte) {
         fifoStream.push_back(byte);
         FlushFifo();
     }
 
-    inline void WriteHalf(uint16_t half) {
-        fifoStream.push_back((uint8_t)(half >> 8));
-        fifoStream.push_back((uint8_t)(half & 0xFF));
+    WII_FORCEINLINE void WriteHalf(uint16_t half) {
+        const size_t n = fifoStream.size();
+        fifoStream.resize(n + 2);
+        const uint16_t sw = WII_BYTESWAP16(half);
+        std::memcpy(fifoStream.data() + n, &sw, 2);
         FlushFifo();
     }
 
-    inline void WriteWord(uint32_t word) {
-        fifoStream.push_back((uint8_t)(word >> 24));
-        fifoStream.push_back((uint8_t)(word >> 16));
-        fifoStream.push_back((uint8_t)(word >> 8));
-        fifoStream.push_back((uint8_t)(word & 0xFF));
+    WII_FORCEINLINE void WriteWord(uint32_t word) {
+        const size_t n = fifoStream.size();
+        fifoStream.resize(n + 4);
+        const uint32_t sw = WII_BYTESWAP32(word);
+        std::memcpy(fifoStream.data() + n, &sw, 4);
         FlushFifo();
     }
 
-    inline void EnqueueByte(uint8_t b) { fifoStream.push_back(b); }
-    inline void FlushFifo() { if (fifoStream.size() - fifoReadPos >= fifoPendingNeed) ProcessFifo(); }
+    WII_FORCEINLINE void EnqueueByte(uint8_t b) { fifoStream.push_back(b); }
+    WII_FORCEINLINE void FlushFifo() { if (fifoStream.size() - fifoReadPos >= fifoPendingNeed) ProcessFifo(); }
 
 private:
     uint8_t* mem1 = nullptr;
@@ -256,7 +271,7 @@ private:
     size_t   mem2Size = 0;
     std::function<void(uint32_t, const char*)> onXfbCopy;
 
-    const uint8_t* GuestPtr(uint32_t addr, size_t len = 1) const {
+    WII_NOINLINE const uint8_t* GuestPtrSlow(uint32_t addr, size_t len) const {
         uint8_t top1 = (addr >> 24) & 0xF8;
         if (top1 == 0x00 || top1 == 0x80 || top1 == 0xC0 || top1 == 0xE0) {
             uint32_t off = addr & (uint32_t)(mem1Size - 1);
@@ -270,17 +285,29 @@ private:
         return nullptr;
     }
 
-    uint8_t* GuestPtrMut(uint32_t addr, size_t len = 1) {
+    WII_FORCEINLINE const uint8_t* GuestPtr(uint32_t addr, size_t len = 1) const {
+        if ((addr - 0x80000000u) < mem1Size) {
+            uint32_t off = addr - 0x80000000u;
+            return (mem1 && off + len <= mem1Size) ? (mem1 + off) : nullptr;
+        }
+        if ((addr - 0x90000000u) < mem2Size) {
+            uint32_t off = addr - 0x90000000u;
+            return (mem2 && off + len <= mem2Size) ? (mem2 + off) : nullptr;
+        }
+        return GuestPtrSlow(addr, len);
+    }
+
+    WII_FORCEINLINE uint8_t* GuestPtrMut(uint32_t addr, size_t len = 1) {
         return const_cast<uint8_t*>(GuestPtr(addr, len));
     }
 
-    static inline uint16_t BE16(const uint8_t* p) {
-        return ((uint16_t)p[0] << 8) | p[1];
+    static WII_FORCEINLINE uint16_t BE16(const uint8_t* p) {
+        uint16_t v; std::memcpy(&v, p, 2); return WII_BYTESWAP16(v);
     }
-    static inline uint32_t BE32(const uint8_t* p) {
-        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    static WII_FORCEINLINE uint32_t BE32(const uint8_t* p) {
+        uint32_t v; std::memcpy(&v, p, 4); return WII_BYTESWAP32(v);
     }
-    static inline float BEFloat(const uint8_t* p) {
+    static WII_FORCEINLINE float BEFloat(const uint8_t* p) {
         uint32_t u = BE32(p);
         float f;
         std::memcpy(&f, &u, 4);
@@ -290,6 +317,12 @@ private:
         float f;
         std::memcpy(&f, &u, 4);
         return f;
+    }
+    static inline float DecodeFogFloat(uint32_t val) {
+        uint32_t bits = (((val >> 19) & 1u) << 31) |
+                        (((val >> 11) & 0xFFu) << 23) |
+                        ((val & 0x7FFu) << 12);
+        return WordAsFloat(bits);
     }
 
     uint8_t ReadMem8(uint32_t addr) const {
@@ -307,15 +340,16 @@ private:
 
     enum TevOpTag : uint8_t { TEVOP_ZERO = 0, TEVOP_COPY_D, TEVOP_MUL_BC, TEVOP_LERP, TEVOP_FULL_CLAMP, TEVOP_GENERIC };
     enum TevFastMode : uint8_t {
-        TEV_GENERIC = 0, TEV_CONST, TEV_PASS_RAS, TEV_REPLACE_TEX, TEV_TEX_MUL_RAS,
-        TEV_TEX_MUL_CONST, TEV_TEX_MUL_RAS_CONST, TEV_TEX_LERP_CONST, TEV_DUAL_TEX_MOD
+        TEV_GENERIC = 0, TEV_CONST, TEV_PASS_RAS, TEV_REPLACE_TEX, TEV_TEX_ONLY_COLOR,
+        TEV_TEX_MUL_RAS, TEV_TEX_MUL_CONST, TEV_TEX_MUL_ADD_CONST,
+        TEV_TEX_MUL_RAS_CONST, TEV_TEX_LERP_CONST, TEV_DUAL_TEX_MOD, TEV_LERP2_MUL_ADD
     };
     enum TevAlphaMode : uint8_t {
         ALPHA_TEX_MUL_RAS = 0, ALPHA_TEX, ALPHA_RAS, ALPHA_CONST, ALPHA_TEX_MUL_CONST,
         ALPHA_RAS_MUL_CONST, ALPHA_TEX_RAS_CONST, ALPHA_TEX_CONST_RAS, ALPHA_TEX_CONST2,
         ALPHA_RAS_CONST2, ALPHA_LERP_TEXA, ALPHA_LERP_TEXA_CONST, ALPHA_LERP_TEXA_RAS, ALPHA_DUAL_TEX_MUL
     };
-    enum PeFastKind : uint8_t { PE_NOZ_OPAQUE = 0, PE_NOZ_BLEND45, PE_Z_LEQUAL_OPAQUE, PE_GENERIC };
+    enum PeFastKind : uint8_t { PE_ALPHA_ZALW = 16, PE_ALPHA_ZALW_AT = 17, PE_GENERIC = 18 };
     struct TevStageCompiled { uint8_t cOpTag = TEVOP_GENERIC, aOpTag = TEVOP_GENERIC; bool readsTex = false, readsRas = false; };
 
     struct QueuedState {
@@ -326,11 +360,16 @@ private:
         bool blendEnable = false, colorUpdate = true, alphaUpdate = true;
         uint8_t srcFactor = 4, dstFactor = 5, blendSubtract = 0;
         uint8_t alphaComp0 = 7, alphaComp1 = 7, alphaLogic = 0, alphaRef0 = 0, alphaRef1 = 0;
-        bool alphaAlways = true, identitySwaps = true, hasAnyTex = false, needRas = false, usesRegs123 = false;
+        float fogA = 0.0f, fogC = 0.0f;
+        uint32_t fogBMag = 0, fogBShft = 0;
+        bool fogProj = false;
+        uint8_t fogFsel = 0, fogColor[3] = {};
+        bool alphaAlways = true, alphaSimpleGt = false, identitySwaps = true, hasAnyTex = false, needRas = false, usesRegs123 = false;
+        uint8_t alphaGtThresh = 0;
         uint8_t usedTcMask = 0, singleTexCoord = 0, peFastKind = PE_GENERIC, texStageCount = 0;
         uint8_t tevFastMode = TEV_GENERIC, tevFastAlphaMode = ALPHA_TEX, tevFastTexS0 = 0, tevFastTexS1 = 1;
         uint8_t tevFastFlags = 0, tevFastSub = 0;
-        uint8_t tevFastC0[4] = {}, tevFastC1[4] = {}, tevFastC2[4] = {}, texStageIdx[16] = {};
+        uint8_t tevFastC0[4] = {}, tevFastC1[4] = {}, tevFastC2[4] = {}, tevFastC3[4] = {}, tevFastC4[4] = {}, texStageIdx[16] = {};
         TevStageCompiled stageInfo[16];
         TEVStage tevStages[16];
         int32_t tevReg[4][4] = {}, tevKonst[4][4] = {}, konstResolved[16][4] = {};
@@ -357,7 +396,7 @@ private:
     };
 
     struct VtxAttrLayout {
-        uint8_t mode = 0, cnt = 0, fmt = 0, sz = 0;
+        uint8_t mode = 0, cnt = 0, fmt = 0, sz = 0, elemSz = 1;
         float scale = 1.0f;
     };
     struct VtxFmtLayout {
@@ -386,7 +425,7 @@ private:
     std::condition_variable poolCvWork;
     std::condition_variable poolCvDone;
     uint64_t workEpoch = 0;
-    uint32_t workersActive = 0;
+    std::atomic<uint32_t> workersActive{0};
     bool stopWorkers = false;
     std::vector<uint64_t> workerPx;
     std::atomic<uint32_t> poolNextStrip{0};
@@ -428,18 +467,16 @@ private:
                     uint64_t localPx = 0;
                     RunPoolStrips(localPx);
                     workerPx[tid] = localPx;
-                    {
+                    if (workersActive.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
                         std::lock_guard<std::mutex> lk(poolMtx);
-                        if (--workersActive == 0) {
-                            poolCvDone.notify_one();
-                        }
+                        poolCvDone.notify_one();
                     }
                 }
             });
         }
     }
 
-    void ProcessFifo() {
+    WII_NOINLINE void ProcessFifo() {
         if (fifoReadPos >= fifoStream.size()) {
             fifoStream.clear();
             fifoReadPos = 0;
@@ -459,6 +496,7 @@ private:
 
     void ProcessStreamPtr(const uint8_t* stream, size_t sz, size_t& cursor, bool inDisplayList, size_t* outNeed = nullptr) {
         uint64_t gp0 = inDisplayList ? 0 : ProfUs();
+        uint64_t gc0 = inDisplayList ? 0 : ProfCyc();
 
         while (cursor < sz) {
             uint8_t cmd = stream[cursor];
@@ -599,7 +637,7 @@ private:
             cursor++;
         }
 
-        if (!inDisplayList) g_Prof.usGxProcess += ProfUs() - gp0;
+        if (!inDisplayList) { g_Prof.usGxProcess += ProfUs() - gp0; g_Prof.cycGxProc += ProfCyc() - gc0; }
     }
 
     void HandleCPRegister(uint8_t reg, uint32_t val) {
@@ -822,6 +860,20 @@ private:
                 tbl[regId][2] = Sign11(val);
                 tbl[regId][1] = Sign11(val >> 12);
             }
+        } else if (reg == 0xEE) { // FOG_PARAM_0 (A)
+            fogA = DecodeFogFloat(val);
+        } else if (reg == 0xEF) { // FOG_PARAM_1 (b_mag)
+            fogBMag = val & 0x00FFFFFFu;
+        } else if (reg == 0xF0) { // FOG_PARAM_2 (b_shft)
+            fogBShft = val & 0x1Fu;
+        } else if (reg == 0xF1) { // FOG_PARAM_3 (C + proj + fsel)
+            fogC = DecodeFogFloat(val);
+            fogProj = ((val >> 20) & 1u) != 0;
+            fogFsel = (uint8_t)((val >> 21) & 7u);
+        } else if (reg == 0xF2) { // FOG_COLOR
+            fogColor[0] = (uint8_t)((val >> 16) & 0xFFu);
+            fogColor[1] = (uint8_t)((val >> 8) & 0xFFu);
+            fogColor[2] = (uint8_t)(val & 0xFFu);
         } else if (reg == 0xF3) { // ALPHAFUNC
             alphaRef0 = (uint8_t)(val & 0xFF);
             alphaRef1 = (uint8_t)((val >> 8) & 0xFF);
@@ -883,7 +935,8 @@ private:
         for (int t = 0; t < 8; ++t) L.texMtxOff[t] = (lo & (2u << t)) ? (uint16_t)off++ : 0xFFFFu;
 
         auto MakeAttr = [&](uint8_t mode, uint8_t cnt, uint8_t fmt, uint8_t shft, uint8_t directSz, uint16_t& outOff, VtxAttrLayout& out) {
-            out = {mode, cnt, fmt, directSz, (fmt == 4 || (!byteDequant && fmt <= 1)) ? 1.0f : kPow2Neg[shft & 31]};
+            uint8_t esz = (fmt <= 1) ? 1u : (fmt <= 3) ? 2u : 4u;
+            out = {mode, cnt, fmt, directSz, esz, (fmt == 4 || (!byteDequant && fmt <= 1)) ? 1.0f : kPow2Neg[shft & 31]};
             outOff = (uint16_t)off;
             off += (mode == 0) ? 0u : (mode == 1) ? (size_t)directSz : (mode == 2) ? 1u : 2u;
         };
@@ -926,7 +979,7 @@ private:
         return GetVtxFmtLayout(vtxFmt).byteSize;
     }
 
-    static inline float ReadCompFast(const uint8_t* p, uint8_t fmt, float scale) {
+    static WII_FORCEINLINE float ReadCompFast(const uint8_t* p, uint8_t fmt, float scale) {
         switch (fmt) {
             case 0: return (float)p[0] * scale;
             case 1: return (float)(int8_t)p[0] * scale;
@@ -936,7 +989,7 @@ private:
         }
     }
 
-    static void ReadColor(const uint8_t* p, uint8_t fmt, uint8_t out[4]) {
+    static WII_FORCEINLINE void ReadColor(const uint8_t* p, uint8_t fmt, uint8_t out[4]) {
         switch (fmt) {
             case 0: { // RGB565
                 uint16_t v = BE16(p);
@@ -974,17 +1027,17 @@ private:
         }
     }
 
-    inline const uint8_t* ResolveAttrPtr(const uint8_t* p, uint16_t off, const VtxAttrLayout& a, uint32_t arrIdx) const {
+    WII_FORCEINLINE const uint8_t* ResolveAttrPtr(const uint8_t* p, uint16_t off, const VtxAttrLayout& a, uint32_t arrIdx) const {
         if (a.mode == 1) return p + off;
         if (a.mode == 2) return GuestPtr(arrayBase[arrIdx] + (uint32_t)p[off] * arrayStride[arrIdx], a.sz);
         if (a.mode == 3) return GuestPtr(arrayBase[arrIdx] + (uint32_t)BE16(p + off) * arrayStride[arrIdx], a.sz);
         return nullptr;
     }
 
-    void DecodeTransformVertex(const uint8_t* p, const VtxFmtLayout& L, uint8_t usedTexGenLimit, RasterVertex& rv) const {
+    WII_FORCEINLINE void DecodeTransformVertex(const uint8_t* p, const VtxFmtLayout& L, uint8_t usedTexGenLimit, RasterVertex& rv) const {
         float px = 0.0f, py = 0.0f, pz = 0.0f;
         if (const uint8_t* src = ResolveAttrPtr(p, L.posOff, L.pos, 0)) {
-            const size_t step = (L.pos.fmt <= 1) ? 1u : (L.pos.fmt <= 3) ? 2u : 4u;
+            const size_t step = L.pos.elemSz;
             px = ReadCompFast(src, L.pos.fmt, L.pos.scale);
             py = ReadCompFast(src + step, L.pos.fmt, L.pos.scale);
             if (L.pos.cnt == 3) pz = ReadCompFast(src + step * 2, L.pos.fmt, L.pos.scale);
@@ -1037,7 +1090,7 @@ private:
             } else if (srcRow >= 5 && srcRow <= 12) {
                 const uint32_t idx = srcRow - 5;
                 if (const uint8_t* tsrc = ResolveAttrPtr(p, L.texOff[idx], L.tex[idx], 4 + idx)) {
-                    const size_t step = (L.tex[idx].fmt <= 1) ? 1u : (L.tex[idx].fmt <= 3) ? 2u : 4u;
+                    const size_t step = L.tex[idx].elemSz;
                     s0 = ReadCompFast(tsrc, L.tex[idx].fmt, L.tex[idx].scale);
                     if (L.tex[idx].cnt == 2) t0 = ReadCompFast(tsrc + step, L.tex[idx].fmt, L.tex[idx].scale);
                 }
@@ -1052,7 +1105,6 @@ private:
                 rv.v[t] = t0;
             }
         }
-        for (uint8_t t = usedTexGenLimit; t < 8; ++t) { rv.u[t] = 0.0f; rv.v[t] = 0.0f; }
     }
 
     void EmitDrawPrimitive(uint8_t primType, uint8_t vtxFmt, uint16_t vtxCount, const uint8_t* data) {
@@ -1373,7 +1425,7 @@ private:
         return *res;
     }
 
-    static inline int32_t FastFloor(float x) {
+    static WII_FORCEINLINE int32_t FastFloor(float x) {
         if (!(x >= -1e7f && x <= 1e7f)) {
             return (int32_t)std::floor(std::isfinite(x) ? std::clamp(x, -1e7f, 1e7f) : 0.0f);
         }
@@ -1381,7 +1433,7 @@ private:
         return i - (int32_t)(x < (float)i);
     }
 
-    static inline int32_t WrapCoordFast(int32_t c, int32_t dim, uint32_t wrap) {
+    static WII_FORCEINLINE int32_t WrapCoordFast(int32_t c, int32_t dim, uint32_t wrap) {
         if (dim <= 1) return 0;
         if (wrap == 0) return (c < 0) ? 0 : (c >= dim ? dim - 1 : c);
         if ((dim & (dim - 1)) == 0) {
@@ -1398,7 +1450,7 @@ private:
         return (p < dim) ? p : (dim * 2 - 1 - p);
     }
 
-    static inline uint32_t SampleCachedTextureFast(const CachedTexture& tex, uint32_t wrapS, uint32_t wrapT, float u, float v) {
+    static WII_FORCEINLINE uint32_t SampleCachedTextureFast(const CachedTexture& tex, uint32_t wrapS, uint32_t wrapT, float u, float v) {
         int32_t tx = WrapCoordFast(FastFloor(u * (float)tex.width), (int32_t)tex.width, wrapS);
         int32_t ty = WrapCoordFast(FastFloor(v * (float)tex.height), (int32_t)tex.height, wrapT);
         return tex.rgba[(size_t)ty * tex.width + tx];
@@ -1512,7 +1564,7 @@ private:
         return ((xRB + ((xRB >> 8) & 0x00FF00FFu) + 0x00010001u) >> 8) & 0x00FF00FFu;
     }
 
-    static inline uint8_t EvalFastAlpha(const QueuedState& st, int32_t ta, int32_t t1a, int32_t ra) {
+    static WII_FORCEINLINE uint8_t EvalFastAlpha(const QueuedState& st, int32_t ta, int32_t t1a, int32_t ra) {
         const int32_t c0 = st.tevFastC0[3], c1 = st.tevFastC1[3], c2 = st.tevFastC2[3];
         switch (st.tevFastAlphaMode) {
             case ALPHA_TEX_MUL_RAS:     return (uint8_t)Mul255(ta, ra);
@@ -1618,7 +1670,7 @@ private:
     }
 
     template <typename SampleFn>
-    static void EvaluateTEVGeneric(const QueuedState& state, const int32_t ras[4], SampleFn&& sampleTex, uint8_t out[4]) {
+    static WII_NOINLINE void EvaluateTEVGeneric(const QueuedState& state, const int32_t ras[4], SampleFn&& sampleTex, uint8_t out[4]) {
         const uint8_t nStages = std::min<uint8_t>(state.activeTevStages, 16);
         int32_t regs[4][4];
         if (state.usesRegs123) std::memcpy(regs, state.tevReg, sizeof(regs));
@@ -1634,7 +1686,7 @@ private:
     }
 
     template <typename SampleFn>
-    static inline void EvaluateTEVImpl(const QueuedState& state, const int32_t ras[4], SampleFn&& sampleTex, uint8_t out[4]) {
+    static WII_FORCEINLINE void EvaluateTEVImpl(const QueuedState& state, const int32_t ras[4], SampleFn&& sampleTex, uint8_t out[4]) {
         switch (state.tevFastMode) {
             case TEV_CONST:
                 std::memcpy(out, state.tevFastC0, 4); return;
@@ -1644,6 +1696,12 @@ private:
             case TEV_REPLACE_TEX: {
                 const uint32_t c = sampleTex(state.tevFastTexS0);
                 out[0] = (uint8_t)c; out[1] = (uint8_t)(c >> 8); out[2] = (uint8_t)(c >> 16); out[3] = (uint8_t)(c >> 24);
+                return;
+            }
+            case TEV_TEX_ONLY_COLOR: {
+                const uint32_t c = sampleTex(state.tevFastTexS0);
+                out[0] = (uint8_t)c; out[1] = (uint8_t)(c >> 8); out[2] = (uint8_t)(c >> 16);
+                out[3] = EvalFastAlpha(state, (int32_t)((c >> 24) & 0xFFu), 0, ras[3]);
                 return;
             }
             case TEV_TEX_MUL_RAS: {
@@ -1661,6 +1719,18 @@ private:
                 int32_t b = Mul255((int32_t)((c >> 16) & 0xFFu), state.tevFastC0[2]);
                 if (state.tevFastFlags) { r = Mul255(r, state.tevFastC1[0]); g = Mul255(g, state.tevFastC1[1]); b = Mul255(b, state.tevFastC1[2]); }
                 out[0] = (uint8_t)r; out[1] = (uint8_t)g; out[2] = (uint8_t)b;
+                out[3] = EvalFastAlpha(state, (int32_t)((c >> 24) & 0xFFu), 0, ras[3]);
+                return;
+            }
+            case TEV_TEX_MUL_ADD_CONST: {
+                const uint32_t c = sampleTex(state.tevFastTexS0);
+                int32_t r = Mul255((int32_t)(c & 0xFFu), state.tevFastC0[0]);
+                int32_t g = Mul255((int32_t)((c >> 8) & 0xFFu), state.tevFastC0[1]);
+                int32_t b = Mul255((int32_t)((c >> 16) & 0xFFu), state.tevFastC0[2]);
+                if (state.tevFastFlags) { r = Mul255(r, state.tevFastC1[0]); g = Mul255(g, state.tevFastC1[1]); b = Mul255(b, state.tevFastC1[2]); }
+                out[0] = (uint8_t)std::min(r + state.tevFastC2[0], 255);
+                out[1] = (uint8_t)std::min(g + state.tevFastC2[1], 255);
+                out[2] = (uint8_t)std::min(b + state.tevFastC2[2], 255);
                 out[3] = EvalFastAlpha(state, (int32_t)((c >> 24) & 0xFFu), 0, ras[3]);
                 return;
             }
@@ -1707,6 +1777,20 @@ private:
                 else { r = std::min(r + f0, 255); g = std::min(g + f1, 255); b = std::min(b + f2, 255); }
                 out[0] = (uint8_t)r; out[1] = (uint8_t)g; out[2] = (uint8_t)b;
                 out[3] = (state.tevFastFlags & 32) ? EvalFastAlpha(state, t1a, t1a, ras[3]) : EvalFastAlpha(state, t0a, t1a, ras[3]);
+                return;
+            }
+            case TEV_LERP2_MUL_ADD: {
+                const uint32_t c0px = sampleTex(0);
+                const uint32_t c1px = (state.singleTexPtr != nullptr) ? c0px : sampleTex(1);
+                const int32_t t0a = (int32_t)((c0px >> 24) & 0xFFu), t1a = (int32_t)((c1px >> 24) & 0xFFu);
+                int32_t r = Lerp255(Lerp255((int32_t)(c0px & 0xFFu), t0a, state.tevFastC0[0]), (int32_t)(c1px & 0xFFu), state.tevFastC1[0]);
+                int32_t g = Lerp255(Lerp255((int32_t)((c0px >> 8) & 0xFFu), t0a, state.tevFastC0[1]), (int32_t)((c1px >> 8) & 0xFFu), state.tevFastC1[1]);
+                int32_t b = Lerp255(Lerp255((int32_t)((c0px >> 16) & 0xFFu), t0a, state.tevFastC0[2]), (int32_t)((c1px >> 16) & 0xFFu), state.tevFastC1[2]);
+                r = Mul255(Mul255(r, state.tevFastC2[0]), state.tevFastC3[0]) + state.tevFastC4[0];
+                g = Mul255(Mul255(g, state.tevFastC2[1]), state.tevFastC3[1]) + state.tevFastC4[1];
+                b = Mul255(Mul255(b, state.tevFastC2[2]), state.tevFastC3[2]) + state.tevFastC4[2];
+                out[0] = (uint8_t)std::min(r, 255); out[1] = (uint8_t)std::min(g, 255); out[2] = (uint8_t)std::min(b, 255);
+                out[3] = (uint8_t)Mul255(Mul255(t1a, state.tevFastC0[3]), state.tevFastC1[3]);
                 return;
             }
             default:
@@ -1757,7 +1841,7 @@ private:
         }
     }
 
-    static inline void BlendSrcAlphaInvSrcAlpha(uint32_t& dstSlot, const uint8_t src[4], bool alphaUpdate) {
+    static WII_FORCEINLINE void BlendSrcAlphaInvSrcAlpha(uint32_t& dstSlot, const uint8_t src[4], bool alphaUpdate) {
         const uint32_t a = src[3];
         if (a == 0) {
             if (alphaUpdate) dstSlot &= 0x00FFFFFFu;
@@ -1777,8 +1861,49 @@ private:
         dstSlot = outRB | outG | outA;
     }
 
-    inline void WriteColorEFB(size_t idx, const QueuedState& st, const uint8_t src[4]) {
+    static inline bool FogActive(const QueuedState& st) {
+        return st.fogFsel == 2 || (st.fogFsel >= 4 && st.fogFsel <= 7);
+    }
+
+    static inline void ApplyFog(uint8_t out[4], const uint8_t src[4], const QueuedState& st, uint32_t z24) {
+        out[0] = src[0]; out[1] = src[1]; out[2] = src[2]; out[3] = src[3];
+        if (!FogActive(st)) return;
+        float ze = 0.0f;
+        if (st.fogProj) {
+            ze = st.fogA * ((float)(z24 & 0x00FFFFFFu) * (1.0f / 16777216.0f));
+        } else {
+            const uint32_t zShift = (st.fogBShft < 24u) ? ((z24 & 0x00FFFFFFu) >> st.fogBShft) : 0u;
+            const int32_t denom = (int32_t)st.fogBMag - (int32_t)zShift;
+            ze = (denom > 0) ? ((st.fogA * 16777216.0f) / (float)denom) : (st.fogA >= 0.0f ? (st.fogC + 1.0f) : st.fogC);
+        }
+        float k = ze - st.fogC;
+        if (!(k > 0.0f)) k = 0.0f;
+        else if (k > 1.0f) k = 1.0f;
+        float w = 0.0f;
+        switch (st.fogFsel) {
+            case 2: w = k; break;
+            case 4: w = 1.0f - std::exp2f(-8.0f * k); break;
+            case 5: w = 1.0f - std::exp2f(-8.0f * k * k); break;
+            case 6: { float u = 1.0f - k; w = std::exp2f(-8.0f * u); break; }
+            case 7: { float u = 1.0f - k; w = std::exp2f(-8.0f * u * u); break; }
+            default: return;
+        }
+        w = std::clamp(w, 0.0f, 1.0f);
+        const float invW = 1.0f - w;
+        for (int c = 0; c < 3; ++c) {
+            int blended = (int)std::lround((float)out[c] * invW + (float)st.fogColor[c] * w);
+            out[c] = (uint8_t)std::clamp(blended, 0, 255);
+        }
+    }
+
+    inline void WriteColorEFB(size_t idx, const QueuedState& st, const uint8_t srcIn[4], uint32_t z24 = 0) {
         if (!st.colorUpdate && !st.alphaUpdate) return;
+        uint8_t fogPx[4];
+        const uint8_t* src = srcIn;
+        if (FogActive(st)) {
+            ApplyFog(fogPx, srcIn, st, z24);
+            src = fogPx;
+        }
         if (!st.blendEnable) {
             if (st.colorUpdate && st.alphaUpdate) { efbColor[idx] = PackRGBA(src); return; }
             if (st.colorUpdate) {
@@ -1852,10 +1977,20 @@ private:
         efbColor[idx] = PackRGBA(out);
     }
 
-    static inline int64_t FastRoundI64(double x) {
+    static WII_FORCEINLINE int64_t FastRoundI64(double x) {
         return (int64_t)(x + (x >= 0.0 ? 0.5 : -0.5));
     }
-    static inline uint32_t FloatZToZ24(double z) {
+    static WII_FORCEINLINE int64_t FastFloor64(double x) {
+        if (!(x >= -4.5e15 && x <= 4.5e15)) return (int64_t)std::floor(std::isfinite(x) ? std::clamp(x, -4.5e15, 4.5e15) : 0.0);
+        int64_t i = (int64_t)x;
+        return i - (int64_t)(x < (double)i);
+    }
+    static WII_FORCEINLINE int64_t FastCeil64(double x) {
+        if (!(x >= -4.5e15 && x <= 4.5e15)) return (int64_t)std::ceil(std::isfinite(x) ? std::clamp(x, -4.5e15, 4.5e15) : 0.0);
+        int64_t i = (int64_t)x;
+        return i + (int64_t)(x > (double)i);
+    }
+    static WII_FORCEINLINE uint32_t FloatZToZ24(double z) {
         if (!(z > 0.0)) return 0u;
         if (z >= 16777215.0) return 0x00FFFFFFu;
         return (uint32_t)(z + 0.5);
@@ -1866,12 +2001,13 @@ private:
         if (!st.alphaAlways && !AlphaPass(src[3], st)) return;
 
         size_t idx = (size_t)y * EFB_MAX_W + x;
+        const bool needZ = st.zEnable || FogActive(st);
+        const uint32_t z24 = needZ ? FloatZToZ24(z) : 0u;
         if (st.zEnable) {
-            uint32_t z24 = FloatZToZ24(z);
             if (!ZPass24(z24, efbDepth24[idx], st.zFunc)) return;
             if (st.zUpdate) efbDepth24[idx] = z24;
         }
-        WriteColorEFB(idx, st, src);
+        WriteColorEFB(idx, st, src, z24);
     }
 
     static bool TryConstColor3(const QueuedState& st, uint8_t sel, uint8_t s, uint8_t out[3]) {
@@ -1942,11 +2078,46 @@ private:
             if (!hasTex0) return;
             if (PassC(s0, 8) && IsPassOp(s0.alphaInA, s0.alphaInB, s0.alphaInC, s0.alphaInD, 7, 4, false)) { st.tevFastMode = TEV_REPLACE_TEX; return; }
             if (!MatchAlphaSingle(st, 0, true, hasRas0, st.tevFastAlphaMode, st.tevFastC0[3], st.tevFastC1[3], true)) return;
+            if (PassC(s0, 8)) { st.tevFastMode = TEV_TEX_ONLY_COLOR; return; }
             if (hasRas0 && MulC(s0, 8, 10)) { st.tevFastMode = TEV_TEX_MUL_RAS; return; }
             if (MatchMulConstC(st, 0, 8, st.tevFastC0)) { st.tevFastMode = TEV_TEX_MUL_CONST; return; }
             if (s0.colorInD == 15 && (s0.colorInC == 8 || s0.colorInC == 9) &&
                 TryConstColor3(st, s0.colorInA, 0, st.tevFastC0) && TryConstColor3(st, s0.colorInB, 0, st.tevFastC1)) {
                 st.tevFastMode = TEV_TEX_LERP_CONST; st.tevFastFlags = (s0.colorInC == 9) ? 1 : 0;
+            }
+            return;
+        }
+        if (nStages == 4) {
+            const auto &s0 = st.tevStages[0], &s1 = st.tevStages[1], &s2 = st.tevStages[2], &s3 = st.tevStages[3];
+            if (!IsStdStage(s0) || !IsStdStage(s1) || !IsStdStage(s2) || !IsStdStage(s3)) return;
+            if (!st.stageInfo[0].readsTex || !st.stageInfo[1].readsTex || st.stageInfo[2].readsTex || st.stageInfo[3].readsTex) return;
+            if (s0.colorInA == 8 && s0.colorInB == 9 && s0.colorInD == 15 &&
+                s1.colorInA == 0 && s1.colorInB == 8 && s1.colorInD == 15 &&
+                s2.colorInA == 15 && s2.colorInD == 15 && s3.colorInA == 15 &&
+                IsPassOp(s1.alphaInA, s1.alphaInB, s1.alphaInC, s1.alphaInD, 7, 4, false) &&
+                TryConstColor3(st, s0.colorInC, 0, st.tevFastC0) &&
+                TryConstColor3(st, s1.colorInC, 1, st.tevFastC1) &&
+                TryConstColor3(st, s3.colorInD, 3, st.tevFastC4) &&
+                ((s2.colorInB == 0 && TryConstColor3(st, s2.colorInC, 2, st.tevFastC2)) ||
+                 (s2.colorInC == 0 && TryConstColor3(st, s2.colorInB, 2, st.tevFastC2))) &&
+                ((s3.colorInB == 0 && TryConstColor3(st, s3.colorInC, 3, st.tevFastC3)) ||
+                 (s3.colorInC == 0 && TryConstColor3(st, s3.colorInB, 3, st.tevFastC3)))) {
+                uint8_t a1 = 255, a2 = 255;
+                bool okA1 = IsPassOp(s2.alphaInA, s2.alphaInB, s2.alphaInC, s2.alphaInD, 7, 0, false) ||
+                            (s2.alphaInA == 7 && s2.alphaInD == 7 &&
+                             ((s2.alphaInB == 0 && TryConstAlpha1(st, s2.alphaInC, 2, a1)) ||
+                              (s2.alphaInC == 0 && TryConstAlpha1(st, s2.alphaInB, 2, a1))));
+                bool okA2 = IsPassOp(s3.alphaInA, s3.alphaInB, s3.alphaInC, s3.alphaInD, 7, 0, false) ||
+                            (s3.alphaInA == 7 && s3.alphaInD == 7 &&
+                             ((s3.alphaInB == 0 && TryConstAlpha1(st, s3.alphaInC, 3, a2)) ||
+                              (s3.alphaInC == 0 && TryConstAlpha1(st, s3.alphaInB, 3, a2))));
+                if (okA1 && okA2) {
+                    st.tevFastMode = TEV_LERP2_MUL_ADD;
+                    st.tevFastAlphaMode = ALPHA_TEX_CONST2;
+                    st.tevFastC0[3] = a1; st.tevFastC1[3] = a2;
+                    st.tevFastTexS0 = 0; st.tevFastTexS1 = 1;
+                    return;
+                }
             }
             return;
         }
@@ -2004,6 +2175,17 @@ private:
                 if (hasRas1 && MulC(s1, 0, 10)) { st.tevFastMode = TEV_TEX_LERP_CONST; st.tevFastFlags = bf | 2; return; }
                 if (MatchMulConstC(st, 1, 0, st.tevFastC2)) { st.tevFastMode = TEV_TEX_LERP_CONST; st.tevFastFlags = bf | 4; return; }
             }
+            if (s1.colorInA == 15 && TryConstColor3(st, s1.colorInD, 1, st.tevFastC2) &&
+                ((s1.colorInB == 0 && TryConstColor3(st, s1.colorInC, 1, st.tevFastC1)) ||
+                 (s1.colorInC == 0 && TryConstColor3(st, s1.colorInB, 1, st.tevFastC1)))) {
+                if (PassC(s0, 8)) {
+                    std::memcpy(st.tevFastC0, st.tevFastC1, 3);
+                    st.tevFastMode = TEV_TEX_MUL_ADD_CONST; st.tevFastFlags = 0; return;
+                }
+                if (MatchMulConstC(st, 0, 8, st.tevFastC0)) {
+                    st.tevFastMode = TEV_TEX_MUL_ADD_CONST; st.tevFastFlags = 1; return;
+                }
+            }
         } else if (hasTex0 && hasTex1) {
             if (st.tevFastAlphaMode >= ALPHA_LERP_TEXA && st.tevFastAlphaMode <= ALPHA_LERP_TEXA_RAS) return;
             uint8_t s0M = PassC(s0, 8) ? 0 : (hasRas0 && MulC(s0, 8, 10)) ? 1 : MatchMulConstC(st, 0, 8, st.tevFastC0) ? 2 : 255;
@@ -2049,7 +2231,7 @@ private:
         return TEVOP_FULL_CLAMP;
     }
 
-    void BuildQueuedState(QueuedState& st, const CachedTexture* const* preTex = nullptr) {
+    WII_NOINLINE void BuildQueuedState(QueuedState& st, const CachedTexture* const* preTex = nullptr) {
         st.scissorX0 = scissorX0; st.scissorY0 = scissorY0; st.scissorX1 = scissorX1; st.scissorY1 = scissorY1;
         st.activeTevStages = activeTevStages; st.numTexGens = numTexGens;
         st.zEnable = zEnable; st.zUpdate = zUpdate; st.zFunc = zFunc;
@@ -2057,12 +2239,35 @@ private:
         st.srcFactor = srcFactor; st.dstFactor = dstFactor; st.blendSubtract = blendSubtract;
         st.alphaComp0 = alphaComp0; st.alphaComp1 = alphaComp1; st.alphaLogic = alphaLogic;
         st.alphaRef0 = alphaRef0; st.alphaRef1 = alphaRef1;
+        st.fogA = fogA; st.fogC = fogC; st.fogBMag = fogBMag; st.fogBShft = fogBShft;
+        st.fogProj = fogProj; st.fogFsel = fogFsel;
+        std::memcpy(st.fogColor, fogColor, 3);
         bool c0A = (alphaComp0 == 7), c1A = (alphaComp1 == 7), c0N = (alphaComp0 == 0), c1N = (alphaComp1 == 0);
         st.alphaAlways = (alphaLogic == 0) ? (c0A && c1A) : (alphaLogic == 1) ? (c0A || c1A) :
                          (alphaLogic == 2) ? ((c0A && c1N) || (c0N && c1A)) : ((c0A && c1A) || (c0N && c1N));
-        st.peFastKind = (st.alphaAlways && !st.zEnable && !st.blendEnable && st.colorUpdate && st.alphaUpdate) ? PE_NOZ_OPAQUE :
-                        (st.alphaAlways && !st.zEnable && st.blendEnable && !st.blendSubtract && st.colorUpdate && st.srcFactor == 4 && st.dstFactor == 5) ? PE_NOZ_BLEND45 :
-                        (st.alphaAlways && st.zEnable && st.zUpdate && st.zFunc == 3 && !st.blendEnable && st.colorUpdate && st.alphaUpdate) ? PE_Z_LEQUAL_OPAQUE : PE_GENERIC;
+        st.alphaSimpleGt = false;
+        st.alphaGtThresh = 0;
+        if (!st.alphaAlways) {
+            auto MatchGt = [&](uint8_t comp, uint8_t ref, uint8_t otherComp) -> bool {
+                const bool singleExpr = (alphaLogic == 1 && otherComp == 0) || (alphaLogic == 0 && otherComp == 7);
+                if (!singleExpr) return false;
+                if (comp == 4) { st.alphaSimpleGt = true; st.alphaGtThresh = ref; return true; }
+                if (comp == 6 && ref > 0) { st.alphaSimpleGt = true; st.alphaGtThresh = ref - 1; return true; }
+                return false;
+            };
+            if (!MatchGt(alphaComp0, alphaRef0, alphaComp1)) MatchGt(alphaComp1, alphaRef1, alphaComp0);
+        }
+        int zMode = -1;
+        if (!st.zEnable || (st.zFunc == 7 && !st.zUpdate)) zMode = 0;
+        else if (st.zFunc == 7 && st.zUpdate) zMode = 1;
+        else if (st.zFunc == 3 && st.zUpdate) zMode = 2;
+        else if (st.zFunc == 3 && !st.zUpdate) zMode = 3;
+        const bool fastBlend = !st.blendEnable || (!st.blendSubtract && st.srcFactor == 4 && st.dstFactor == 5);
+        st.peFastKind = (!FogActive(st) && zMode >= 0 && st.colorUpdate && st.alphaUpdate && fastBlend && (st.alphaAlways || st.alphaSimpleGt))
+                        ? (uint8_t)((zMode << 2) | (st.blendEnable ? 2 : 0) | (!st.alphaAlways ? 1 : 0))
+                        : (!FogActive(st) && zMode == 1 && !st.colorUpdate && st.alphaUpdate && (st.alphaAlways || st.alphaSimpleGt))
+                        ? (st.alphaAlways ? (uint8_t)PE_ALPHA_ZALW : (uint8_t)PE_ALPHA_ZALW_AT)
+                        : PE_GENERIC;
 
         std::memcpy(st.tevStages, tevStages, sizeof(tevStages)); std::memcpy(st.tevReg, tevReg, sizeof(tevReg));
         std::memcpy(st.tevKonst, tevKonst, sizeof(tevKonst)); std::memcpy(st.kSelRaw, kSelRaw, sizeof(kSelRaw));
@@ -2177,14 +2382,14 @@ private:
                             st.tevStages[0].alphaBias, st.tevStages[0].alphaOp, st.tevStages[0].alphaScale, st.tevStages[0].alphaClamp, st.tevStages[0].alphaRegId,
                             st.kcsel[0], st.kasel[0]);
                         onDebugLog(lb);
-                        if (nStages >= 2) {
-                            std::snprintf(lb, sizeof(lb), "  [TEV-GEN #%u s1] tx=%d ras=%u C=(%u,%u,%u,%u b%u o%u s%u c%u r%u) A=(%u,%u,%u,%u b%u o%u s%u c%u r%u) kc=%u ka=%u",
-                                slot, st.tevStages[1].texEnable, st.tevStages[1].rasChan,
-                                st.tevStages[1].colorInA, st.tevStages[1].colorInB, st.tevStages[1].colorInC, st.tevStages[1].colorInD,
-                                st.tevStages[1].colorBias, st.tevStages[1].colorOp, st.tevStages[1].colorScale, st.tevStages[1].colorClamp, st.tevStages[1].colorRegId,
-                                st.tevStages[1].alphaInA, st.tevStages[1].alphaInB, st.tevStages[1].alphaInC, st.tevStages[1].alphaInD,
-                                st.tevStages[1].alphaBias, st.tevStages[1].alphaOp, st.tevStages[1].alphaScale, st.tevStages[1].alphaClamp, st.tevStages[1].alphaRegId,
-                                st.kcsel[1], st.kasel[1]);
+                        for (uint8_t si = 1; si < std::min<uint8_t>(nStages, 4); ++si) {
+                            std::snprintf(lb, sizeof(lb), "  [TEV-GEN #%u s%u] tx=%d ras=%u C=(%u,%u,%u,%u b%u o%u s%u c%u r%u) A=(%u,%u,%u,%u b%u o%u s%u c%u r%u) kc=%u ka=%u",
+                                slot, si, st.tevStages[si].texEnable, st.tevStages[si].rasChan,
+                                st.tevStages[si].colorInA, st.tevStages[si].colorInB, st.tevStages[si].colorInC, st.tevStages[si].colorInD,
+                                st.tevStages[si].colorBias, st.tevStages[si].colorOp, st.tevStages[si].colorScale, st.tevStages[si].colorClamp, st.tevStages[si].colorRegId,
+                                st.tevStages[si].alphaInA, st.tevStages[si].alphaInB, st.tevStages[si].alphaInC, st.tevStages[si].alphaInD,
+                                st.tevStages[si].alphaBias, st.tevStages[si].alphaOp, st.tevStages[si].alphaScale, st.tevStages[si].alphaClamp, st.tevStages[si].alphaRegId,
+                                st.kcsel[si], st.kasel[si]);
                             onDebugLog(lb);
                         }
                     }
@@ -2220,7 +2425,7 @@ private:
         }
     }
 
-    void QueueTriangle(const RasterVertex& v0, const RasterVertex& v1, const RasterVertex& v2) {
+    WII_FORCEINLINE void QueueTriangle(const RasterVertex& v0, const RasterVertex& v1, const RasterVertex& v2) {
         g_Prof.triCount++;
         if (!std::isfinite(v0.sx) || !std::isfinite(v0.sy) ||
             !std::isfinite(v1.sx) || !std::isfinite(v1.sy) ||
@@ -2231,10 +2436,10 @@ private:
         if (cullMode == 1 && area < 0.0f) return;
         if (cullMode == 2 && area > 0.0f) return;
 
-        const float loX = std::ceil((std::min)({v0.sx, v1.sx, v2.sx}) - 0.501f);
-        const float hiX = std::floor((std::max)({v0.sx, v1.sx, v2.sx}) - 0.499f);
-        const float loY = std::ceil((std::min)({v0.sy, v1.sy, v2.sy}) - 0.501f);
-        const float hiY = std::floor((std::max)({v0.sy, v1.sy, v2.sy}) - 0.499f);
+        const float loX = std::ceil((std::min)(v0.sx, (std::min)(v1.sx, v2.sx)) - 0.501f);
+        const float hiX = std::floor((std::max)(v0.sx, (std::max)(v1.sx, v2.sx)) - 0.499f);
+        const float loY = std::ceil((std::min)(v0.sy, (std::min)(v1.sy, v2.sy)) - 0.501f);
+        const float hiY = std::floor((std::max)(v0.sy, (std::max)(v1.sy, v2.sy)) - 0.499f);
         const int32_t cMinX = (std::max<int32_t>)(0, scissorX0);
         const int32_t cMaxX = (std::min<int32_t>)((int32_t)EFB_MAX_W - 1, scissorX1);
         const int32_t cMinY = (std::max<int32_t>)(0, scissorY0);
@@ -2264,8 +2469,8 @@ private:
         t.area = area;
         t.invArea = 1.0 / std::abs((double)area);
         t.sign = (area > 0.0f) ? 1.0f : -1.0f;
-        const float iwMin = (std::min)({v0.invW, v1.invW, v2.invW});
-        const float iwMax = (std::max)({v0.invW, v1.invW, v2.invW});
+        const float iwMin = (std::min)(v0.invW, (std::min)(v1.invW, v2.invW));
+        const float iwMax = (std::max)(v0.invW, (std::max)(v1.invW, v2.invW));
         const bool sameNonZeroSign = (iwMin > 0.0f) || (iwMax < 0.0f);
         const float minAbsIW = (iwMin > 0.0f) ? iwMin : -iwMax;
         t.affine = sameNonZeroSign && ((iwMax - iwMin) <= (std::max)(1e-6f, 0.002f * minAbsIW));
@@ -2278,65 +2483,165 @@ private:
         uint64_t triBbox = (uint64_t)(maxX - minX + 1) * (uint64_t)(maxY - minY + 1);
         totalBboxPx += triBbox;
         const auto& qs = pendingStates[t.stateIdx];
-        ++g_Prof.peTriCnt[qs.peFastKind & 3u];
-        g_Prof.peBboxPx[qs.peFastKind & 3u] += triBbox;
+        const uint32_t peBkt = (qs.peFastKind == PE_GENERIC) ? 3u : (qs.peFastKind >= 16u) ? 1u : std::min<uint32_t>(qs.peFastKind >> 2, 2u);
+        ++g_Prof.peTriCnt[peBkt];
+        g_Prof.peBboxPx[peBkt] += triBbox;
         if (qs.tevFastMode == TEV_GENERIC) { ++g_Prof.tevGenTri; g_Prof.tevGenBbox += triBbox; }
         if (minY < batchMinY) batchMinY = minY;
         if (maxY > batchMaxY) batchMaxY = maxY;
     }
 
-    template <typename EvalFn, typename StepFn>
-    inline void RunScanlinePE(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
-                              bool flatZ, uint32_t flatZ24, const QueuedState& st,
-                              EvalFn&& evalTev, StepFn&& stepAll) {
-        if (st.peFastKind == PE_NOZ_OPAQUE) {
-            for (int32_t x = sx0; x <= sx1; ++x, ++idx) { uint8_t px[4]; evalTev(px); efbColor[idx] = PackRGBA(px); stepAll(); }
-        } else if (st.peFastKind == PE_NOZ_BLEND45) {
-            for (int32_t x = sx0; x <= sx1; ++x, ++idx) { uint8_t px[4]; evalTev(px); BlendSrcAlphaInvSrcAlpha(efbColor[idx], px, st.alphaUpdate); stepAll(); }
-        } else if (st.peFastKind == PE_Z_LEQUAL_OPAQUE) {
+    template <int ZMode, bool Blend45, bool HasAT, typename EvalFn, typename StepFn>
+    WII_FORCEINLINE void RunScanlinePETpl(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
+                                          bool flatZ, uint32_t flatZ24, const QueuedState& st,
+                                          EvalFn&& evalTev, StepFn&& stepAll) {
+        auto EmitOut = [&](size_t i, uint32_t z24, const uint8_t px[4]) {
+            if constexpr (HasAT) { if (px[3] <= st.alphaGtThresh) return; }
+            if constexpr (ZMode == 1 || ZMode == 2) efbDepth24[i] = z24;
+            if constexpr (Blend45) BlendSrcAlphaInvSrcAlpha(efbColor[i], px, true);
+            else efbColor[i] = PackRGBA(px);
+        };
+        if constexpr (ZMode == 0) {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx) {
+                uint8_t px[4]; evalTev(px);
+                EmitOut(idx, 0u, px);
+                stepAll();
+            }
+        } else if constexpr (ZMode == 1) {
+            if (flatZ) {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx) { uint8_t px[4]; evalTev(px); EmitOut(idx, flatZ24, px); stepAll(); }
+            } else {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) { uint8_t px[4]; evalTev(px); EmitOut(idx, FloatZToZ24(z), px); stepAll(); }
+            }
+        } else {
             if (flatZ) {
                 for (int32_t x = sx0; x <= sx1; ++x, ++idx) {
-                    if (flatZ24 <= efbDepth24[idx]) { uint8_t px[4]; evalTev(px); efbDepth24[idx] = flatZ24; efbColor[idx] = PackRGBA(px); }
+                    if (flatZ24 <= efbDepth24[idx]) { uint8_t px[4]; evalTev(px); EmitOut(idx, flatZ24, px); }
                     stepAll();
                 }
             } else {
                 for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
                     const uint32_t z24 = FloatZToZ24(z);
-                    if (z24 <= efbDepth24[idx]) { uint8_t px[4]; evalTev(px); efbDepth24[idx] = z24; efbColor[idx] = PackRGBA(px); }
+                    if (z24 <= efbDepth24[idx]) { uint8_t px[4]; evalTev(px); EmitOut(idx, z24, px); }
+                    stepAll();
+                }
+            }
+        }
+    }
+
+    template <bool HasAT, typename EvalFn, typename StepFn>
+    WII_FORCEINLINE void RunScanlinePEAlphaOnly(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
+                                                bool flatZ, uint32_t flatZ24, const QueuedState& st,
+                                                EvalFn&& evalTev, StepFn&& stepAll) {
+        auto EmitAlphaZ = [&](size_t i, uint32_t z24, const uint8_t px[4]) {
+            if constexpr (HasAT) { if (px[3] <= st.alphaGtThresh) return; }
+            efbDepth24[i] = z24;
+            efbColor[i] = (efbColor[i] & 0x00FFFFFFu) | ((uint32_t)px[3] << 24);
+        };
+        if (flatZ) {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx) { uint8_t px[4]; evalTev(px); EmitAlphaZ(idx, flatZ24, px); stepAll(); }
+        } else {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) { uint8_t px[4]; evalTev(px); EmitAlphaZ(idx, FloatZToZ24(z), px); stepAll(); }
+        }
+    }
+
+    template <typename EvalFn, typename StepFn>
+    WII_FORCEINLINE void RunScanlinePE(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
+                                       bool flatZ, uint32_t flatZ24, const QueuedState& st,
+                                       EvalFn&& evalTev, StepFn&& stepAll) {
+        switch (st.peFastKind) {
+            case 0:  RunScanlinePETpl<0, false, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 1:  RunScanlinePETpl<0, false, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 2:  RunScanlinePETpl<0, true,  false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 3:  RunScanlinePETpl<0, true,  true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 4:  RunScanlinePETpl<1, false, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 5:  RunScanlinePETpl<1, false, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 6:  RunScanlinePETpl<1, true,  false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 7:  RunScanlinePETpl<1, true,  true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 8:  RunScanlinePETpl<2, false, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 9:  RunScanlinePETpl<2, false, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 10: RunScanlinePETpl<2, true,  false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 11: RunScanlinePETpl<2, true,  true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 12: RunScanlinePETpl<3, false, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 13: RunScanlinePETpl<3, false, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 14: RunScanlinePETpl<3, true,  false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 15: RunScanlinePETpl<3, true,  true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 16: RunScanlinePEAlphaOnly<false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            case 17: RunScanlinePEAlphaOnly<true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, evalTev, stepAll); return;
+            default: break;
+        }
+        const bool needZ = st.zEnable || FogActive(st);
+        for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
+            const uint32_t z24 = needZ ? (flatZ ? flatZ24 : FloatZToZ24(z)) : 0u;
+            if (st.zEnable && !ZPass24(z24, efbDepth24[idx], st.zFunc)) { stepAll(); continue; }
+            uint8_t px[4]; evalTev(px);
+            if (st.alphaAlways || AlphaPass(px[3], st)) { if (st.zEnable && st.zUpdate) efbDepth24[idx] = z24; WriteColorEFB(idx, st, px, z24); }
+            stepAll();
+        }
+    }
+
+    template <int ZMode, bool Blend45, typename SampleTexFn, typename StepFn>
+    WII_FORCEINLINE void RunTexReplaceTpl(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
+                                          bool flatZ, uint32_t flatZ24,
+                                          SampleTexFn&& sampleTex0, StepFn&& stepAll) {
+        auto StorePx = [&](size_t i, uint32_t c) {
+            if constexpr (Blend45) {
+                const uint8_t s[4] = {(uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), (uint8_t)(c >> 24)};
+                BlendSrcAlphaInvSrcAlpha(efbColor[i], s, true);
+            } else {
+                efbColor[i] = c;
+            }
+        };
+        if constexpr (ZMode == 0) {
+            for (int32_t x = sx0; x <= sx1; ++x, ++idx) { StorePx(idx, sampleTex0()); stepAll(); }
+        } else if constexpr (ZMode == 1) {
+            if (flatZ) {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx) { efbDepth24[idx] = flatZ24; StorePx(idx, sampleTex0()); stepAll(); }
+            } else {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) { efbDepth24[idx] = FloatZToZ24(z); StorePx(idx, sampleTex0()); stepAll(); }
+            }
+        } else if constexpr (ZMode == 2) {
+            if (flatZ) {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx) {
+                    if (flatZ24 <= efbDepth24[idx]) { efbDepth24[idx] = flatZ24; StorePx(idx, sampleTex0()); }
+                    stepAll();
+                }
+            } else {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
+                    const uint32_t z24 = FloatZToZ24(z);
+                    if (z24 <= efbDepth24[idx]) { efbDepth24[idx] = z24; StorePx(idx, sampleTex0()); }
                     stepAll();
                 }
             }
         } else {
-            for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
-                uint32_t z24 = 0;
-                if (st.zEnable) {
-                    z24 = flatZ ? flatZ24 : FloatZToZ24(z);
-                    if (!ZPass24(z24, efbDepth24[idx], st.zFunc)) { stepAll(); continue; }
+            if (flatZ) {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx) {
+                    if (flatZ24 <= efbDepth24[idx]) StorePx(idx, sampleTex0());
+                    stepAll();
                 }
-                uint8_t px[4]; evalTev(px);
-                if (st.alphaAlways || AlphaPass(px[3], st)) { if (st.zEnable && st.zUpdate) efbDepth24[idx] = z24; WriteColorEFB(idx, st, px); }
-                stepAll();
+            } else {
+                for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
+                    const uint32_t z24 = FloatZToZ24(z);
+                    if (z24 <= efbDepth24[idx]) StorePx(idx, sampleTex0());
+                    stepAll();
+                }
             }
         }
     }
 
     template <typename SampleTexFn, typename StepFn>
-    inline void RunTexReplacePE(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
-                                bool flatZ, uint32_t flatZ24, const QueuedState& st,
-                                SampleTexFn&& sampleTex0, StepFn&& stepAll) {
-        if (st.peFastKind == PE_NOZ_OPAQUE) {
-            for (int32_t x = sx0; x <= sx1; ++x, ++idx) { efbColor[idx] = sampleTex0(); stepAll(); }
-        } else if (flatZ) {
-            for (int32_t x = sx0; x <= sx1; ++x, ++idx) {
-                if (flatZ24 <= efbDepth24[idx]) { efbDepth24[idx] = flatZ24; efbColor[idx] = sampleTex0(); }
-                stepAll();
-            }
-        } else {
-            for (int32_t x = sx0; x <= sx1; ++x, ++idx, z += dz) {
-                const uint32_t z24 = FloatZToZ24(z);
-                if (z24 <= efbDepth24[idx]) { efbDepth24[idx] = z24; efbColor[idx] = sampleTex0(); }
-                stepAll();
-            }
+    WII_FORCEINLINE void RunTexReplacePE(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
+                                         bool flatZ, uint32_t flatZ24, const QueuedState& st,
+                                         SampleTexFn&& sampleTex0, StepFn&& stepAll) {
+        switch (st.peFastKind) {
+            case 0:  RunTexReplaceTpl<0, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
+            case 2:  RunTexReplaceTpl<0, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
+            case 4:  RunTexReplaceTpl<1, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
+            case 6:  RunTexReplaceTpl<1, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
+            case 8:  RunTexReplaceTpl<2, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
+            case 10: RunTexReplaceTpl<2, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
+            case 12: RunTexReplaceTpl<3, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
+            default: RunTexReplaceTpl<3, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
         }
     }
 
@@ -2366,7 +2671,7 @@ private:
         const uint32_t wrapS = st.singleTexWrapS, wrapT = st.singleTexWrapT;
         const uint32_t* texRgba = singleTex ? singleTex->rgba.data() : nullptr;
         const bool replaceTexDirect = (st.tevFastMode == TEV_REPLACE_TEX) &&
-                                      (st.peFastKind == PE_NOZ_OPAQUE || st.peFastKind == PE_Z_LEQUAL_OPAQUE);
+                                      (st.peFastKind < 16u) && ((st.peFastKind & 1u) == 0u);
 
         const int64_t affFpDr = (tri.affine && smoothRas) ? FastRoundI64((double)(db0 * (r0 - r2) + db1 * (r1 - r2)) * 65536.0) : 0;
         const int64_t affFpDg = (tri.affine && smoothRas) ? FastRoundI64((double)(db0 * (g0 - g2) + db1 * (g1 - g2)) * 65536.0) : 0;
@@ -2403,7 +2708,7 @@ private:
             }
         }
 
-        const float minTriIW = (std::min)({v0.invW, v1.invW, v2.invW});
+        const float minTriIW = (std::min)(v0.invW, (std::min)(v1.invW, v2.invW));
         const bool perspSpanOk = !tri.affine && (st.hasAnyTex || smoothRas) && (minTriIW > 1e-6f);
         float dq = 0.0f, duq[8] = {}, dvq[8] = {}, drq = 0.0f, dgq = 0.0f, dbq = 0.0f, daq = 0.0f;
         if (perspSpanOk) {
@@ -2461,8 +2766,8 @@ private:
                     sFpDv = FastRoundI64((double)dv0 * (double)texH * 65536.0);
                 }
                 if (hasFixed && std::isfinite(u0) && std::isfinite(v0c) && std::abs(u0) < 512.0f && std::abs(v0c) < 512.0f) {
-                    int64_t fpU = (int64_t)std::floor((double)u0 * (double)texW * 65536.0);
-                    int64_t fpV = (int64_t)std::floor((double)v0c * (double)texH * 65536.0);
+                    int64_t fpU = FastFloor64((double)u0 * (double)texW * 65536.0);
+                    int64_t fpV = FastFloor64((double)v0c * (double)texH * 65536.0);
                     const bool pow2S = (texW > 0) && ((texW & (texW - 1)) == 0);
                     const bool pow2T = (texH > 0) && ((texH & (texH - 1)) == 0);
                     if (sFpDv == 0) {
@@ -2514,8 +2819,8 @@ private:
                         (!preMultiFp && (tex->width > 2048 || tex->height > 2048 || !std::isfinite(duA[tc]) || !std::isfinite(dvA[tc]) || std::abs(duA[tc]) >= 512.0f || std::abs(dvA[tc]) >= 512.0f))) {
                         rowFp = false; break;
                     }
-                    fpU[s] = (int64_t)std::floor((double)locU[tc] * (double)tex->width * 65536.0);
-                    fpV[s] = (int64_t)std::floor((double)locV[tc] * (double)tex->height * 65536.0);
+                    fpU[s] = FastFloor64((double)locU[tc] * (double)tex->width * 65536.0);
+                    fpV[s] = FastFloor64((double)locV[tc] * (double)tex->height * 65536.0);
                     if (preMultiFp) { mFpDu[s] = preStFpDu[s]; mFpDv[s] = preStFpDv[s]; }
                     else { mFpDu[s] = FastRoundI64((double)duA[tc] * (double)tex->width * 65536.0); mFpDv[s] = FastRoundI64((double)dvA[tc] * (double)tex->height * 65536.0); }
                 }
@@ -2547,8 +2852,8 @@ private:
             const double C2 = (dx2 * ((double)py - (double)v0.sy) - dy2 * (0.5 - (double)v0.sx)) * sign;
             int32_t sx0 = tri.minX, sx1 = tri.maxX;
             auto ClipEdge = [&](double A, double C) -> bool {
-                if (A > 0.0) { double xm = std::ceil(-C / A); if (xm > (double)sx1) return false; if (xm > (double)sx0) sx0 = (int32_t)xm; }
-                else if (A < 0.0) { double xM = std::floor(-C / A); if (xM < (double)sx0) return false; if (xM < (double)sx1) sx1 = (int32_t)xM; }
+                if (A > 0.0) { int64_t xm = FastCeil64(-C / A); if (xm > sx1) return false; if (xm > sx0) sx0 = (int32_t)xm; }
+                else if (A < 0.0) { int64_t xM = FastFloor64(-C / A); if (xM < sx0) return false; if (xM < sx1) sx1 = (int32_t)xM; }
                 else if (C < 0.0) return false;
                 return sx0 <= sx1;
             };
@@ -2562,10 +2867,10 @@ private:
             const double zStart = (!st.zEnable || tri.flatZ) ? 0.0 : ((double)v2.sz + b0D * ((double)v0.sz - (double)v2.sz) + b1D * ((double)v1.sz - (double)v2.sz));
 
             if (tri.affine) {
-                const int64_t fpR = smoothRas ? (int64_t)std::floor((double)(b0_0 * r0 + b1_0 * r1 + b2_0 * r2) * 65536.0) : 0;
-                const int64_t fpG = smoothRas ? (int64_t)std::floor((double)(b0_0 * g0 + b1_0 * g1 + b2_0 * g2) * 65536.0) : 0;
-                const int64_t fpB = smoothRas ? (int64_t)std::floor((double)(b0_0 * b0c + b1_0 * b1c + b2_0 * b2c) * 65536.0) : 0;
-                const int64_t fpA = smoothRas ? (int64_t)std::floor((double)(b0_0 * a0 + b1_0 * a1 + b2_0 * a2) * 65536.0) : 0;
+                const int64_t fpR = smoothRas ? FastFloor64((double)(b0_0 * r0 + b1_0 * r1 + b2_0 * r2) * 65536.0) : 0;
+                const int64_t fpG = smoothRas ? FastFloor64((double)(b0_0 * g0 + b1_0 * g1 + b2_0 * g2) * 65536.0) : 0;
+                const int64_t fpB = smoothRas ? FastFloor64((double)(b0_0 * b0c + b1_0 * b1c + b2_0 * b2c) * 65536.0) : 0;
+                const int64_t fpA = smoothRas ? FastFloor64((double)(b0_0 * a0 + b1_0 * a1 + b2_0 * a2) * 65536.0) : 0;
                 float u0 = 0.0f, v0c = 0.0f, curU[8] = {}, curV[8] = {};
                 if (singleTex) {
                     u0 = b0_0 * v0.u[singleTc] + b1_0 * v1.u[singleTc] + b2_0 * v2.u[singleTc];
@@ -2585,12 +2890,6 @@ private:
             } else if (perspSpanOk) {
                 float q = b0_0 * v0.invW + b1_0 * v1.invW + b2_0 * v2.invW;
                 float w = 1.0f / q;
-                float uq[8] = {}, vq[8] = {}, uCur[8] = {}, vCur[8] = {};
-                for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
-                    uq[t] = b0_0 * (v0.u[t] * v0.invW) + b1_0 * (v1.u[t] * v1.invW) + b2_0 * (v2.u[t] * v2.invW);
-                    vq[t] = b0_0 * (v0.v[t] * v0.invW) + b1_0 * (v1.v[t] * v1.invW) + b2_0 * (v2.v[t] * v2.invW);
-                    uCur[t] = uq[t] * w; vCur[t] = vq[t] * w;
-                }
                 float rq = 0.0f, gq = 0.0f, bq = 0.0f, aq = 0.0f, rCur = 0.0f, gCur = 0.0f, bCur = 0.0f, aCur = 0.0f;
                 int64_t fpR = 0, fpG = 0, fpB = 0, fpA = 0;
                 if (smoothRas) {
@@ -2599,26 +2898,15 @@ private:
                     bq = b0_0 * (b0c * v0.invW) + b1_0 * (b1c * v1.invW) + b2_0 * (b2c * v2.invW);
                     aq = b0_0 * (a0 * v0.invW) + b1_0 * (a1 * v1.invW) + b2_0 * (a2 * v2.invW);
                     rCur = rq * w; gCur = gq * w; bCur = bq * w; aCur = aq * w;
-                    fpR = (int64_t)std::floor((double)rCur * 65536.0); fpG = (int64_t)std::floor((double)gCur * 65536.0);
-                    fpB = (int64_t)std::floor((double)bCur * 65536.0); fpA = (int64_t)std::floor((double)aCur * 65536.0);
+                    fpR = FastFloor64((double)rCur * 65536.0); fpG = FastFloor64((double)gCur * 65536.0);
+                    fpB = FastFloor64((double)bCur * 65536.0); fpA = FastFloor64((double)aCur * 65536.0);
                 }
-
-                int32_t px = sx0;
-                size_t idxCur = idx0;
-                double zCur = zStart;
-                while (px <= sx1) {
-                    const int32_t rem = sx1 - px + 1;
-                    if (rem == 1) {
-                        EmitLinearSpan(px, px, idxCur, zCur, singleTex ? uCur[singleTc] : 0.0f, singleTex ? vCur[singleTc] : 0.0f,
-                                       0.0f, 0.0f, false, 0, 0, uCur, vCur, kZeroUV, kZeroUV, false, nullptr, nullptr,
-                                       fpR, fpG, fpB, fpA, 0, 0, 0, 0);
-                        break;
-                    }
-                    int32_t spanLen = 4, dxEnd = 4;
-                    auto Fits = [&](int32_t d, float tol) -> bool {
-                        const float qTest = q + (float)d * dq;
-                        return (qTest > 1e-6f) && (std::abs(qTest - q) <= tol * (std::min)(q, qTest));
-                    };
+                auto Fits = [&](int32_t d, float tol) -> bool {
+                    const float qTest = q + (float)d * dq;
+                    return (qTest > 1e-6f) && (std::abs(qTest - q) <= tol * (std::min)(q, qTest));
+                };
+                auto PickSpan = [&](int32_t rem, int32_t& spanLen, int32_t& dxEnd) {
+                    spanLen = 4; dxEnd = 4;
                     if (rem > 16) {
                         if (Fits(16, 0.08f)) { spanLen = 16; dxEnd = 16; }
                         else if (Fits(8, 0.16f)) { spanLen = 8; dxEnd = 8; }
@@ -2627,51 +2915,105 @@ private:
                     } else if (rem > 8 && Fits(8, 0.16f)) {
                         spanLen = 8; dxEnd = 8;
                     }
-                    const float dF = (float)dxEnd, invDx = kInvSpan[dxEnd];
-                    const float qEnd = (std::max)(1e-6f, q + dF * dq), wEnd = 1.0f / qEnd;
-                    float uqEnd[8] = {}, vqEnd[8] = {}, uEnd[8] = {}, vEnd[8] = {}, spDu[8] = {}, spDv[8] = {};
-                    if (singleTex) {
-                        uqEnd[singleTc] = uq[singleTc] + dF * duq[singleTc];
-                        vqEnd[singleTc] = vq[singleTc] + dF * dvq[singleTc];
-                        uEnd[singleTc] = uqEnd[singleTc] * wEnd;
-                        vEnd[singleTc] = vqEnd[singleTc] * wEnd;
-                        spDu[singleTc] = (uEnd[singleTc] - uCur[singleTc]) * invDx;
-                        spDv[singleTc] = (vEnd[singleTc] - vCur[singleTc]) * invDx;
-                    } else {
+                };
+                int32_t px = sx0;
+                size_t idxCur = idx0;
+                double zCur = zStart;
+                if (singleTex) {
+                    float uqS = b0_0 * (v0.u[singleTc] * v0.invW) + b1_0 * (v1.u[singleTc] * v1.invW) + b2_0 * (v2.u[singleTc] * v2.invW);
+                    float vqS = b0_0 * (v0.v[singleTc] * v0.invW) + b1_0 * (v1.v[singleTc] * v1.invW) + b2_0 * (v2.v[singleTc] * v2.invW);
+                    float uCurS = uqS * w, vCurS = vqS * w;
+                    const float duqS = duq[singleTc], dvqS = dvq[singleTc];
+                    while (px <= sx1) {
+                        const int32_t rem = sx1 - px + 1;
+                        if (rem == 1) {
+                            EmitLinearSpan(px, px, idxCur, zCur, uCurS, vCurS, 0.0f, 0.0f, false, 0, 0,
+                                           kZeroUV, kZeroUV, kZeroUV, kZeroUV, false, nullptr, nullptr,
+                                           fpR, fpG, fpB, fpA, 0, 0, 0, 0);
+                            break;
+                        }
+                        int32_t spanLen, dxEnd;
+                        PickSpan(rem, spanLen, dxEnd);
+                        const float dF = (float)dxEnd, invDx = kInvSpan[dxEnd];
+                        const float qEnd = (std::max)(1e-6f, q + dF * dq), wEnd = 1.0f / qEnd;
+                        const float uqEndS = uqS + dF * duqS, vqEndS = vqS + dF * dvqS;
+                        const float uEndS = uqEndS * wEnd, vEndS = vqEndS * wEnd;
+                        const float spDuS = (uEndS - uCurS) * invDx, spDvS = (vEndS - vCurS) * invDx;
+                        float rEnd = 0.0f, gEnd = 0.0f, bEnd = 0.0f, aEnd = 0.0f, rqEnd = 0.0f, gqEnd = 0.0f, bqEnd = 0.0f, aqEnd = 0.0f;
+                        int64_t fpDr = 0, fpDg = 0, fpDb = 0, fpDa = 0;
+                        if (smoothRas) {
+                            rqEnd = rq + dF * drq; gqEnd = gq + dF * dgq; bqEnd = bq + dF * dbq; aqEnd = aq + dF * daq;
+                            rEnd = rqEnd * wEnd; gEnd = gqEnd * wEnd; bEnd = bqEnd * wEnd; aEnd = aqEnd * wEnd;
+                            fpDr = FastRoundI64((double)(rEnd - rCur) * (double)invDx * 65536.0);
+                            fpDg = FastRoundI64((double)(gEnd - gCur) * (double)invDx * 65536.0);
+                            fpDb = FastRoundI64((double)(bEnd - bCur) * (double)invDx * 65536.0);
+                            fpDa = FastRoundI64((double)(aEnd - aCur) * (double)invDx * 65536.0);
+                        }
+                        EmitLinearSpan(px, px + spanLen - 1, idxCur, zCur, uCurS, vCurS, spDuS, spDvS,
+                                       false, 0, 0, kZeroUV, kZeroUV, kZeroUV, kZeroUV, false, nullptr, nullptr,
+                                       fpR, fpG, fpB, fpA, fpDr, fpDg, fpDb, fpDa);
+                        px += spanLen;
+                        if (px > sx1) break;
+                        idxCur += (size_t)spanLen;
+                        zCur += dz * (double)spanLen;
+                        q = qEnd; uqS = uqEndS; vqS = vqEndS; uCurS = uEndS; vCurS = vEndS;
+                        if (smoothRas) {
+                            rq = rqEnd; gq = gqEnd; bq = bqEnd; aq = aqEnd;
+                            rCur = rEnd; gCur = gEnd; bCur = bEnd; aCur = aEnd;
+                            fpR = FastFloor64((double)rCur * 65536.0); fpG = FastFloor64((double)gCur * 65536.0);
+                            fpB = FastFloor64((double)bCur * 65536.0); fpA = FastFloor64((double)aCur * 65536.0);
+                        }
+                    }
+                } else {
+                    float uq[8] = {}, vq[8] = {}, uCur[8] = {}, vCur[8] = {};
+                    for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                        uq[t] = b0_0 * (v0.u[t] * v0.invW) + b1_0 * (v1.u[t] * v1.invW) + b2_0 * (v2.u[t] * v2.invW);
+                        vq[t] = b0_0 * (v0.v[t] * v0.invW) + b1_0 * (v1.v[t] * v1.invW) + b2_0 * (v2.v[t] * v2.invW);
+                        uCur[t] = uq[t] * w; vCur[t] = vq[t] * w;
+                    }
+                    while (px <= sx1) {
+                        const int32_t rem = sx1 - px + 1;
+                        if (rem == 1) {
+                            EmitLinearSpan(px, px, idxCur, zCur, 0.0f, 0.0f, 0.0f, 0.0f, false, 0, 0,
+                                           uCur, vCur, kZeroUV, kZeroUV, false, nullptr, nullptr,
+                                           fpR, fpG, fpB, fpA, 0, 0, 0, 0);
+                            break;
+                        }
+                        int32_t spanLen, dxEnd;
+                        PickSpan(rem, spanLen, dxEnd);
+                        const float dF = (float)dxEnd, invDx = kInvSpan[dxEnd];
+                        const float qEnd = (std::max)(1e-6f, q + dF * dq), wEnd = 1.0f / qEnd;
+                        float uqEnd[8] = {}, vqEnd[8] = {}, uEnd[8] = {}, vEnd[8] = {}, spDu[8] = {}, spDv[8] = {};
                         for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
                             uqEnd[t] = uq[t] + dF * duq[t]; vqEnd[t] = vq[t] + dF * dvq[t];
                             uEnd[t] = uqEnd[t] * wEnd; vEnd[t] = vqEnd[t] * wEnd;
                             spDu[t] = (uEnd[t] - uCur[t]) * invDx; spDv[t] = (vEnd[t] - vCur[t]) * invDx;
                         }
-                    }
-                    float rEnd = 0.0f, gEnd = 0.0f, bEnd = 0.0f, aEnd = 0.0f;
-                    float rqEnd = 0.0f, gqEnd = 0.0f, bqEnd = 0.0f, aqEnd = 0.0f;
-                    int64_t fpDr = 0, fpDg = 0, fpDb = 0, fpDa = 0;
-                    if (smoothRas) {
-                        rqEnd = rq + dF * drq; gqEnd = gq + dF * dgq; bqEnd = bq + dF * dbq; aqEnd = aq + dF * daq;
-                        rEnd = rqEnd * wEnd; gEnd = gqEnd * wEnd; bEnd = bqEnd * wEnd; aEnd = aqEnd * wEnd;
-                        fpDr = FastRoundI64((double)(rEnd - rCur) * (double)invDx * 65536.0);
-                        fpDg = FastRoundI64((double)(gEnd - gCur) * (double)invDx * 65536.0);
-                        fpDb = FastRoundI64((double)(bEnd - bCur) * (double)invDx * 65536.0);
-                        fpDa = FastRoundI64((double)(aEnd - aCur) * (double)invDx * 65536.0);
-                    }
-                    EmitLinearSpan(px, px + spanLen - 1, idxCur, zCur,
-                                   singleTex ? uCur[singleTc] : 0.0f, singleTex ? vCur[singleTc] : 0.0f,
-                                   singleTex ? spDu[singleTc] : 0.0f, singleTex ? spDv[singleTc] : 0.0f,
-                                   false, 0, 0, uCur, vCur, spDu, spDv, false, nullptr, nullptr,
-                                   fpR, fpG, fpB, fpA, fpDr, fpDg, fpDb, fpDa);
-                    px += spanLen;
-                    if (px > sx1) break;
-                    idxCur += (size_t)spanLen;
-                    zCur += dz * (double)spanLen;
-                    q = qEnd;
-                    if (singleTex) { uq[singleTc] = uqEnd[singleTc]; vq[singleTc] = vqEnd[singleTc]; uCur[singleTc] = uEnd[singleTc]; vCur[singleTc] = vEnd[singleTc]; }
-                    else for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { uq[t] = uqEnd[t]; vq[t] = vqEnd[t]; uCur[t] = uEnd[t]; vCur[t] = vEnd[t]; }
-                    if (smoothRas) {
-                        rq = rqEnd; gq = gqEnd; bq = bqEnd; aq = aqEnd;
-                        rCur = rEnd; gCur = gEnd; bCur = bEnd; aCur = aEnd;
-                        fpR = (int64_t)std::floor((double)rCur * 65536.0); fpG = (int64_t)std::floor((double)gCur * 65536.0);
-                        fpB = (int64_t)std::floor((double)bCur * 65536.0); fpA = (int64_t)std::floor((double)aCur * 65536.0);
+                        float rEnd = 0.0f, gEnd = 0.0f, bEnd = 0.0f, aEnd = 0.0f, rqEnd = 0.0f, gqEnd = 0.0f, bqEnd = 0.0f, aqEnd = 0.0f;
+                        int64_t fpDr = 0, fpDg = 0, fpDb = 0, fpDa = 0;
+                        if (smoothRas) {
+                            rqEnd = rq + dF * drq; gqEnd = gq + dF * dgq; bqEnd = bq + dF * dbq; aqEnd = aq + dF * daq;
+                            rEnd = rqEnd * wEnd; gEnd = gqEnd * wEnd; bEnd = bqEnd * wEnd; aEnd = aqEnd * wEnd;
+                            fpDr = FastRoundI64((double)(rEnd - rCur) * (double)invDx * 65536.0);
+                            fpDg = FastRoundI64((double)(gEnd - gCur) * (double)invDx * 65536.0);
+                            fpDb = FastRoundI64((double)(bEnd - bCur) * (double)invDx * 65536.0);
+                            fpDa = FastRoundI64((double)(aEnd - aCur) * (double)invDx * 65536.0);
+                        }
+                        EmitLinearSpan(px, px + spanLen - 1, idxCur, zCur, 0.0f, 0.0f, 0.0f, 0.0f, false, 0, 0,
+                                       uCur, vCur, spDu, spDv, false, nullptr, nullptr,
+                                       fpR, fpG, fpB, fpA, fpDr, fpDg, fpDb, fpDa);
+                        px += spanLen;
+                        if (px > sx1) break;
+                        idxCur += (size_t)spanLen;
+                        zCur += dz * (double)spanLen;
+                        q = qEnd;
+                        for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { uq[t] = uqEnd[t]; vq[t] = vqEnd[t]; uCur[t] = uEnd[t]; vCur[t] = vEnd[t]; }
+                        if (smoothRas) {
+                            rq = rqEnd; gq = gqEnd; bq = bqEnd; aq = aqEnd;
+                            rCur = rEnd; gCur = gEnd; bCur = bEnd; aCur = aEnd;
+                            fpR = FastFloor64((double)rCur * 65536.0); fpG = FastFloor64((double)gCur * 65536.0);
+                            fpB = FastFloor64((double)bCur * 65536.0); fpA = FastFloor64((double)aCur * 65536.0);
+                        }
                     }
                 }
             } else {
@@ -2679,11 +3021,9 @@ private:
                 size_t idx = idx0;
                 for (int32_t x = sx0; x <= sx1; ++x, ++idx, w0 += dw0, w1 += dw1) {
                     const float b0 = std::max(0.0f, w0 * invAreaF), b1 = std::max(0.0f, w1 * invAreaF), b2 = std::max(0.0f, 1.0f - b0 - b1);
-                    uint32_t z24 = 0;
-                    if (st.zEnable) {
-                        z24 = tri.flatZ ? tri.flatZ24 : FloatZToZ24((double)v2.sz + (double)b0 * ((double)v0.sz - (double)v2.sz) + (double)b1 * ((double)v1.sz - (double)v2.sz));
-                        if (!ZPass24(z24, efbDepth24[idx], st.zFunc)) continue;
-                    }
+                    const bool needZ = st.zEnable || FogActive(st);
+                    const uint32_t z24 = needZ ? (tri.flatZ ? tri.flatZ24 : FloatZToZ24((double)v2.sz + (double)b0 * ((double)v0.sz - (double)v2.sz) + (double)b1 * ((double)v1.sz - (double)v2.sz))) : 0u;
+                    if (st.zEnable && !ZPass24(z24, efbDepth24[idx], st.zFunc)) continue;
                     int32_t dynRas[4]; const int32_t* rasPtr = flatRas; float iu[8] = {}, iv[8] = {};
                     const float iw0 = b0 * v0.invW, iw1 = b1 * v1.invW, iw2 = b2 * v2.invW, iwSum = iw0 + iw1 + iw2;
                     const float w = (std::abs(iwSum) > 1e-8f) ? (1.0f / iwSum) : 1.0f, p0 = iw0 * w, p1 = iw1 * w, p2 = iw2 * w;
@@ -2696,7 +3036,7 @@ private:
                     }
                     for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { iu[t] = p0 * v0.u[t] + p1 * v1.u[t] + p2 * v2.u[t]; iv[t] = p0 * v0.v[t] + p1 * v1.v[t] + p2 * v2.v[t]; }
                     uint8_t px[4]; EvaluateTEV(st, rasPtr, iu, iv, px);
-                    if (st.alphaAlways || AlphaPass(px[3], st)) { if (st.zEnable && st.zUpdate) efbDepth24[idx] = z24; WriteColorEFB(idx, st, px); }
+                    if (st.alphaAlways || AlphaPass(px[3], st)) { if (st.zEnable && st.zUpdate) efbDepth24[idx] = z24; WriteColorEFB(idx, st, px, z24); }
                 }
             }
         }
@@ -2708,8 +3048,7 @@ private:
         if (batchPerspTris) { g_Prof.perspPx.fetch_add(batchPerspTris, std::memory_order_relaxed); batchPerspTris = 0; }
         if (batchSlowTevTris) { g_Prof.slowTevPx.fetch_add(batchSlowTevTris, std::memory_order_relaxed); batchSlowTevTris = 0; }
         uint64_t gr0 = ProfUs();
-        const bool tryWorkers = !workers.empty() && batchMinY <= batchMaxY &&
-                                (totalBboxPx >= 16384 || pendingTris.size() >= 256);
+        const bool tryWorkers = !workers.empty() && batchMinY <= batchMaxY && totalBboxPx >= 65536;
         bool ranWorkers = false;
         if (tryWorkers) {
             std::memset(stripCounts, 0, sizeof(stripCounts));
@@ -2731,7 +3070,7 @@ private:
             stripOffsets[NUM_STRIPS] = totalRefs;
             if (activeStrips.size() >= 4) {
                 uint64_t rp0 = ProfUs();
-                stripTriIdx.resize(totalRefs);
+                if (stripTriIdx.size() < totalRefs) stripTriIdx.resize(totalRefs);
                 for (uint32_t ti = 0; ti < nTris; ++ti) {
                     const auto& t = pendingTris[ti];
                     if (t.minY > t.maxY) continue;
@@ -2743,7 +3082,7 @@ private:
                 poolNextStrip.store(0, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lk(poolMtx);
-                    workersActive = (uint32_t)workers.size();
+                    workersActive.store((uint32_t)workers.size(), std::memory_order_release);
                     ++workEpoch;
                 }
                 poolCvWork.notify_all();
@@ -2751,9 +3090,9 @@ private:
                 uint64_t localPx = 0;
                 RunPoolStrips(localPx);
                 g_Prof.usRastMainWork += ProfUs() - rm0;
-                {
+                if (workersActive.load(std::memory_order_acquire) != 0u) {
                     std::unique_lock<std::mutex> lk(poolMtx);
-                    poolCvDone.wait(lk, [&] { return workersActive == 0; });
+                    poolCvDone.wait(lk, [&] { return workersActive.load(std::memory_order_acquire) == 0u; });
                 }
                 g_Prof.usRastPar += ProfUs() - rp0;
                 ++g_Prof.flPar;
@@ -2795,26 +3134,23 @@ private:
             uint32_t stride = xfbCopyStrideBytes ? xfbCopyStrideBytes : (w * 2);
             uint8_t* dstBase = GuestPtrMut(xfbCopyDstAddr, (size_t)h * stride);
             if (dstBase && w >= 2) {
-                auto ClampByte = [](int v) -> uint8_t { return (uint8_t)std::clamp(v, 0, 255); };
                 for (uint32_t y = 0; y < h; ++y) {
                     uint8_t* row = dstBase + (size_t)y * stride;
                     const uint32_t* srcRow = &efbColor[(size_t)(efbCopySrcY + y) * EFB_MAX_W + efbCopySrcX];
                     for (uint32_t x = 0; x + 1 < w; x += 2) {
-                        uint32_t p0 = srcRow[x];
-                        uint32_t p1 = srcRow[x + 1];
-                        int r0 = p0 & 0xFF, g0 = (p0 >> 8) & 0xFF, b0 = (p0 >> 16) & 0xFF;
-                        int r1 = p1 & 0xFF, g1 = (p1 >> 8) & 0xFF, b1 = (p1 >> 16) & 0xFF;
-                        int rAvg = (r0 + r1) >> 1, gAvg = (g0 + g1) >> 1, bAvg = (b0 + b1) >> 1;
+                        const uint32_t p0 = srcRow[x];
+                        const uint32_t p1 = srcRow[x + 1];
+                        const int r0 = p0 & 0xFF, g0 = (p0 >> 8) & 0xFF, b0 = (p0 >> 16) & 0xFF;
+                        const int r1 = p1 & 0xFF, g1 = (p1 >> 8) & 0xFF, b1 = (p1 >> 16) & 0xFF;
+                        const int rAvg = (r0 + r1) >> 1, gAvg = (g0 + g1) >> 1, bAvg = (b0 + b1) >> 1;
 
-                        uint8_t y0 = ClampByte(16 + ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8));
-                        uint8_t y1 = ClampByte(16 + ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8));
-                        uint8_t u  = ClampByte(128 + ((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8));
-                        uint8_t v  = ClampByte(128 + ((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8));
+                        const uint32_t y0 = (uint32_t)(16 + ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8));
+                        const uint32_t y1 = (uint32_t)(16 + ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8));
+                        const uint32_t u  = (uint32_t)(128 + ((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8));
+                        const uint32_t v  = (uint32_t)(128 + ((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8));
 
-                        row[x * 2 + 0] = y0;
-                        row[x * 2 + 1] = u;
-                        row[x * 2 + 2] = y1;
-                        row[x * 2 + 3] = v;
+                        const uint32_t yuyv = y0 | (u << 8) | (y1 << 16) | (v << 24);
+                        std::memcpy(row + x * 2, &yuyv, 4);
                     }
                 }
                 if (onXfbCopy) onXfbCopy(xfbCopyDstAddr, "GX_CopyDisp");
@@ -2861,8 +3197,13 @@ private:
 
         if (clearAfter) {
             uint32_t cc = clearColor[0] | (clearColor[1] << 8) | (clearColor[2] << 16) | ((uint32_t)clearColor[3] << 24);
+#if defined(_MSC_VER)
+            __stosd(reinterpret_cast<unsigned long*>(efbColor.data()), cc, efbColor.size());
+            __stosd(reinterpret_cast<unsigned long*>(efbDepth24.data()), clearZ, efbDepth24.size());
+#else
             std::fill(efbColor.begin(), efbColor.end(), cc);
             std::fill(efbDepth24.begin(), efbDepth24.end(), clearZ);
+#endif
         }
         if (texCache.size() > 4096) {
             texCache.clear();

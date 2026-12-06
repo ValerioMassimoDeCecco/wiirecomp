@@ -10,7 +10,16 @@
 
 namespace WiiPort {
 
-using JitBlockFn = uint32_t (*)(PPCContext* ctx, uint8_t* mem1, uint8_t* mem2, uint64_t* outSteps);
+struct JitChainState {
+    uint64_t steps;
+    uint32_t exitKind;
+    int32_t  callDepth;
+};
+static_assert(offsetof(JitChainState, steps) == 0, "JitChainState::steps");
+static_assert(offsetof(JitChainState, exitKind) == 8, "JitChainState::exitKind");
+static_assert(offsetof(JitChainState, callDepth) == 12, "JitChainState::callDepth");
+
+using JitBlockFn = uint32_t (*)(PPCContext* ctx, uint8_t* mem1, uint8_t* mem2, JitChainState* state);
 using WgPipeFn   = void (*)(void* opaque, uint32_t sizeBytes, uint32_t val);
 
 class PPCJitX64 {
@@ -20,6 +29,7 @@ public:
         EXIT_BRANCH = 1,
         EXIT_CALL   = 2,
         EXIT_RETURN = 3,
+        EXIT_BAIL   = 4,
     };
 
     static constexpr uint32_t kMaxBlockInstrs = 64;
@@ -63,7 +73,7 @@ public:
         evictCursor = 0;
     }
 
-    void InvalidateRange(uint32_t ea) {
+    WII_NOINLINE void InvalidateRange(uint32_t ea) {
         if (!cache || !pageBlockCount || !pageLineMask) return;
         uint32_t norm = NormalizeGuestAddr(ea);
         if (norm == 0) return;
@@ -85,14 +95,28 @@ public:
         }
     }
 
-    inline void InvalidateMem1Offset(uint32_t offset) {
+    WII_FORCEINLINE void InvalidateMem1OffsetFast(uint32_t offset) {
+        uint32_t p = offset >> 12;
+        if (pageLineMask && (pageLineMask[p] & (1ULL << ((offset >> 6) & 63u))) != 0ULL) {
+            InvalidateRange(0x80000000u + offset);
+        }
+    }
+
+    WII_FORCEINLINE void InvalidateMem2OffsetFast(uint32_t offset) {
+        uint32_t p = kMem1Pages + (offset >> 12);
+        if (pageLineMask && (pageLineMask[p] & (1ULL << ((offset >> 6) & 63u))) != 0ULL) {
+            InvalidateRange(0x90000000u + offset);
+        }
+    }
+
+    WII_FORCEINLINE void InvalidateMem1Offset(uint32_t offset) {
         uint32_t p = offset >> 12;
         if (pageLineMask && p < kMem1Pages && (pageLineMask[p] & (1ULL << ((offset >> 6) & 63u))) != 0ULL) {
             InvalidateRange(0x80000000u + offset);
         }
     }
 
-    inline void InvalidateMem2Offset(uint32_t offset) {
+    WII_FORCEINLINE void InvalidateMem2Offset(uint32_t offset) {
         uint32_t p = kMem1Pages + (offset >> 12);
         if (pageLineMask && p < kTotalPages && (pageLineMask[p] & (1ULL << ((offset >> 6) & 63u))) != 0ULL) {
             InvalidateRange(0x90000000u + offset);
@@ -105,7 +129,8 @@ public:
                       void (* const * dispatchTable)(PPCContext*),
                       uint32_t dispatchCount,
                       uint64_t& outSteps,
-                      uint8_t& outExitKind) {
+                      uint8_t& outExitKind,
+                      int32_t* ioCallDepth = nullptr) {
         uint32_t pc = ctx->pc;
         if (!IsJitEligible(pc, dispatchTable, dispatchCount)) return false;
 
@@ -116,21 +141,35 @@ public:
         }
         if (!entry || entry->fn == NoJitSentinel()) return false;
 
-        lastExitKind = EXIT_NORMAL;
-        uint64_t steps = 0;
-        uint32_t nextPc = entry->fn(ctx, mem1, mem2, &steps);
+        JitChainState state{ 0ULL, EXIT_NORMAL, ioCallDepth ? *ioCallDepth : 0 };
+        uint32_t nextPc = entry->fn(ctx, mem1, mem2, &state);
         ctx->pc = nextPc;
-        outSteps = steps;
-        outExitKind = static_cast<uint8_t>(lastExitKind);
-        return steps > 0;
+        outSteps = state.steps;
+        outExitKind = static_cast<uint8_t>(state.exitKind);
+        if (ioCallDepth) *ioCallDepth = state.callDepth;
+        return state.steps > 0;
+    }
+
+    static bool IsJitEligible(uint32_t pc, void (* const * dispatchTable)(PPCContext*), uint32_t dispatchCount) {
+        if ((pc & 3u) != 0u) return false;
+        if (pc >= 0x80000100u && (pc - 0x80000000u) < 0x01800000u) {
+            uint32_t idx = (pc - 0x80000000u) >> 2;
+            return dispatchTable && idx < dispatchCount && dispatchTable[idx] == nullptr;
+        }
+        return (pc - 0x90000000u) < 0x03400000u;
     }
 
 private:
     struct JitEntry {
-        uint32_t pc;
-        uint32_t endPc;
+        uint32_t   pc;
+        uint32_t   endPc;
         JitBlockFn fn;
+        uintptr_t  body;
+        uintptr_t  pad;
     };
+    static_assert(sizeof(JitEntry) == 32, "JitEntry must be 32 bytes for JIT chaining");
+    static_assert(offsetof(JitEntry, pc) == 0, "JitEntry::pc");
+    static_assert(offsetof(JitEntry, body) == 16, "JitEntry::body");
 
     enum Reg : uint8_t {
         RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7,
@@ -204,6 +243,7 @@ private:
         void Ret()       { Emit8(0xC3); }
         void AddSubRsp32(bool isAdd, uint8_t imm) { EmitRex(true, 0, 0, RSP); Emit8(0x83); EmitModRM_Reg(isAdd ? 0 : 5, RSP); Emit8(imm); }
         void CallReg(Reg r) { if (r >= 8) Emit8(0x41); Emit8(0xFF); EmitModRM_Reg(2, r); }
+        void JmpReg(Reg r)  { if (r >= 8) Emit8(0x41); Emit8(0xFF); EmitModRM_Reg(4, r); }
 
         void Mov64RR(Reg dst, Reg src) { EmitRex(true, src, 0, dst); Emit8(0x89); EmitModRM_Reg(src, dst); }
         void Mov32RR(Reg dst, Reg src) { EmitRex(false, src, 0, dst); Emit8(0x89); EmitModRM_Reg(src, dst); }
@@ -215,9 +255,12 @@ private:
         void Mov32MR(Reg base, int32_t disp, Reg src) { EmitRex(false, src, 0, base); Emit8(0x89); EmitModRM_Mem(src, base, disp); }
         void Mov64MR(Reg base, int32_t disp, Reg src) { EmitRex(true, src, 0, base); Emit8(0x89); EmitModRM_Mem(src, base, disp); }
         void Mov32MI(Reg base, int32_t disp, uint32_t imm) { EmitRex(false, 0, 0, base); Emit8(0xC7); EmitModRM_Mem(0, base, disp); Emit32(imm); }
+        void Add32MI(Reg base, int32_t disp, int8_t imm)   { EmitRex(false, 0, 0, base); Emit8(0x83); EmitModRM_Mem(0, base, disp); Emit8(static_cast<uint8_t>(imm)); }
+        void Cmp32MI(Reg base, int32_t disp, int8_t imm)   { EmitRex(false, 0, 0, base); Emit8(0x83); EmitModRM_Mem(7, base, disp); Emit8(static_cast<uint8_t>(imm)); }
         void Cmp16MI(Reg base, int32_t disp, int8_t imm) { Emit8(0x66); EmitRex(false, 0, 0, base); Emit8(0x83); EmitModRM_Mem(7, base, disp); Emit8(static_cast<uint8_t>(imm)); }
 
         void Add64RR(Reg dst, Reg src) { EmitRex(true, src, 0, dst); Emit8(0x01); EmitModRM_Reg(src, dst); }
+        void Alu64RR(uint8_t op, Reg dst, Reg src) { EmitRex(true, src, 0, dst); Emit8(op); EmitModRM_Reg(src, dst); }
         void Alu32RR(uint8_t op, Reg dst, Reg src) { EmitRex(false, src, 0, dst); Emit8(op); EmitModRM_Reg(src, dst); }
         void Alu32RM(uint8_t op, Reg dst, Reg base, int32_t disp) { EmitRex(false, dst, 0, base); Emit8(op); EmitModRM_Mem(dst, base, disp); }
         void Alu32RI(uint8_t ext, Reg dst, uint32_t imm) {
@@ -228,6 +271,7 @@ private:
                 EmitRex(false, 0, 0, dst); Emit8(0x81); EmitModRM_Reg(ext, dst); Emit32(imm);
             }
         }
+        void Test64RR(Reg a, Reg b) { EmitRex(true, b, 0, a); Emit8(0x85); EmitModRM_Reg(b, a); }
         void Test32RR(Reg a, Reg b) { EmitRex(false, b, 0, a); Emit8(0x85); EmitModRM_Reg(b, a); }
         void Test32RI(Reg dst, uint32_t imm) { EmitRex(false, 0, 0, dst); Emit8(0xF7); EmitModRM_Reg(0, dst); Emit32(imm); }
         void Test32MI(Reg base, int32_t disp, uint32_t imm) { EmitRex(false, 0, 0, base); Emit8(0xF7); EmitModRM_Mem(0, base, disp); Emit32(imm); }
@@ -271,6 +315,11 @@ private:
             }
         }
 
+        void Imul32RRI(Reg dst, Reg src, uint32_t imm) { EmitRex(false, dst, 0, src); Emit8(0x69); EmitModRM_Reg(dst, src); Emit32(imm); }
+        void Shift64RI(uint8_t ext, Reg dst, uint8_t sh) {
+            if (sh == 0) return;
+            EmitRex(true, 0, 0, dst); Emit8(0xC1); EmitModRM_Reg(ext, dst); Emit8(sh & 63u);
+        }
         void Shift32RI(uint8_t ext, Reg dst, uint8_t sh) {
             if (sh == 0) return;
             EmitRex(false, 0, 0, dst); Emit8(0xC1); EmitModRM_Reg(ext, dst); Emit8(sh & 31u);
@@ -286,7 +335,7 @@ private:
         size_t JccRel32(uint8_t cc)  { Emit8(0x0F); Emit8(0x80u + cc); size_t o = pos; Emit32(0); return o; }
     };
 
-    static constexpr uint8_t CC_B = 0x2, CC_AE = 0x3, CC_Z = 0x4, CC_NZ = 0x5, CC_L = 0xC, CC_G = 0xF;
+    static constexpr uint8_t CC_B = 0x2, CC_AE = 0x3, CC_Z = 0x4, CC_NZ = 0x5, CC_L = 0xC, CC_LE = 0xE, CC_G = 0xF;
 
     static constexpr int32_t OffR(uint32_t r)    { return static_cast<int32_t>(offsetof(PPCContext, r) + (r & 31u) * sizeof(uint32_t)); }
     static constexpr int32_t OffF_D(uint32_t f)  { return static_cast<int32_t>(offsetof(PPCContext, f) + (f & 31u) * sizeof(PairedSingle) + offsetof(PairedSingle, d)); }
@@ -302,15 +351,6 @@ private:
     static_assert(offsetof(GQRRegister, s_type) == offsetof(GQRRegister, s_scale) + 1, "GQR store layout");
 
     static JitBlockFn NoJitSentinel() { return reinterpret_cast<JitBlockFn>(uintptr_t(1)); }
-
-    static bool IsJitEligible(uint32_t pc, void (* const * dispatchTable)(PPCContext*), uint32_t dispatchCount) {
-        if ((pc & 3u) != 0u) return false;
-        if (pc >= 0x80000100u && (pc - 0x80000000u) < 0x01800000u) {
-            uint32_t idx = (pc - 0x80000000u) >> 2;
-            return dispatchTable && idx < dispatchCount && dispatchTable[idx] == nullptr;
-        }
-        return (pc - 0x90000000u) < 0x03400000u;
-    }
 
     static uint32_t NormalizeGuestAddr(uint32_t ea) {
         uint8_t top1 = static_cast<uint8_t>((ea >> 24) & 0xF8u);
@@ -374,6 +414,8 @@ private:
         e.pc = 0;
         e.endPc = 0;
         e.fn = nullptr;
+        e.body = 0;
+        e.pad = 0;
     }
 
     void MarkInsertedEntry(uint32_t pc, uint32_t endPc, JitBlockFn fn) {
@@ -385,19 +427,19 @@ private:
         }
     }
 
-    JitEntry* Insert(uint32_t pc, uint32_t endPc, JitBlockFn fn) {
+    JitEntry* Insert(uint32_t pc, uint32_t endPc, JitBlockFn fn, uintptr_t body = 0) {
         uint32_t base = SetIndex(pc) * kWays;
         for (uint32_t w = 0; w < kWays; ++w) {
             if (cache[base + w].pc == 0 || cache[base + w].pc == pc) {
                 if (cache[base + w].pc != 0) ClearEntry(cache[base + w]);
-                cache[base + w] = { pc, endPc, fn };
+                cache[base + w] = { pc, endPc, fn, body, 0 };
                 MarkInsertedEntry(pc, endPc, fn);
                 return &cache[base + w];
             }
         }
         uint32_t victim = (evictCursor++) & (kWays - 1u);
         ClearEntry(cache[base + victim]);
-        cache[base + victim] = { pc, endPc, fn };
+        cache[base + victim] = { pc, endPc, fn, body, 0 };
         MarkInsertedEntry(pc, endPc, fn);
         return &cache[base + victim];
     }
@@ -442,7 +484,7 @@ private:
             case 63: {
                 if (xo10 == 0 || xo10 == 32) return true;
                 if (rc) return false;
-                if (xo10 == 12 || xo10 == 40 || xo10 == 72 || xo10 == 136 || xo10 == 264) return true;
+                if (xo10 == 12 || xo10 == 15 || xo10 == 40 || xo10 == 72 || xo10 == 136 || xo10 == 264) return true;
                 uint32_t xo5 = (instr >> 1) & 0x1Fu;
                 switch (xo5) {
                     case 18: case 20: case 21: case 23: case 25: case 28: case 29: case 30: case 31:
@@ -458,7 +500,7 @@ private:
                 switch (xo10) {
                     case 0: case 32: case 266: case 40: case 104: case 28: case 444:
                     case 316: case 124: case 60: case 24: case 536: case 824:
-                    case 954: case 922: case 235:
+                    case 954: case 922: case 235: case 26: case 75: case 11: case 491: case 459:
                     case 23: case 55: case 151: case 183: case 87: case 119:
                     case 215: case 247: case 279: case 311: case 343: case 375:
                     case 407: case 439:
@@ -591,7 +633,7 @@ private:
         // Bail out to Step() on 0x800000E4 (idle-fiber bootstrap) before modifying anything.
         if (isStore && sizeBytes == 4) {
             e.Alu32RI(7, RAX, 0x800000E4u); // cmp eax, 0x800000E4
-            exits.push_back({ e.JccRel32(CC_Z), curPc, stepsOnBail, 0, EXIT_NORMAL, TARGET_IMM });
+            exits.push_back({ e.JccRel32(CC_Z), curPc, stepsOnBail, 0, EXIT_BAIL, TARGET_IMM });
         }
 
         // Fast MEM1/MEM2 check; host address into RDX while keeping EA in EAX.
@@ -605,7 +647,7 @@ private:
         e.Alu32RI(7, RDX, 0x03400000u - (sizeBytes - 1u));
         size_t jOut = e.JccRel32(CC_AE);
         if (outNonRamPatch) *outNonRamPatch = jOut;
-        else exits.push_back({ jOut, curPc, stepsOnBail, 0, EXIT_NORMAL, TARGET_IMM });
+        else exits.push_back({ jOut, curPc, stepsOnBail, 0, EXIT_BAIL, TARGET_IMM });
         e.Add64RR(RDX, RDI); // mem2 + off
         size_t jDoneAddr = e.JmpRel32();
 
@@ -624,7 +666,7 @@ private:
         e.Mov32RR(RDX, RAX);
         e.Alu32RI(5, RDX, 0xCC008000u);
         e.Alu32RI(7, RDX, (sizeBytes == 8u) ? 124u : 128u);
-        exits.push_back({ e.JccRel32(CC_AE), curPc, stepsOnBail, 0, EXIT_NORMAL, TARGET_IMM });
+        exits.push_back({ e.JccRel32(CC_AE), curPc, stepsOnBail, 0, EXIT_BAIL, TARGET_IMM });
     }
 
     void EmitWgPipeCall(Emitter& e, uint32_t sizeBytes) const {
@@ -799,7 +841,7 @@ private:
         int32_t gqrOff = OffGQR(iGqr) + static_cast<int32_t>(
             isStore ? offsetof(GQRRegister, s_scale) : offsetof(GQRRegister, l_scale));
         e.Cmp16MI(RBX, gqrOff, 0);
-        exits.push_back({ e.JccRel32(CC_NZ), curPc, stepsOnBail, 0, EXIT_NORMAL, TARGET_IMM });
+        exits.push_back({ e.JccRel32(CC_NZ), curPc, stepsOnBail, 0, EXIT_BAIL, TARGET_IMM });
 
         uint8_t sizeBytes = w ? 4u : 8u;
         size_t nonRamPatch = 0;
@@ -898,6 +940,20 @@ private:
         } else if (xo10 == 12) { // frsp
             e.MovsdRM(0, RBX, OffF_D(rB));
             EmitStoreSingleSync(e, rD);
+        } else if (xo10 == 15) { // fctiwz
+            e.MovsdRM(0, RBX, OffF_D(rB));
+            e.SseRR(0xF2, 0x2C, RAX, 0);          // cvttsd2si eax, xmm0
+            e.Alu32RI(7, RAX, 0x80000000u);       // cmp eax, INT32_MIN
+            size_t jOk = e.JccRel32(CC_NZ);
+            e.SseRR(0x66, 0x57, 1, 1);            // xorpd xmm1, xmm1 (0.0)
+            e.SseRR(0x66, 0x2E, 0, 1);            // ucomisd xmm0, xmm1
+            size_t jNotPos = e.JccRel32(0x6u);    // jbe not_pos (negative or NaN -> keep INT32_MIN)
+            e.Mov32RI(RAX, 0x7FFFFFFFu);          // overflow positive -> INT32_MAX
+            e.PatchRel32(jNotPos, e.pos);
+            e.PatchRel32(jOk, e.pos);
+            e.Mov64RI(RCX, 0xFFF8000000000000ULL);
+            e.Alu64RR(0x09, RCX, RAX);            // or rcx, rax (eax zero-extended)
+            e.Mov64MR(RBX, OffF_D(rD), RCX);
         } else if (xo10 == 72) { // fmr
             e.MovupsRM(0, RBX, OffF_D(rB));
             e.MovupsMR(RBX, OffF_D(rD), 0);
@@ -1072,8 +1128,9 @@ private:
         e.Mov64RR(RBX, RCX); // ctx
         e.Mov64RR(RSI, RDX); // mem1
         e.Mov64RR(RDI, R8);  // mem2
-        e.Mov64RR(R13, R9);  // outSteps
+        e.Mov64RR(R13, R9);  // &JitChainState
         e.Alu32RR(0x31, R12, R12); // xor r12d, r12d (stepsExecuted = 0)
+        const uintptr_t bodyPtr = reinterpret_cast<uintptr_t>(codeSlab + codeUsed + e.pos);
 
         size_t instrOff[kMaxBlockInstrs] = {};
         std::vector<ForwardPatch> fwdPatches;
@@ -1267,7 +1324,7 @@ private:
                         uint32_t tIdx = (target - startPc) >> 2;
                         e.Alu32RI(0, R12, stepsOnTaken);
                         e.Alu32RI(7, R12, kMaxBlockSteps);
-                        exits.push_back({ e.JccRel32(CC_AE), target, 0, 0, EXIT_NORMAL, TARGET_IMM });
+                        exits.push_back({ e.JccRel32(CC_AE), target, 0, 0, EXIT_BAIL, TARGET_IMM });
                         size_t j = e.JmpRel32();
                         if (tIdx <= i) e.PatchRel32(j, instrOff[tIdx]);
                         else fwdPatches.push_back({ j, tIdx });
@@ -1296,7 +1353,7 @@ private:
                         uint32_t tIdx = (target - startPc) >> 2;
                         e.Alu32RI(0, R12, stepsOnTaken);
                         e.Alu32RI(7, R12, kMaxBlockSteps);
-                        exits.push_back({ e.JccRel32(CC_AE), target, 0, 0, EXIT_NORMAL, TARGET_IMM });
+                        exits.push_back({ e.JccRel32(CC_AE), target, 0, 0, EXIT_BAIL, TARGET_IMM });
                         size_t j = e.JmpRel32();
                         if (tIdx <= i) e.PatchRel32(j, instrOff[tIdx]);
                         else fwdPatches.push_back({ j, tIdx });
@@ -1431,6 +1488,58 @@ private:
                             e.Mov32MR(RBX, OffR(rD), RAX);
                             if (rc) EmitUpdateCR0(e);
                             break;
+                        case 75:  // mulhw
+                        case 11:  // mulhwu
+                            e.Mov32RM(RAX, RBX, OffR(rA));
+                            e.Emit8(0xF7); e.EmitModRM_Mem((xo10 == 75u) ? 5u : 4u, RBX, OffR(rB));
+                            e.Mov32RR(RAX, RDX);
+                            e.Mov32MR(RBX, OffR(rD), RAX);
+                            if (rc) EmitUpdateCR0(e);
+                            break;
+                        case 459: { // divwu
+                            e.Mov32RM(RCX, RBX, OffR(rB));
+                            e.Mov32RI(RAX, 0u);
+                            e.Test32RR(RCX, RCX);
+                            size_t jZero = e.JccRel32(CC_Z);
+                            e.Mov32RM(RAX, RBX, OffR(rA));
+                            e.Alu32RR(0x31, RDX, RDX);
+                            e.Emit8(0xF7); e.EmitModRM_Reg(6, RCX);
+                            e.PatchRel32(jZero, e.pos);
+                            e.Mov32MR(RBX, OffR(rD), RAX);
+                            if (rc) EmitUpdateCR0(e);
+                            break;
+                        }
+                        case 491: { // divw
+                            e.Mov32RM(RCX, RBX, OffR(rB));
+                            e.Mov32RI(RAX, 0u);
+                            e.Test32RR(RCX, RCX);
+                            size_t jZero = e.JccRel32(CC_Z);
+                            e.Mov32RM(RAX, RBX, OffR(rA));
+                            e.Alu32RI(7, RAX, 0x80000000u);
+                            size_t jOk = e.JccRel32(CC_NZ);
+                            e.Alu32RI(7, RCX, 0xFFFFFFFFu);
+                            size_t jOvf = e.JccRel32(CC_Z);
+                            e.PatchRel32(jOk, e.pos);
+                            e.Cdq();
+                            e.Emit8(0xF7); e.EmitModRM_Reg(7, RCX);
+                            size_t jDone = e.JmpRel32();
+                            e.PatchRel32(jOvf, e.pos);
+                            e.Mov32RI(RAX, 0u);
+                            e.PatchRel32(jZero, e.pos);
+                            e.PatchRel32(jDone, e.pos);
+                            e.Mov32MR(RBX, OffR(rD), RAX);
+                            if (rc) EmitUpdateCR0(e);
+                            break;
+                        }
+                        case 26: // cntlzw
+                            e.Mov32RM(RAX, RBX, OffR(rD));
+                            e.Emit8(0x0F); e.Emit8(0xBD); e.EmitModRM_Reg(RAX, RAX); // bsr eax, eax
+                            e.Mov32RI(RCX, 63u);
+                            e.CmovCC32(0x44u, RAX, RCX); // cmovz -> 63
+                            e.Alu32RI(6, RAX, 31u);      // xor eax, 31
+                            e.Mov32MR(RBX, OffR(rA), RAX);
+                            if (rc) EmitUpdateCR0(e);
+                            break;
                         case 339: { // mfspr
                             uint32_t spr = (rB << 5) | rA;
                             int32_t sprOff = (spr == 8u) ? OffLR() : (spr == 9u ? OffCTR() : OffXER());
@@ -1472,11 +1581,13 @@ private:
         }
 
         // Fallthrough exit if execution can leave the end of the block sequentially.
-        std::vector<size_t> epiloguePatches;
+        std::vector<size_t> chainPatches;
+        std::vector<size_t> bailPatches;
         if (!endsWithUncondJump) {
             if (count > segStartIdx) e.Alu32RI(0, R12, count - segStartIdx);
             e.Mov32RI(RAX, blockEndPc);
-            if (!exits.empty()) epiloguePatches.push_back(e.JmpRel32());
+            e.Alu32RR(0x31, R10, R10); // xor r10d, r10d (EXIT_NORMAL)
+            if (!exits.empty()) chainPatches.push_back(e.JmpRel32());
         }
 
         for (size_t idx = 0; idx < exits.size(); ++idx) {
@@ -1484,19 +1595,68 @@ private:
             e.PatchRel32(ex.jumpOff, e.pos);
             if (ex.addSteps > 0) e.Alu32RI(0, R12, ex.addSteps);
             if (ex.linkPc != 0) e.Mov32MI(RBX, OffLR(), ex.linkPc);
-            if (ex.exitKind != EXIT_NORMAL) {
-                e.Mov64RI(R10, reinterpret_cast<uintptr_t>(&lastExitKind));
-                // mov dword ptr [r10], exitKind
-                e.Emit8(0x41); e.Emit8(0xC7); e.Emit8(0x02); e.Emit32(ex.exitKind);
-            }
             if (ex.targetSrc == TARGET_LR)       e.Mov32RM(RAX, RBX, OffLR());
             else if (ex.targetSrc == TARGET_CTR) e.Mov32RM(RAX, RBX, OffCTR());
             else                                 e.Mov32RI(RAX, ex.targetPc);
-            if (idx + 1 < exits.size()) epiloguePatches.push_back(e.JmpRel32());
+            uint32_t reportedKind = (ex.exitKind == EXIT_BAIL) ? EXIT_NORMAL : ex.exitKind;
+            if (reportedKind == EXIT_NORMAL) e.Alu32RR(0x31, R10, R10);
+            else e.Mov32RI(R10, reportedKind);
+            if (ex.exitKind == EXIT_BAIL) bailPatches.push_back(e.JmpRel32());
+            else if (idx + 1 < exits.size()) chainPatches.push_back(e.JmpRel32());
         }
 
-        for (size_t off : epiloguePatches) e.PatchRel32(off, e.pos);
-        e.Mov64MR(R13, 0, R12);
+        // Direct block-to-block cache chaining: probe cache[SetIndex(eax)*4..+3] and jump to way.body.
+        // Never chain EXIT_RETURN when callDepth <= 0 so callers outside JIT (DispatchIndirectBranch / interpCallStack) unwind cleanly.
+        for (size_t off : chainPatches) e.PatchRel32(off, e.pos);
+        e.Test32RR(RAX, RAX);
+        bailPatches.push_back(e.JccRel32(CC_Z));
+        e.Alu32RI(7, R12, kMaxBlockSteps);
+        bailPatches.push_back(e.JccRel32(CC_AE));
+        e.Alu32RI(7, R10, EXIT_RETURN);
+        size_t jNotRetCheck = e.JccRel32(CC_NZ);
+        e.Cmp32MI(R13, static_cast<int32_t>(offsetof(JitChainState, callDepth)), 0);
+        bailPatches.push_back(e.JccRel32(CC_LE));
+        e.PatchRel32(jNotRetCheck, e.pos);
+
+        e.Mov32RR(RCX, RAX);
+        e.Shift32RI(5, RCX, 2);
+        e.Imul32RRI(RCX, RCX, 2654435761u);
+        e.Shift32RI(5, RCX, 18);
+        e.Alu32RI(4, RCX, kNumSets - 1u);
+        e.Shift64RI(4, RCX, 7);
+        e.Mov64RI(R8, reinterpret_cast<uintptr_t>(cache));
+        e.Add64RR(R8, RCX);
+
+        std::vector<size_t> hitPatches;
+        for (uint32_t w = 0; w < kWays; ++w) {
+            int32_t entryOff = static_cast<int32_t>(w * sizeof(JitEntry));
+            e.Alu32RM(0x3B, RAX, R8, entryOff + static_cast<int32_t>(offsetof(JitEntry, pc)));
+            size_t jNextWay = 0;
+            if (w + 1 < kWays) jNextWay = e.JccRel32(CC_NZ);
+            else bailPatches.push_back(e.JccRel32(CC_NZ));
+            e.Mov64RM(R9, R8, entryOff + static_cast<int32_t>(offsetof(JitEntry, body)));
+            e.Test64RR(R9, R9);
+            bailPatches.push_back(e.JccRel32(CC_Z));
+            if (w + 1 < kWays) hitPatches.push_back(e.JmpRel32());
+            if (w + 1 < kWays) e.PatchRel32(jNextWay, e.pos);
+        }
+
+        for (size_t off : hitPatches) e.PatchRel32(off, e.pos);
+        constexpr int32_t kCallDepthOff = static_cast<int32_t>(offsetof(JitChainState, callDepth));
+        e.Alu32RI(7, R10, EXIT_CALL);
+        size_t jNotCallDepth = e.JccRel32(CC_NZ);
+        e.Add32MI(R13, kCallDepthOff, 1);
+        e.JmpReg(R9);
+        e.PatchRel32(jNotCallDepth, e.pos);
+        e.Alu32RI(7, R10, EXIT_RETURN);
+        size_t jNotRetDepth = e.JccRel32(CC_NZ);
+        e.Add32MI(R13, kCallDepthOff, -1);
+        e.PatchRel32(jNotRetDepth, e.pos);
+        e.JmpReg(R9);
+
+        for (size_t off : bailPatches) e.PatchRel32(off, e.pos);
+        e.Mov64MR(R13, static_cast<int32_t>(offsetof(JitChainState, steps)), R12);
+        e.Mov32MR(R13, static_cast<int32_t>(offsetof(JitChainState, exitKind)), R10);
         e.AddSubRsp32(true, 32);
         e.Pop(R13);
         e.Pop(R12);
@@ -1510,12 +1670,11 @@ private:
         JitBlockFn fn = reinterpret_cast<JitBlockFn>(codeSlab + codeUsed);
         FlushInstructionCache(GetCurrentProcess(), static_cast<LPCVOID>(codeSlab + codeUsed), e.pos);
         codeUsed += (e.pos + 15u) & ~15u;
-        return Insert(startPc, blockEndPc, fn);
+        return Insert(startPc, blockEndPc, fn, bodyPtr);
     }
 
     uint8_t*  codeSlab = nullptr;
     size_t    codeUsed = 0;
-    uint32_t  lastExitKind = EXIT_NORMAL;
     uint32_t  evictCursor = 0;
     JitEntry* cache = nullptr;
     uint16_t* pageBlockCount = nullptr;

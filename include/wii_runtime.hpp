@@ -100,6 +100,19 @@ public:
     uint32_t aiSampleCnt = 0;
     uint32_t aiItTarget = 0;
     uint32_t mmioStore[0x8000] = {};
+    uint32_t wgPiBas = 0;
+    uint32_t wgPiTop = 0;
+    bool     wgIsWparRedirect = false;
+    bool     wgRedirected = false;
+
+    inline void RefreshWgPipeMode() {
+        wgPiBas = mmioStore[0x300Cu >> 1] & 0x1FFFFFFFu;
+        wgPiTop = mmioStore[0x3010u >> 1] & 0x1FFFFFFFu;
+        uint32_t cpBas = GetCp32(0x20u) & 0x1FFFFFFFu;
+        uint32_t cpEnd = GetCp32(0x24u) & 0x1FFFFFFFu;
+        wgIsWparRedirect = (wgPiBas == 0u && wgPiTop == 0x04000000u);
+        wgRedirected = (wgPiTop > wgPiBas && (wgPiBas != cpBas || wgPiTop != cpEnd));
+    }
 
     inline uint32_t GetCp32(uint32_t offLo) const {
         return ((mmioStore[(offLo + 2u) >> 1] & 0xFFFFu) << 16) | (mmioStore[offLo >> 1] & 0xFFFFu);
@@ -295,6 +308,11 @@ public:
         piCpWrtExact = 0;
         std::memset(wparBuf, 0, sizeof(wparBuf));
         wparCount = 0;
+        std::memset(mmioStore, 0, sizeof(mmioStore));
+        wgPiBas = 0;
+        wgPiTop = 0;
+        wgIsWparRedirect = false;
+        wgRedirected = false;
         cpBpArmed = false;
         cpBpReadyTb = 0;
         aiCtrl = 0;
@@ -448,7 +466,19 @@ public:
     // ================= XFB: validazione e traduzione indirizzi =================
     // Traduce un indirizzo guest (K0 0x80.., K1 0xC0.., fisico, MEM2 0x90../0xD0../0x10..)
     // in un puntatore host. Ritorna nullptr se l'intervallo [addr, addr+len) non sta nella RAM emulata.
-    const uint8_t* GuestToHost(uint32_t addr, size_t len) const {
+    WII_FORCEINLINE const uint8_t* GuestToHost(uint32_t addr, size_t len) const {
+        if ((addr - 0x80000000u) < MEM1_SIZE) {
+            uint32_t phys = addr - 0x80000000u;
+            return (phys + len <= MEM1_SIZE) ? mem1 + phys : nullptr;
+        }
+        if ((addr - 0x90000000u) < MEM2_SIZE) {
+            uint32_t off = addr - 0x90000000u;
+            return (off + len <= MEM2_SIZE) ? mem2 + off : nullptr;
+        }
+        return GuestToHostSlow(addr, len);
+    }
+
+    WII_NOINLINE const uint8_t* GuestToHostSlow(uint32_t addr, size_t len) const {
         uint8_t top1 = (addr >> 24) & 0xF8;
         if (top1 == 0x00 || top1 == 0x80 || top1 == 0xC0 || top1 == 0xE0) {
             uint32_t phys = addr & (MEM1_SIZE - 1);
@@ -499,7 +529,7 @@ public:
         return true;
     }
 
-    inline void MaybeBootstrapBootFiber(uint32_t val) {
+    WII_NOINLINE void MaybeBootstrapBootFiber(uint32_t val) {
         if (val != 0 && fibers.empty() && GetCurrentFiber() != idleFiber) {
             EnsureBootFiber();
             activeGuestThread = val;
@@ -508,183 +538,93 @@ public:
     }
 
     // ================= MEMORY ACCESS PRIMITIVES =================
-    inline uint32_t Read32(uint32_t addr) {
-        if (addr >= 0x80000000u && addr < 0x81800000u) {
+    WII_NOINLINE uint32_t Read32Slow(uint32_t addr);
+    WII_NOINLINE void     Write32Slow(uint32_t addr, uint32_t val);
+    WII_NOINLINE uint16_t Read16Slow(uint32_t addr);
+    WII_NOINLINE void     Write16Slow(uint32_t addr, uint16_t val);
+    WII_NOINLINE uint8_t  Read8Slow(uint32_t addr);
+    WII_NOINLINE void     Write8Slow(uint32_t addr, uint8_t val);
+
+    WII_FORCEINLINE uint32_t Read32(uint32_t addr) {
+        if ((addr - 0x80000000u) < MEM1_SIZE) {
             return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem1 + (addr - 0x80000000u)));
         }
-        if (addr >= 0x90000000u && addr < 0x93400000u) {
+        if ((addr - 0x90000000u) < MEM2_SIZE) {
             return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem2 + (addr - 0x90000000u)));
         }
-        if ((addr & 0xFE000000u) == 0xCC000000u) {
-            return HandleMMIO_Read(addr);
-        }
-        uint8_t top = (addr >> 24) & 0xF8;
-        if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem1 + (addr & (MEM1_SIZE - 1))));
-        }
-        uint8_t top2 = (addr >> 24) & 0xFC;
-        if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem2 + (addr & (MEM2_SIZE - 1))));
-        }
-        return 0;
+        return Read32Slow(addr);
     }
 
-    inline void Write32(uint32_t addr, uint32_t val) {
-        if (addr >= 0x80000000u && addr < 0x81800000u) {
+    WII_FORCEINLINE void Write32(uint32_t addr, uint32_t val) {
+        if ((addr - 0x80000000u) < MEM1_SIZE) {
             uint32_t offset = addr - 0x80000000u;
             if (offset == 0x000000E4u) MaybeBootstrapBootFiber(val);
             *reinterpret_cast<uint32_t*>(mem1 + offset) = WII_BYTESWAP32(val);
-            jit.InvalidateMem1Offset(offset);
+            jit.InvalidateMem1OffsetFast(offset);
             return;
         }
-        if (addr >= 0x90000000u && addr < 0x93400000u) {
+        if ((addr - 0x90000000u) < MEM2_SIZE) {
             uint32_t offset = addr - 0x90000000u;
             *reinterpret_cast<uint32_t*>(mem2 + offset) = WII_BYTESWAP32(val);
-            jit.InvalidateMem2Offset(offset);
+            jit.InvalidateMem2OffsetFast(offset);
             return;
         }
-        if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
-            HandleWgPipeWrite(4u, val);
-            return;
-        }
-        if ((addr & 0xFE000000u) == 0xCC000000u) {
-            HandleMMIO_Write(addr, val, 4u);
-            return;
-        }
-        uint8_t top = (addr >> 24) & 0xF8;
-        if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            uint32_t offset = addr & (MEM1_SIZE - 1);
-            if (offset == 0x000000E4u) MaybeBootstrapBootFiber(val);
-            *reinterpret_cast<uint32_t*>(mem1 + offset) = WII_BYTESWAP32(val);
-            jit.InvalidateMem1Offset(offset);
-            return;
-        }
-        uint8_t top2 = (addr >> 24) & 0xFC;
-        if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            uint32_t offset = addr & (MEM2_SIZE - 1);
-            *reinterpret_cast<uint32_t*>(mem2 + offset) = WII_BYTESWAP32(val);
-            jit.InvalidateMem2Offset(offset);
-            return;
-        }
+        Write32Slow(addr, val);
     }
 
-    inline uint16_t Read16(uint32_t addr) {
-        if (addr >= 0x80000000u && addr < 0x81800000u) {
+    WII_FORCEINLINE uint16_t Read16(uint32_t addr) {
+        if ((addr - 0x80000000u) < MEM1_SIZE) {
             return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem1 + (addr - 0x80000000u)));
         }
-        if (addr >= 0x90000000u && addr < 0x93400000u) {
+        if ((addr - 0x90000000u) < MEM2_SIZE) {
             return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem2 + (addr - 0x90000000u)));
         }
-        if ((addr & 0xFE000000u) == 0xCC000000u) {
-            return (uint16_t)HandleMMIO_Read(addr);
-        }
-        uint8_t top = (addr >> 24) & 0xF8;
-        if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem1 + (addr & (MEM1_SIZE - 1))));
-        }
-        uint8_t top2 = (addr >> 24) & 0xFC;
-        if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem2 + (addr & (MEM2_SIZE - 1))));
-        }
-        return 0;
+        return Read16Slow(addr);
     }
 
-    inline void Write16(uint32_t addr, uint16_t val) {
-        if (addr >= 0x80000000u && addr < 0x81800000u) {
+    WII_FORCEINLINE void Write16(uint32_t addr, uint16_t val) {
+        if ((addr - 0x80000000u) < MEM1_SIZE) {
             uint32_t offset = addr - 0x80000000u;
             *reinterpret_cast<uint16_t*>(mem1 + offset) = WII_BYTESWAP16(val);
-            jit.InvalidateMem1Offset(offset);
+            jit.InvalidateMem1OffsetFast(offset);
             return;
         }
-        if (addr >= 0x90000000u && addr < 0x93400000u) {
+        if ((addr - 0x90000000u) < MEM2_SIZE) {
             uint32_t offset = addr - 0x90000000u;
             *reinterpret_cast<uint16_t*>(mem2 + offset) = WII_BYTESWAP16(val);
-            jit.InvalidateMem2Offset(offset);
+            jit.InvalidateMem2OffsetFast(offset);
             return;
         }
-        if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
-            HandleWgPipeWrite(2u, val);
-            return;
-        }
-        if ((addr & 0xFE000000u) == 0xCC000000u) {
-            HandleMMIO_Write(addr, val, 2u);
-            return;
-        }
-        uint8_t top = (addr >> 24) & 0xF8;
-        if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            uint32_t offset = addr & (MEM1_SIZE - 1);
-            *reinterpret_cast<uint16_t*>(mem1 + offset) = WII_BYTESWAP16(val);
-            jit.InvalidateMem1Offset(offset);
-            return;
-        }
-        uint8_t top2 = (addr >> 24) & 0xFC;
-        if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            uint32_t offset = addr & (MEM2_SIZE - 1);
-            *reinterpret_cast<uint16_t*>(mem2 + offset) = WII_BYTESWAP16(val);
-            jit.InvalidateMem2Offset(offset);
-            return;
-        }
+        Write16Slow(addr, val);
     }
 
-    inline uint8_t Read8(uint32_t addr) {
-        if (addr >= 0x80000000u && addr < 0x81800000u) {
+    WII_FORCEINLINE uint8_t Read8(uint32_t addr) {
+        if ((addr - 0x80000000u) < MEM1_SIZE) {
             return mem1[addr - 0x80000000u];
         }
-        if (addr >= 0x90000000u && addr < 0x93400000u) {
+        if ((addr - 0x90000000u) < MEM2_SIZE) {
             return mem2[addr - 0x90000000u];
         }
-        if ((addr & 0xFE000000u) == 0xCC000000u) {
-            return (uint8_t)HandleMMIO_Read(addr);
-        }
-        uint8_t top = (addr >> 24) & 0xF8;
-        if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            return mem1[addr & (MEM1_SIZE - 1)];
-        }
-        uint8_t top2 = (addr >> 24) & 0xFC;
-        if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            return mem2[addr & (MEM2_SIZE - 1)];
-        }
-        return 0;
+        return Read8Slow(addr);
     }
 
-    inline void Write8(uint32_t addr, uint8_t val) {
-        if (addr >= 0x80000000u && addr < 0x81800000u) {
+    WII_FORCEINLINE void Write8(uint32_t addr, uint8_t val) {
+        if ((addr - 0x80000000u) < MEM1_SIZE) {
             uint32_t offset = addr - 0x80000000u;
             mem1[offset] = val;
-            jit.InvalidateMem1Offset(offset);
+            jit.InvalidateMem1OffsetFast(offset);
             return;
         }
-        if (addr >= 0x90000000u && addr < 0x93400000u) {
+        if ((addr - 0x90000000u) < MEM2_SIZE) {
             uint32_t offset = addr - 0x90000000u;
             mem2[offset] = val;
-            jit.InvalidateMem2Offset(offset);
+            jit.InvalidateMem2OffsetFast(offset);
             return;
         }
-        if ((addr & 0xFFFFFF80u) == 0xCC008000u) {
-            HandleWgPipeWrite(1u, val);
-            return;
-        }
-        if ((addr & 0xFE000000u) == 0xCC000000u) {
-            HandleMMIO_Write(addr, val, 1u);
-            return;
-        }
-        uint8_t top = (addr >> 24) & 0xF8;
-        if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
-            uint32_t offset = addr & (MEM1_SIZE - 1);
-            mem1[offset] = val;
-            jit.InvalidateMem1Offset(offset);
-            return;
-        }
-        uint8_t top2 = (addr >> 24) & 0xFC;
-        if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
-            uint32_t offset = addr & (MEM2_SIZE - 1);
-            mem2[offset] = val;
-            jit.InvalidateMem2Offset(offset);
-            return;
-        }
+        Write8Slow(addr, val);
     }
 
-    uint32_t HandleMMIO_Read(uint32_t addr) {
+    WII_NOINLINE uint32_t HandleMMIO_Read(uint32_t addr) {
         // CP Status / Control / Clear Registers
         if (addr == 0xCC000000) return disc.isOpen ? (uint32_t)cpSr : 0x0000000Cu;
         if (addr == 0xCC000002) return disc.isOpen ? (uint32_t)cpCr : 0x0000000Cu;
@@ -816,82 +756,96 @@ public:
 
     inline void HandleWgPipeWrite(uint32_t sizeBytes, uint32_t val) {
         ++g_Prof.wgCalls;
+        const uint64_t wc0 = ProfCyc(), wgx0 = g_Prof.cycGxProc;
+        auto RecordWg = [&]() {
+            uint64_t dc = ProfCyc() - wc0;
+            uint64_t dgx = g_Prof.cycGxProc - wgx0;
+            g_Prof.cycWgPipe += (dc > dgx) ? (dc - dgx) : 0ULL;
+        };
         if (!disc.isOpen) {
             if (sizeBytes == 4u) gx.WriteWord(val);
             else if (sizeBytes == 2u) gx.WriteHalf((uint16_t)val);
             else gx.WriteByte((uint8_t)val);
+            RecordWg();
             return;
         }
-        uint32_t piBas = mmioStore[0x300Cu >> 1] & 0x1FFFFFFFu;
-        uint32_t piTop = mmioStore[0x3010 >> 1] & 0x1FFFFFFFu;
-        uint32_t cpBas = GetCp32(0x20u) & 0x1FFFFFFFu;
-        uint32_t cpEnd = GetCp32(0x24u) & 0x1FFFFFFFu;
-        bool isWparRedirect = (piBas == 0u && piTop == 0x04000000u);
-        bool redirected = (piTop > piBas && (piBas != cpBas || piTop != cpEnd));
-        if (redirected) {
-            auto PushWparByte = [&](uint8_t b) {
-                wparBuf[wparCount++] = b;
-                if (wparCount == 32u) {
-                    uint32_t p = piCpWrtExact & 0x1FFFFFE0u;
-                    uint32_t va = (p >= 0x10000000u && p < 0x14000000u)
-                        ? (0x90000000u | (p & 0x03FFFFFFu))
-                        : (0x80000000u | (p & (uint32_t)(MEM1_SIZE - 1u)));
-                    for (uint32_t i = 0; i < 32u; i += 4u) {
-                        uint32_t w = ((uint32_t)wparBuf[i] << 24) |
-                                     ((uint32_t)wparBuf[i + 1u] << 16) |
-                                     ((uint32_t)wparBuf[i + 2u] << 8) |
-                                     (uint32_t)wparBuf[i + 3u];
-                        Write32(va + i, w);
+        if (wgRedirected) {
+            auto FlushWparLine = [&]() {
+                uint32_t p = piCpWrtExact & 0x1FFFFFE0u;
+                if (p >= 0x10000000u && p < 0x14000000u) {
+                    uint32_t off = p & (MEM2_SIZE - 1u);
+                    if (off + 32u <= MEM2_SIZE) {
+                        std::memcpy(mem2 + off, wparBuf, 32u);
+                        jit.InvalidateMem2OffsetFast(off);
                     }
-                    piCpWrtExact = p + 32u;
-                    uint32_t wrapBit = mmioStore[0x3014 >> 1] & 0x20000000u;
-                    if (!isWparRedirect && piCpWrtExact > piTop + 3u) {
-                        piCpWrtExact = piBas + (piCpWrtExact - (piTop + 4u));
-                        wrapBit = 0x20000000u;
+                } else {
+                    uint32_t off = p & (MEM1_SIZE - 1u);
+                    if (off + 32u <= MEM1_SIZE) {
+                        std::memcpy(mem1 + off, wparBuf, 32u);
+                        jit.InvalidateMem1OffsetFast(off);
                     }
-                    mmioStore[0x3014 >> 1] = (piCpWrtExact & 0x1FFFFFE0u) | wrapBit;
-                    wparCount = 0u;
                 }
+                piCpWrtExact = p + 32u;
+                uint32_t wrapBit = mmioStore[0x3014 >> 1] & 0x20000000u;
+                if (!wgIsWparRedirect && piCpWrtExact > wgPiTop + 3u) {
+                    piCpWrtExact = wgPiBas + (piCpWrtExact - (wgPiTop + 4u));
+                    wrapBit = 0x20000000u;
+                }
+                mmioStore[0x3014 >> 1] = (piCpWrtExact & 0x1FFFFFE0u) | wrapBit;
+                wparCount = 0u;
             };
-            if (sizeBytes == 4u) {
-                PushWparByte((uint8_t)(val >> 24));
-                PushWparByte((uint8_t)(val >> 16));
-                PushWparByte((uint8_t)(val >> 8));
-                PushWparByte((uint8_t)(val & 0xFFu));
-            } else if (sizeBytes == 2u) {
-                PushWparByte((uint8_t)((val >> 8) & 0xFFu));
-                PushWparByte((uint8_t)(val & 0xFFu));
+            if (sizeBytes == 4u && wparCount <= 28u) {
+                uint32_t be = WII_BYTESWAP32(val);
+                std::memcpy(wparBuf + wparCount, &be, 4u);
+                wparCount += 4u;
+                if (wparCount == 32u) FlushWparLine();
             } else {
-                PushWparByte((uint8_t)(val & 0xFFu));
+                auto PushByte = [&](uint8_t b) {
+                    wparBuf[wparCount++] = b;
+                    if (wparCount == 32u) FlushWparLine();
+                };
+                if (sizeBytes == 4u) {
+                    PushByte((uint8_t)(val >> 24)); PushByte((uint8_t)(val >> 16));
+                    PushByte((uint8_t)(val >> 8));  PushByte((uint8_t)(val & 0xFFu));
+                } else if (sizeBytes == 2u) {
+                    PushByte((uint8_t)((val >> 8) & 0xFFu)); PushByte((uint8_t)(val & 0xFFu));
+                } else {
+                    PushByte((uint8_t)(val & 0xFFu));
+                }
             }
+            RecordWg();
             return;
         }
         if (sizeBytes == 4u) gx.WriteWord(val);
         else if (sizeBytes == 2u) gx.WriteHalf((uint16_t)val);
         else gx.WriteByte((uint8_t)val);
-        if (piTop > piBas) {
-            uint32_t oldW = GetCp32(0x34u) & 0x1FFFFFFFu;
+        if (wgPiTop > wgPiBas) {
+            const uint32_t prevExact = piCpWrtExact;
             piCpWrtExact += sizeBytes;
-            uint32_t wrapBit = mmioStore[0x3014 >> 1] & 0x20000000u;
-            if (piCpWrtExact > piTop + 3u) {
-                piCpWrtExact = piBas + (piCpWrtExact - (piTop + 4u));
-                wrapBit = 0x20000000u;
-            }
-            uint32_t newW = piCpWrtExact & 0x1FFFFFE0u;
-            mmioStore[0x3014 >> 1] = newW | wrapBit;
-            if (cpCr & 0x0010u) {
-                SetCp32(0x34u, newW);
-                SetCp32(0x38u, newW);
-                SetCp32(0x30u, 0u);
-                if ((cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed) {
-                    uint32_t brk = GetCp32(0x3Cu) & 0x1FFFFFFFu;
-                    if (newW == brk && oldW != newW) {
-                        cpBpArmed = true;
-                        cpBpReadyTb = GetTimeBaseTicks() + 12000ULL;
+            if (((prevExact >> 5) != (piCpWrtExact >> 5)) || piCpWrtExact > wgPiTop + 3u) {
+                uint32_t oldW = GetCp32(0x34u) & 0x1FFFFFFFu;
+                uint32_t wrapBit = mmioStore[0x3014 >> 1] & 0x20000000u;
+                if (piCpWrtExact > wgPiTop + 3u) {
+                    piCpWrtExact = wgPiBas + (piCpWrtExact - (wgPiTop + 4u));
+                    wrapBit = 0x20000000u;
+                }
+                uint32_t newW = piCpWrtExact & 0x1FFFFFE0u;
+                mmioStore[0x3014 >> 1] = newW | wrapBit;
+                if (cpCr & 0x0010u) {
+                    SetCp32(0x34u, newW);
+                    SetCp32(0x38u, newW);
+                    SetCp32(0x30u, 0u);
+                    if ((cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed) {
+                        uint32_t brk = GetCp32(0x3Cu) & 0x1FFFFFFFu;
+                        if (newW == brk && oldW != newW) {
+                            cpBpArmed = true;
+                            cpBpReadyTb = GetTimeBaseTicks() + 12000ULL;
+                        }
                     }
                 }
             }
         }
+        RecordWg();
     }
 
     inline void ProcessAxCommandList(uint32_t listAddr) {
@@ -1156,7 +1110,7 @@ public:
         }
     }
 
-    void HandleMMIO_Write(uint32_t addr, uint32_t val, uint8_t width = 4u) {
+    WII_NOINLINE void HandleMMIO_Write(uint32_t addr, uint32_t val, uint8_t width = 4u) {
         if (addr == 0xCC00100A) {
             gx.peStatus = (uint16_t)((gx.peStatus & ~0x0003u) | (val & 0x0003u));
             if (val & 0x04u) gx.peStatus &= ~0x0004u;
@@ -1291,6 +1245,7 @@ public:
         }
         if (disc.isOpen && addr >= 0xCC000020u && addr <= 0xCC00003Eu) {
             mmioStore[(addr & 0xFFFFu) >> 1] = val & 0xFFFFu;
+            if (addr <= 0xCC000026u) RefreshWgPipeMode();
             DrainSplitCpFifo();
             if ((addr == 0xCC00003Cu || addr == 0xCC00003Eu) && (cpCr & 0x0002u) && !(cpSr & 0x0010u) && !cpBpArmed) {
                 uint32_t rptr = GetCp32(0x38u) & 0x1FFFFFFFu;
@@ -1504,10 +1459,41 @@ public:
         }
 
         mmioStore[(addr & 0xFFFF) >> 1] = val;
+        if (addr >= 0xCC00300Cu && addr <= 0xCC003012u) RefreshWgPipeMode();
     }
 
     // ================= ESECUZIONE NATIVA & FALLBACK CPU =================
-    bool Step(PPCContext* ctx, bool* outReturned = nullptr, std::vector<uint32_t>* interpCallStack = nullptr,
+    struct SmallCallStack {
+        uint32_t data[256];
+        int32_t  depths[256];
+        size_t   cnt = 0;
+        int32_t* jitDepthPtr = nullptr;
+        bool empty() const { return cnt == 0; }
+        size_t size() const { return cnt; }
+        uint32_t back() const { return data[cnt - 1]; }
+        void push_back(uint32_t v) {
+            if (cnt < 256) {
+                data[cnt] = v;
+                depths[cnt] = jitDepthPtr ? *jitDepthPtr : 0;
+                ++cnt;
+                if (jitDepthPtr) *jitDepthPtr = 0;
+            }
+        }
+        void pop_back() {
+            if (cnt > 0) {
+                --cnt;
+                if (jitDepthPtr) *jitDepthPtr = depths[cnt];
+            }
+        }
+        void resize(size_t n) {
+            if (n < cnt) {
+                cnt = n;
+                if (jitDepthPtr) *jitDepthPtr = depths[cnt];
+            }
+        }
+        uint32_t operator[](size_t i) const { return data[i]; }
+    };
+    bool Step(PPCContext* ctx, bool* outReturned = nullptr, SmallCallStack* interpCallStack = nullptr,
               bool* outBranched = nullptr, uint32_t preInstr = 0, bool hasPreInstr = false);
 
     void Execute(PPCContext* ctx, uint32_t startAddr, uint64_t maxInstructions = 0) {
@@ -1560,7 +1546,11 @@ public:
             if (idx < (MEM1_SIZE / 4)) {
                 auto func = dispatchTable[idx];
                 if (func) {
+                    uint64_t ds0 = ProfCyc(), dg0 = g_Prof.cycGxProc, dw0 = g_Prof.cycWgPipe;
                     func(ctx);
+                    uint64_t dt = ProfCyc() - ds0;
+                    uint64_t sub = (g_Prof.cycGxProc - dg0) + (g_Prof.cycWgPipe - dw0);
+                    g_Prof.cycDispStat += (dt > sub) ? (dt - sub) : 0ULL;
                     return;
                 }
             }
@@ -1574,8 +1564,9 @@ public:
         }
         ++g_Prof.dispLoopCalls;
         ctx->pc = targetAddress;
-        std::vector<uint32_t> interpCallStack;
-        interpCallStack.reserve(64);
+        int32_t jitDepth = 0;
+        SmallCallStack interpCallStack;
+        interpCallStack.jitDepthPtr = &jitDepth;
         uint32_t cachedPage = ~0u;
         const uint8_t* cachedPagePtr = nullptr;
         auto unwindCallStack = [&](uint32_t targetPc) -> bool {
@@ -1593,7 +1584,12 @@ public:
             }
             uint64_t jitSteps = 0;
             uint8_t jitExit = 0;
-            if (jit.RunOrCompile(ctx, mem1, mem2, dispatchTable, (uint32_t)(MEM1_SIZE / 4), jitSteps, jitExit)) {
+            uint64_t jc0 = ProfCyc(), jgx0 = g_Prof.cycGxProc, jwg0 = g_Prof.cycWgPipe;
+            bool jitOk = jit.RunOrCompile(ctx, mem1, mem2, dispatchTable, (uint32_t)(MEM1_SIZE / 4), jitSteps, jitExit, &jitDepth);
+            uint64_t jdt = ProfCyc() - jc0;
+            uint64_t jsub = (g_Prof.cycGxProc - jgx0) + (g_Prof.cycWgPipe - jwg0);
+            g_Prof.cycJit += (jdt > jsub) ? (jdt - jsub) : 0ULL;
+            if (jitOk) {
                 g_Prof.stepCalls += jitSteps;
                 g_Prof.jitSteps += jitSteps;
                 uint32_t prevBucket = pollCounter >> 10;
@@ -1602,7 +1598,9 @@ public:
                 bool shouldReturn = false;
 
                 if (jitExit == PPCJitX64::EXIT_RETURN) {
-                    if (!interpCallStack.empty() && ctx->pc != MAGIC_IRQ_RETURN) {
+                    if (jitDepth > 0) {
+                        --jitDepth;
+                    } else if (!interpCallStack.empty() && ctx->pc != MAGIC_IRQ_RETURN) {
                         unwindCallStack(ctx->pc);
                     } else {
                         shouldReturn = true;
@@ -1638,10 +1636,13 @@ public:
                     if (IsValidCodeTarget(ctx->pc) && (curTop == 0x80 || curTop == 0x00 || curTop == 0xC0 || curTop == 0xE0)) {
                         uint32_t curIdx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
                         if (curIdx < (MEM1_SIZE / 4) && dispatchTable[curIdx]) {
+                            uint32_t retPc = ctx->lr;
                             dispatchTable[curIdx](ctx);
                             if (rfiUnwind) return;
-                            if (!interpCallStack.empty()) {
-                                ctx->pc = ctx->lr;
+                            ctx->pc = retPc;
+                            if (jitDepth > 0) {
+                                --jitDepth;
+                            } else if (!interpCallStack.empty()) {
                                 unwindCallStack(ctx->pc);
                             } else {
                                 shouldReturn = true;
@@ -1688,19 +1689,34 @@ public:
             ++g_Prof.stepOpCounts[opTop];
             if (opTop == 31u) ++g_Prof.xo31Counts[(instr >> 1) & 0x3FFu];
             else if (opTop == 63u) ++g_Prof.xo63Counts[(instr >> 1) & 0x3FFu];
+            uint64_t sc0 = ProfCyc();
             bool ok = Step(ctx, &returned, &interpCallStack, &branched, instr, true);
+            g_Prof.cycStep += ProfCyc() - sc0;
             if (!ok) break;
             if (rfiUnwind) return;
-            if (returned && interpCallStack.empty()) return;
+            if (returned) {
+                if (jitDepth > 0) {
+                    --jitDepth;
+                } else if (ctx->pc != MAGIC_IRQ_RETURN && !interpCallStack.empty()) {
+                    unwindCallStack(ctx->pc);
+                } else {
+                    return;
+                }
+            }
             if (branched && ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
                 uint8_t curTop = (ctx->pc >> 24) & 0xF8;
                 if (IsValidCodeTarget(ctx->pc) && (curTop == 0x80 || curTop == 0x00 || curTop == 0xC0 || curTop == 0xE0)) {
                     uint32_t curIdx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
                     if (curIdx < (MEM1_SIZE / 4) && dispatchTable[curIdx]) {
+                        uint32_t retPc = ctx->lr;
                         dispatchTable[curIdx](ctx);
                         if (rfiUnwind) return;
+                        ctx->pc = retPc;
+                        if (jitDepth > 0) {
+                            --jitDepth;
+                            continue;
+                        }
                         if (!interpCallStack.empty()) {
-                            ctx->pc = ctx->lr;
                             unwindCallStack(ctx->pc);
                             continue;
                         }
@@ -1711,8 +1727,105 @@ public:
         }
     }
 
-    inline void CheckPendingInterrupts(PPCContext* ctx);
+    WII_NOINLINE void CheckPendingInterrupts(PPCContext* ctx);
 };
+
+inline uint32_t NativeWiiRuntime::Read32Slow(uint32_t addr) {
+    if ((addr & 0xFE000000u) == 0xCC000000u) return HandleMMIO_Read(addr);
+    uint8_t top = (addr >> 24) & 0xF8;
+    if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
+        return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem1 + (addr & (MEM1_SIZE - 1))));
+    }
+    uint8_t top2 = (addr >> 24) & 0xFC;
+    if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
+        return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem2 + (addr & (MEM2_SIZE - 1))));
+    }
+    return 0;
+}
+
+inline void NativeWiiRuntime::Write32Slow(uint32_t addr, uint32_t val) {
+    if ((addr & 0xFFFFFF80u) == 0xCC008000u) { HandleWgPipeWrite(4u, val); return; }
+    if ((addr & 0xFE000000u) == 0xCC000000u) { HandleMMIO_Write(addr, val, 4u); return; }
+    uint8_t top = (addr >> 24) & 0xF8;
+    if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
+        uint32_t offset = addr & (MEM1_SIZE - 1);
+        if (offset == 0x000000E4u) MaybeBootstrapBootFiber(val);
+        *reinterpret_cast<uint32_t*>(mem1 + offset) = WII_BYTESWAP32(val);
+        jit.InvalidateMem1OffsetFast(offset);
+        return;
+    }
+    uint8_t top2 = (addr >> 24) & 0xFC;
+    if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
+        uint32_t offset = addr & (MEM2_SIZE - 1);
+        *reinterpret_cast<uint32_t*>(mem2 + offset) = WII_BYTESWAP32(val);
+        jit.InvalidateMem2OffsetFast(offset);
+        return;
+    }
+}
+
+inline uint16_t NativeWiiRuntime::Read16Slow(uint32_t addr) {
+    if ((addr & 0xFE000000u) == 0xCC000000u) return (uint16_t)HandleMMIO_Read(addr);
+    uint8_t top = (addr >> 24) & 0xF8;
+    if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
+        return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem1 + (addr & (MEM1_SIZE - 1))));
+    }
+    uint8_t top2 = (addr >> 24) & 0xFC;
+    if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
+        return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem2 + (addr & (MEM2_SIZE - 1))));
+    }
+    return 0;
+}
+
+inline void NativeWiiRuntime::Write16Slow(uint32_t addr, uint16_t val) {
+    if ((addr & 0xFFFFFF80u) == 0xCC008000u) { HandleWgPipeWrite(2u, val); return; }
+    if ((addr & 0xFE000000u) == 0xCC000000u) { HandleMMIO_Write(addr, val, 2u); return; }
+    uint8_t top = (addr >> 24) & 0xF8;
+    if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
+        uint32_t offset = addr & (MEM1_SIZE - 1);
+        *reinterpret_cast<uint16_t*>(mem1 + offset) = WII_BYTESWAP16(val);
+        jit.InvalidateMem1OffsetFast(offset);
+        return;
+    }
+    uint8_t top2 = (addr >> 24) & 0xFC;
+    if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
+        uint32_t offset = addr & (MEM2_SIZE - 1);
+        *reinterpret_cast<uint16_t*>(mem2 + offset) = WII_BYTESWAP16(val);
+        jit.InvalidateMem2OffsetFast(offset);
+        return;
+    }
+}
+
+inline uint8_t NativeWiiRuntime::Read8Slow(uint32_t addr) {
+    if ((addr & 0xFE000000u) == 0xCC000000u) return (uint8_t)HandleMMIO_Read(addr);
+    uint8_t top = (addr >> 24) & 0xF8;
+    if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
+        return mem1[addr & (MEM1_SIZE - 1)];
+    }
+    uint8_t top2 = (addr >> 24) & 0xFC;
+    if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
+        return mem2[addr & (MEM2_SIZE - 1)];
+    }
+    return 0;
+}
+
+inline void NativeWiiRuntime::Write8Slow(uint32_t addr, uint8_t val) {
+    if ((addr & 0xFFFFFF80u) == 0xCC008000u) { HandleWgPipeWrite(1u, val); return; }
+    if ((addr & 0xFE000000u) == 0xCC000000u) { HandleMMIO_Write(addr, val, 1u); return; }
+    uint8_t top = (addr >> 24) & 0xF8;
+    if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
+        uint32_t offset = addr & (MEM1_SIZE - 1);
+        mem1[offset] = val;
+        jit.InvalidateMem1OffsetFast(offset);
+        return;
+    }
+    uint8_t top2 = (addr >> 24) & 0xFC;
+    if (top2 == 0x90 || top2 == 0xD0 || top2 == 0x10) {
+        uint32_t offset = addr & (MEM2_SIZE - 1);
+        mem2[offset] = val;
+        jit.InvalidateMem2OffsetFast(offset);
+        return;
+    }
+}
 
 extern NativeWiiRuntime g_Memory;
 extern PPCContext g_GameContext;
@@ -1939,9 +2052,9 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
     deliveringIrq = false;
 }
 
-inline void PumpInterruptsIfNeeded(PPCContext* ctx) {
-    if (!g_Memory.disc.isOpen || g_Memory.deliveringIrq) return;
+WII_FORCEINLINE void PumpInterruptsIfNeeded(PPCContext* ctx) {
     if ((ctx->msr & 0x8000u) == 0) return;
+    if (!g_Memory.disc.isOpen || g_Memory.deliveringIrq) return;
     if ((++g_Memory.pollCounter & 0x3FFu) == 0u) {
         g_Memory.CheckPendingInterrupts(ctx);
     }
@@ -2041,7 +2154,7 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
 }
 
 // Helper CR
-inline void UpdateCRField(PPCContext* ctx, uint32_t fieldIndex, int32_t val1, int32_t val2) {
+WII_FORCEINLINE void UpdateCRField(PPCContext* ctx, uint32_t fieldIndex, int32_t val1, int32_t val2) {
     uint32_t c = 0;
     if (val1 < val2) c |= 8;
     else if (val1 > val2) c |= 4;
@@ -2050,7 +2163,7 @@ inline void UpdateCRField(PPCContext* ctx, uint32_t fieldIndex, int32_t val1, in
     ctx->SetCRField(fieldIndex, c);
 }
 
-inline void UpdateCRFieldLogical(PPCContext* ctx, uint32_t fieldIndex, uint32_t val1, uint32_t val2) {
+WII_FORCEINLINE void UpdateCRFieldLogical(PPCContext* ctx, uint32_t fieldIndex, uint32_t val1, uint32_t val2) {
     uint32_t c = 0;
     if (val1 < val2) c |= 8;
     else if (val1 > val2) c |= 4;
@@ -2059,7 +2172,7 @@ inline void UpdateCRFieldLogical(PPCContext* ctx, uint32_t fieldIndex, uint32_t 
     ctx->SetCRField(fieldIndex, c);
 }
 
-inline void UpdateCR0(PPCContext* ctx, uint32_t res) {
+WII_FORCEINLINE void UpdateCR0(PPCContext* ctx, uint32_t res) {
     uint32_t cr0 = 0;
     if ((int32_t)res < 0) cr0 |= 0x8;
     else if ((int32_t)res > 0) cr0 |= 0x4;
@@ -2068,7 +2181,7 @@ inline void UpdateCR0(PPCContext* ctx, uint32_t res) {
     ctx->SetCRField(0, cr0);
 }
 
-inline bool EvaluateCondition(PPCContext* ctx, uint32_t bo, uint32_t bi) {
+WII_FORCEINLINE bool EvaluateCondition(PPCContext* ctx, uint32_t bo, uint32_t bi) {
     PumpInterruptsIfNeeded(ctx);
     bool ctrOk = true;
     if (!(bo & 4)) {
@@ -2084,16 +2197,16 @@ inline bool EvaluateCondition(PPCContext* ctx, uint32_t bo, uint32_t bi) {
 }
 
 // Helper CR / XER / FP
-inline void UpdateCR1(PPCContext* ctx) {
+WII_FORCEINLINE void UpdateCR1(PPCContext* ctx) {
     ctx->SetCRField(1, (ctx->fpscr >> 28) & 0xF);
 }
 
-inline void SetXERCarry(PPCContext* ctx, bool carry) {
+WII_FORCEINLINE void SetXERCarry(PPCContext* ctx, bool carry) {
     if (carry) ctx->xer |= 0x20000000u;
     else       ctx->xer &= ~0x20000000u;
 }
 
-inline bool GetXERCarry(const PPCContext* ctx) {
+WII_FORCEINLINE bool GetXERCarry(const PPCContext* ctx) {
     return (ctx->xer & 0x20000000u) != 0;
 }
 
@@ -2126,10 +2239,13 @@ inline uint32_t PPC_sraw(PPCContext* ctx, uint32_t src, uint32_t sh) {
     return (sv < 0) ? ~((~src) >> sh) : (src >> sh);
 }
 
-inline uint32_t PPC_cntlzw(uint32_t val) {
-    uint32_t lz = 0;
-    while (lz < 32 && !(val & (0x80000000u >> lz))) ++lz;
-    return lz;
+WII_FORCEINLINE uint32_t PPC_cntlzw(uint32_t val) {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    return _BitScanReverse(&idx, val) ? (31u - (uint32_t)idx) : 32u;
+#else
+    return val ? (uint32_t)__builtin_clz(val) : 32u;
+#endif
 }
 
 inline uint32_t PPC_divw(PPCContext* ctx, uint32_t ua, uint32_t ub, bool oe) {
@@ -2201,13 +2317,10 @@ inline void PPC_Dcbz(uint32_t ea) {
     }
 }
 
-inline uint32_t PPC_GetSPR(const PPCContext* ctx, uint32_t spr) {
+WII_NOINLINE inline uint32_t PPC_GetSPRSlow(const PPCContext* ctx, uint32_t spr) {
     if (spr >= 912 && spr <= 919) return ctx->gqr[spr - 912].GetRaw();
     if (spr >= 528 && spr <= 543) return ctx->bat[spr - 528];
     switch (spr) {
-        case 1:    return ctx->xer;
-        case 8:    return ctx->lr;
-        case 9:    return ctx->ctr;
         case 18:   return ctx->dsisr;
         case 19:   return ctx->dar;
         case 22:   return g_Memory.decArmed ? (uint32_t)((int64_t)g_Memory.decStartVal - (int64_t)(GetTimeBaseTicks() - g_Memory.decStartTb)) : ctx->dec;
@@ -2232,13 +2345,17 @@ inline uint32_t PPC_GetSPR(const PPCContext* ctx, uint32_t spr) {
     }
 }
 
-inline void PPC_SetSPR(PPCContext* ctx, uint32_t spr, uint32_t val) {
+WII_FORCEINLINE uint32_t PPC_GetSPR(const PPCContext* ctx, uint32_t spr) {
+    if (spr == 8u) return ctx->lr;
+    if (spr == 9u) return ctx->ctr;
+    if (spr == 1u) return ctx->xer;
+    return PPC_GetSPRSlow(ctx, spr);
+}
+
+WII_NOINLINE inline void PPC_SetSPRSlow(PPCContext* ctx, uint32_t spr, uint32_t val) {
     if (spr >= 912 && spr <= 919) { ctx->gqr[spr - 912].SetRaw(val); return; }
     if (spr >= 528 && spr <= 543) { ctx->bat[spr - 528] = val; return; }
     switch (spr) {
-        case 1:    ctx->xer = val; break;
-        case 8:    ctx->lr = val; break;
-        case 9:    ctx->ctr = val; break;
         case 18:   ctx->dsisr = val; break;
         case 19:   ctx->dar = val; break;
         case 22:
@@ -2263,6 +2380,13 @@ inline void PPC_SetSPR(PPCContext* ctx, uint32_t spr, uint32_t val) {
         case 1017: ctx->l2cr = val; break;
         default:   break;
     }
+}
+
+WII_FORCEINLINE void PPC_SetSPR(PPCContext* ctx, uint32_t spr, uint32_t val) {
+    if (spr == 8u) { ctx->lr = val; return; }
+    if (spr == 9u) { ctx->ctr = val; return; }
+    if (spr == 1u) { ctx->xer = val; return; }
+    PPC_SetSPRSlow(ctx, spr, val);
 }
 
 inline void PPC_Lsw(PPCContext* ctx, uint32_t rD, uint32_t ea, uint32_t nb) {
@@ -2418,7 +2542,7 @@ inline void QuantizeStore(PPCContext* ctx, uint32_t fS, uint32_t addr, bool w, u
     }
 }
 
-inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, std::vector<uint32_t>* interpCallStack,
+inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, NativeWiiRuntime::SmallCallStack* interpCallStack,
                                    bool* outBranched, uint32_t preInstr, bool hasPreInstr) {
     if (outBranched) *outBranched = false;
     auto DispatchCallInLoop = [&](uint32_t target) -> uint32_t {

@@ -13,10 +13,14 @@
     #define WII_BYTESWAP16(val) _byteswap_ushort(val)
     #define WII_BYTESWAP32(val) _byteswap_ulong(val)
     #define WII_BYTESWAP64(val) _byteswap_uint64(val)
+    #define WII_FORCEINLINE __forceinline
+    #define WII_NOINLINE    __declspec(noinline)
 #else
     #define WII_BYTESWAP16(val) __builtin_bswap16(val)
     #define WII_BYTESWAP32(val) __builtin_bswap32(val)
     #define WII_BYTESWAP64(val) __builtin_bswap64(val)
+    #define WII_FORCEINLINE inline __attribute__((always_inline))
+    #define WII_NOINLINE    __attribute__((noinline))
 #endif
 
 namespace WiiPort {
@@ -204,8 +208,17 @@ struct ProfCounters {
     uint64_t usRastPar = 0, usRastMainWork = 0, usRastSeq = 0, flPar = 0, flSeq = 0;
     uint64_t peBboxPx[4]{}, peTriCnt[4]{}, tevGenTri = 0, tevGenBbox = 0;
     uint64_t xo31Counts[1024]{}, xo63Counts[1024]{};
+    uint64_t cycGxProc = 0, cycWgPipe = 0, cycJit = 0, cycDispStat = 0, cycStep = 0;
 };
 inline ProfCounters g_Prof{};
+
+inline uint64_t ProfCyc() {
+#if defined(_MSC_VER)
+    return __rdtsc();
+#else
+    return __builtin_ia32_rdtsc();
+#endif
+}
 
 inline uint64_t ProfUs() {
     static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();

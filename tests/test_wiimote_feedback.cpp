@@ -11,6 +11,9 @@
 
 #include "ios_ipc.hpp"
 #include "input_manager.hpp"
+#include "config_manager.hpp"
+
+namespace WiiPort { GameConfig g_Config; }
 
 using namespace WiiPort;
 
@@ -162,6 +165,87 @@ int main() {
               L"Wii Game - Native Windows Port (DirectX 12) [LED: \u25CF\u25CB\u25CB\u25CB]");
         CHECK(FormatWiimoteWindowTitle(0x09u, true) ==
               L"Wii Game - Native Windows Port (DirectX 12) [LED: \u25CF\u25CB\u25CB\u25CF] [RUMBLE]");
+    }
+
+    // 8. Classic Controller extension: ID (00 00 A4 20 01 01), calibration checksum, 6-byte packed report, config.
+    {
+        DeviceUsbBt ccBt;
+        ccBt.aclConnected = true;
+        ccBt.intrDcid = 0x0041;
+        ccBt.intrOpen = true;
+        ccBt.SetExtension(WII_EXT_CLASSIC);
+        CHECK(ccBt.HasExtension() && ccBt.extType == WII_EXT_CLASSIC);
+
+        WiiBtPadInput ccPad{};
+        ccPad.ccLeftX = 1.0f;   // 32 + 24 = 56 (0x38)
+        ccPad.ccLeftY = -1.0f;  // 32 - 24 = 8  (0x08)
+        ccPad.ccRightX = 1.0f;  // 16 + 12 = 28 (0x1C -> 0b11100)
+        ccPad.ccRightY = -1.0f; // 16 - 12 = 4  (0x04)
+        ccPad.ccTrigL = 1.0f;   // 31 (0x1F -> 0b11111)
+        ccPad.ccTrigR = 0.0f;   // 0
+        ccPad.ccButtons = WiiClassicBtn::A | WiiClassicBtn::ZL | WiiClassicBtn::R;
+
+        // Read Classic Controller ID (0xA400FA, 6 bytes) unencrypted after writing 0x55 -> 0xA400F0
+        auto initReg = MakeAclHidOut(0x0041, 0xA2, 0x16, { 0x04, 0xA4, 0x00, 0xF0, 0x01, 0x55 });
+        ccBt.HandleAclOut(initReg.data(), (uint32_t)initReg.size(), ccPad);
+        auto readId = MakeAclHidOut(0x0041, 0xA2, 0x17, { 0x04, 0xA4, 0x00, 0xFA, 0x00, 0x06 });
+        ccBt.aclInQueue.clear();
+        ccBt.HandleAclOut(readId.data(), (uint32_t)readId.size(), ccPad);
+        CHECK(!ccBt.aclInQueue.empty());
+        const auto& idPkt = ccBt.aclInQueue.back();
+        // 8B HCI+L2CAP + 7B header (A1 21 btnLo btnHi size|err addrHi addrLo) + payload
+        CHECK(idPkt.size() >= 21u && idPkt[9] == 0x21u);
+        CHECK(idPkt[15] == 0x00u && idPkt[16] == 0x00u && idPkt[17] == 0xA4u &&
+              idPkt[18] == 0x20u && idPkt[19] == 0x01u && idPkt[20] == 0x01u);
+
+        // Read Classic calibration (0xA40020, 16 bytes) and verify WPAD checksums
+        auto readCal = MakeAclHidOut(0x0041, 0xA2, 0x17, { 0x04, 0xA4, 0x00, 0x20, 0x00, 0x10 });
+        ccBt.aclInQueue.clear();
+        ccBt.HandleAclOut(readCal.data(), (uint32_t)readCal.size(), ccPad);
+        CHECK(!ccBt.aclInQueue.empty());
+        const auto& calPkt = ccBt.aclInQueue.back();
+        CHECK(calPkt.size() >= 31u);
+        uint32_t sum = 0;
+        for (size_t i = 0; i < 14; ++i) sum += calPkt[15 + i];
+        CHECK(calPkt[29] == (uint8_t)((sum + 0x55u) & 0xFFu));
+        CHECK(calPkt[30] == (uint8_t)((sum + calPkt[29] + 0xAAu) & 0xFFu));
+
+        // Verify packed 6-byte Classic input report in mode 0x32
+        ccBt.reportMode = 0x32u;
+        ccBt.aclInQueue.clear();
+        ccBt.PushPeriodicInputReport(ccPad);
+        CHECK(!ccBt.aclInQueue.empty());
+        const auto& rep = ccBt.aclInQueue.back();
+        // 8B HCI+L2CAP + {A1 32 blo bhi ext0..5} -> ext starts at [12]
+        CHECK(rep.size() == 20u && rep[9] == 0x32u);
+        CHECK(rep[12] == (uint8_t)(0x38u | ((0x1Cu & 0x18u) << 3))); // LX=0x38, RX[4:3]=3 -> 0xF8
+        CHECK(rep[13] == (uint8_t)(0x08u | ((0x1Cu & 0x06u) << 5))); // LY=0x08, RX[2:1]=2 -> 0x88
+        CHECK(rep[14] == (uint8_t)(0x04u | ((0x1Fu & 0x18u) << 2) | ((0x1Cu & 0x01u) << 7))); // RY=4, LT[4:3]=3, RX[0]=0
+        CHECK(rep[15] == (uint8_t)(0x00u | ((0x1Fu & 0x07u) << 5))); // RT=0, LT[2:0]=7
+        const uint16_t expActiveLow = (uint16_t)~(ccPad.ccButtons & 0xFFFEu);
+        CHECK(rep[16] == (uint8_t)(expActiveLow & 0xFFu));
+        CHECK(rep[17] == (uint8_t)(expActiveLow >> 8));
+
+        // Verify WII_EXT_NONE clears attachment bit (0x02) in 0x20 status report and returns 0xFF ID
+        ccBt.SetExtension(WII_EXT_NONE);
+        CHECK(!ccBt.HasExtension());
+        auto stOff = ccBt.BuildStatusReport(ccPad);
+        CHECK((stOff[4] & 0x02u) == 0u);
+        ccBt.aclInQueue.clear();
+        ccBt.HandleAclOut(readId.data(), (uint32_t)readId.size(), ccPad);
+        CHECK(ccBt.aclInQueue.back()[15] == 0xFFu && ccBt.aclInQueue.back()[20] == 0xFFu);
+
+        // Verify GameConfig save/load round-trip preserves extension setting
+        const std::string cfgPath = "test_classic_ext_cfg.ini";
+        {
+            GameConfig outCfg;
+            outCfg.extension = "classic";
+            outCfg.SaveToFile(cfgPath);
+            GameConfig inCfg;
+            CHECK(inCfg.LoadFromFile(cfgPath));
+            CHECK(inCfg.extension == "classic");
+            std::remove(cfgPath.c_str());
+        }
     }
 
     if (g_failures != 0) {

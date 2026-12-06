@@ -366,7 +366,31 @@ public:
     int32_t IOCtlV(int32_t, uint32_t, uint32_t, uint32_t, const std::vector<uint8_t*>&, const std::vector<uint32_t>&) override { return 0; }
 };
 
-/// Stato snapshot di un Wiimote + Nunchuk da passare al device USB BT virtuale.
+enum WiiExtType : uint8_t {
+    WII_EXT_NONE    = 0,
+    WII_EXT_NUNCHUK = 1,
+    WII_EXT_CLASSIC = 2
+};
+
+namespace WiiClassicBtn {
+    constexpr uint16_t RIGHT = 0x0080u;
+    constexpr uint16_t DOWN  = 0x0040u;
+    constexpr uint16_t L     = 0x0020u;
+    constexpr uint16_t MINUS = 0x0010u;
+    constexpr uint16_t HOME  = 0x0008u;
+    constexpr uint16_t PLUS  = 0x0004u;
+    constexpr uint16_t R     = 0x0002u;
+    constexpr uint16_t ZL    = 0x8000u;
+    constexpr uint16_t B     = 0x4000u;
+    constexpr uint16_t Y     = 0x2000u;
+    constexpr uint16_t A     = 0x1000u;
+    constexpr uint16_t X     = 0x0800u;
+    constexpr uint16_t ZR    = 0x0400u;
+    constexpr uint16_t LEFT  = 0x0200u;
+    constexpr uint16_t UP    = 0x0100u;
+}
+
+/// Stato snapshot di un Wiimote + estensione (Nunchuk o Classic Controller) per il device USB BT virtuale.
 struct WiiBtPadInput {
     uint16_t buttons = 0; // Bitmask Wiimote standard (DPad, +, Home, -, A, B, 1, 2)
     float irX = 0.5f;
@@ -378,6 +402,13 @@ struct WiiBtPadInput {
     float accelX = 0.0f;
     float accelY = 0.0f;
     float accelZ = 1.0f;
+    float ccLeftX = 0.0f;
+    float ccLeftY = 0.0f;
+    float ccRightX = 0.0f;
+    float ccRightY = 0.0f;
+    float ccTrigL = 0.0f;
+    float ccTrigR = 0.0f;
+    uint16_t ccButtons = 0;
 };
 
 /// Emulatore /dev/usb/oh1/57e/305 (Broadcom BCM2045 HCI + L2CAP + Wii Remote HID + Nunchuk).
@@ -412,7 +443,14 @@ public:
     bool intrDevCfg = false;
     bool l2capCtlReqSent = false;
     bool l2capIntrReqSent = false;
-    bool extNunchukAttached = true;
+    WiiExtType extType = WII_EXT_NUNCHUK;
+    bool HasExtension() const { return extType != WII_EXT_NONE; }
+    void SetExtension(WiiExtType t) {
+        extType = t;
+        extCryptoEnabled = false;
+        extCryptoReady = false;
+        extKeyMask = 0;
+    }
     bool extCryptoEnabled = false;
     bool extCryptoReady = false;
     uint8_t extKey[16]{};
@@ -729,7 +767,7 @@ public:
     std::vector<uint8_t> BuildStatusReport(const WiiBtPadInput& pad) {
         uint16_t b = WiimoteWireButtons(pad.buttons);
         uint8_t leds = (uint8_t)(playerLeds.load(std::memory_order_relaxed) & 0x0Fu);
-        uint8_t flags = (uint8_t)((extNunchukAttached ? 0x02u : 0x00u) | (leds << 4));
+        uint8_t flags = (uint8_t)((HasExtension() ? 0x02u : 0x00u) | (leds << 4));
         return { 0xA1, 0x20, (uint8_t)(b & 0xFF), (uint8_t)(b >> 8), flags, 0x00, 0x00, 0xFF };
     }
 
@@ -1134,13 +1172,20 @@ public:
                             uint32_t off = a & 0xFFu;
                             if (off >= 0xFA && off <= 0xFF) {
                                 static const uint8_t nunchukId[6] = { 0x00, 0x00, 0xA4, 0x20, 0x00, 0x00 };
-                                val = extNunchukAttached ? nunchukId[off - 0xFA] : 0xFF;
+                                static const uint8_t classicId[6] = { 0x00, 0x00, 0xA4, 0x20, 0x01, 0x01 };
+                                val = (extType == WII_EXT_CLASSIC) ? classicId[off - 0xFA]
+                                    : (extType == WII_EXT_NUNCHUK) ? nunchukId[off - 0xFA] : 0xFF;
                             } else if (off >= 0x20 && off < 0x40) {
                                 static const uint8_t nCal[16] = {
                                     0x80,0x80,0x80,0x00, 0xB3,0xB3,0xB3,0x00,
                                     0xE2,0x1E,0x80, 0xE2,0x1E,0x80, 0xEE,0x31
                                 };
-                                val = nCal[(off - 0x20) % 16];
+                                static const uint8_t cCal[16] = {
+                                    0xE0,0x20,0x80, 0xE0,0x20,0x80,
+                                    0xE0,0x20,0x80, 0xE0,0x20,0x80,
+                                    0x00,0x00, 0x55,0xFF
+                                };
+                                val = (extType == WII_EXT_CLASSIC) ? cCal[(off - 0x20) % 16] : nCal[(off - 0x20) % 16];
                             }
                             if (extCryptoEnabled && extCryptoReady) {
                                 val = EncryptExtByte(val, off);
@@ -1202,14 +1247,33 @@ public:
             WriteDot(idx + 3, x2, 5);
             for (size_t i = 6; i < 12; ++i) pkt[idx + i] = 0xFF;
         };
-        auto WriteNunchuk6 = [&](size_t idx) {
-            pkt[idx + 0] = (uint8_t)std::clamp<int>(128 + (int)(pad.nunchukX * 95.0f), 30, 226);
-            pkt[idx + 1] = (uint8_t)std::clamp<int>(128 + (int)(pad.nunchukY * 95.0f), 30, 226);
-            pkt[idx + 2] = 0x80; pkt[idx + 3] = 0x80; pkt[idx + 4] = 0xB3;
-            uint8_t btn = 0x03; // active-low C(bit1) Z(bit0)
-            if (pad.nunchukZ) btn &= ~0x01u;
-            if (pad.nunchukC) btn &= ~0x02u;
-            pkt[idx + 5] = btn;
+        auto WriteExt6 = [&](size_t idx) {
+            if (extType == WII_EXT_CLASSIC) {
+                const uint8_t lx = (uint8_t)std::clamp<int>(32 + (int)std::lround(pad.ccLeftX * 24.0f), 0, 63);
+                const uint8_t ly = (uint8_t)std::clamp<int>(32 + (int)std::lround(pad.ccLeftY * 24.0f), 0, 63);
+                const uint8_t rx = (uint8_t)std::clamp<int>(16 + (int)std::lround(pad.ccRightX * 12.0f), 0, 31);
+                const uint8_t ry = (uint8_t)std::clamp<int>(16 + (int)std::lround(pad.ccRightY * 12.0f), 0, 31);
+                const uint8_t lt = (uint8_t)std::clamp<int>((int)std::lround(pad.ccTrigL * 31.0f), 0, 31);
+                const uint8_t rt = (uint8_t)std::clamp<int>((int)std::lround(pad.ccTrigR * 31.0f), 0, 31);
+                pkt[idx + 0] = (uint8_t)((lx & 0x3Fu) | ((rx & 0x18u) << 3));
+                pkt[idx + 1] = (uint8_t)((ly & 0x3Fu) | ((rx & 0x06u) << 5));
+                pkt[idx + 2] = (uint8_t)((ry & 0x1Fu) | ((lt & 0x18u) << 2) | ((rx & 0x01u) << 7));
+                pkt[idx + 3] = (uint8_t)((rt & 0x1Fu) | ((lt & 0x07u) << 5));
+                const uint16_t activeLow = (uint16_t)~(pad.ccButtons & 0xFFFEu);
+                pkt[idx + 4] = (uint8_t)(activeLow & 0xFFu);
+                pkt[idx + 5] = (uint8_t)(activeLow >> 8);
+            } else if (extType == WII_EXT_NUNCHUK) {
+                pkt[idx + 0] = (uint8_t)std::clamp<int>(128 + (int)(pad.nunchukX * 95.0f), 30, 226);
+                pkt[idx + 1] = (uint8_t)std::clamp<int>(128 + (int)(pad.nunchukY * 95.0f), 30, 226);
+                pkt[idx + 2] = 0x80; pkt[idx + 3] = 0x80; pkt[idx + 4] = 0xB3;
+                uint8_t btn = 0x03; // active-low C(bit1) Z(bit0)
+                if (pad.nunchukZ) btn &= ~0x01u;
+                if (pad.nunchukC) btn &= ~0x02u;
+                pkt[idx + 5] = btn;
+            } else {
+                for (size_t i = 0; i < 6; ++i) pkt[idx + i] = 0xFFu;
+                return;
+            }
             for (uint32_t i = 0; i < 6; ++i) {
                 pkt[idx + i] = EncryptExtByte(pkt[idx + i], i);
             }
@@ -1218,13 +1282,13 @@ public:
         switch (reportMode) {
             case 0x30: totalSize = 4; break;
             case 0x31: WriteAccel(4); totalSize = 7; break;
-            case 0x32: WriteNunchuk6(4); totalSize = 12; break;
+            case 0x32: WriteExt6(4); totalSize = 12; break;
             case 0x33: WriteAccel(4); WriteIr12(7); totalSize = 19; break;
-            case 0x34: WriteNunchuk6(4); totalSize = 23; break;
-            case 0x35: WriteAccel(4); WriteNunchuk6(7); totalSize = 23; break;
-            case 0x36: WriteIr10(4); WriteNunchuk6(14); totalSize = 23; break;
-            case 0x37: WriteAccel(4); WriteIr10(7); WriteNunchuk6(17); totalSize = 23; break;
-            default:   WriteAccel(4); WriteNunchuk6(7); pkt[1] = 0x35; totalSize = 23; break;
+            case 0x34: WriteExt6(4); totalSize = 23; break;
+            case 0x35: WriteAccel(4); WriteExt6(7); totalSize = 23; break;
+            case 0x36: WriteIr10(4); WriteExt6(14); totalSize = 23; break;
+            case 0x37: WriteAccel(4); WriteIr10(7); WriteExt6(17); totalSize = 23; break;
+            default:   WriteAccel(4); WriteExt6(7); pkt[1] = 0x35; totalSize = 23; break;
         }
         pkt.resize(totalSize);
         if (aclInQueue.size() < 4) {

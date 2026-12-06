@@ -21,9 +21,9 @@
   },
   "summary": {
     "total": 60,
-    "done": 29,
+    "done": 31,
     "wip": 22,
-    "todo": 9
+    "todo": 7
   },
   "items": [
     {
@@ -83,10 +83,11 @@
       "status": "done",
       "evidence": [
         "include/ppc_lifter.hpp (b/bl/bc/bclr/bcctr cases; emits DispatchIndirectBranch)",
+        "include/ppc_jit_x64.hpp (direct x64 block-to-block chaining with callDepth tracking)",
         "include/wii_runtime.hpp (dispatchTable, PPC_HandleRfi)",
-        "native_runtime.log (FIFA 15 JIT execution, topOp=52/63)"
+        "tests/test_jit_gx_runtime.cpp (b/bl/blr/bctr chaining and InvalidateRange tests)"
       ],
-      "notes": "Computed jumps and RFI unwinding work in FIFA 15. Return-stack and exception-return edge cases are lightly tested."
+      "notes": "Computed jumps, block-to-block chaining, and RFI unwinding work in FIFA 15 and regression tests. Exception-return edge cases remain lightly tested."
     },
     {
       "id": "01.006",
@@ -166,10 +167,10 @@
       "description": "fino a 16 stadi, tradotti in shader Vulkan",
       "status": "done",
       "evidence": [
-        "include/gx_fifo.hpp (TEVStage[16], EvalTevStage/EvalTevCompareRGB, BuildQueuedState)",
-        "native_runtime.log (sTev counters up to ~16k slow-TEV pixels per 2 s)"
+        "include/gx_fifo.hpp (TEVStage[16], EvalTevStage/EvalTevCompareRGB, BuildQueuedState, TEV fast-path specializations)",
+        "tests/test_jit_gx_runtime.cpp (multi-stage fast vs generic TEV bit-exact parity)"
       ],
-      "notes": "Implemented as a CPU evaluator, not Vulkan shaders. All 16 stages and compare/select operations are covered."
+      "notes": "Implemented as a CPU evaluator with multi-stage specialized fast paths, not Vulkan shaders. All 16 stages and compare/select operations are covered."
     },
     {
       "id": "02.013",
@@ -219,9 +220,12 @@
       "category": "GPU Hollywood (GX)",
       "name": "Nebbia (fog)",
       "description": "fog lineare, esponenziale",
-      "status": "todo",
-      "evidence": [],
-      "notes": "No fog registers or per-vertex fog blend. Fogged scenes will look wrong; add XF fog range/param and PE fog color."
+      "status": "done",
+      "evidence": [
+        "include/gx_fifo.hpp (BP 0xEE-0xF2 FOG_PARAM_0..3/FOG_COLOR, ApplyFog in WriteColorEFB)",
+        "tests/test_jit_gx_runtime.cpp (ortho/perspective linear, exp, b-exp, zEnable=0 fog tests)"
+      ],
+      "notes": "Hardware BP fog registers (ortho and perspective; linear, exp, exp2, backward-exp, backward-exp2) apply before blending with zero overhead when disabled. Fog range adjustment LUT (0xE8) is not modeled."
     },
     {
       "id": "02.018",
@@ -532,9 +536,13 @@
       "category": "Input",
       "name": "Classic Controller",
       "description": "stick analogici e trigger",
-      "status": "todo",
-      "evidence": [],
-      "notes": "No Classic Controller extension report or host mapping. Games requiring it see no attachment."
+      "status": "done",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceUsbBt Classic ID 00 00 A4 20 01 01, 0xA40020 calibration, WriteExt6 report format)",
+        "include/input_manager.hpp + include/config_manager.hpp + src/runtime/native_main.cpp (dual sticks, triggers, buttons, extension=classic config)",
+        "tests/test_wiimote_feedback.cpp (Classic ID/calibration/packed 6-byte HID report and config round-trip)"
+      ],
+      "notes": "Classic Controller reports, dual sticks, analog triggers, all 15 buttons and extension config/wiring work across XInput, keyboard and virtual BT HID. Classic Controller Pro works via the same 0x01 report format."
     },
     {
       "id": "06.045",
@@ -627,11 +635,11 @@
       "description": "compilazione dinamica dei blocchi non coperti dal lifter AOT",
       "status": "done",
       "evidence": [
-        "include/ppc_jit_x64.hpp (PPCJitX64::RunOrCompile/CompileBlock, InvalidateRange)",
+        "include/ppc_jit_x64.hpp (PPCJitX64::RunOrCompile/CompileBlock, 4-way block chaining, fctiwz/cntlzw/mulhw/divw, InvalidateRange)",
         "include/wii_runtime.hpp (DispatchIndirectBranch fallback)",
-        "native_runtime.log (jit=4.5e9 steps with comp/inv counters)"
+        "tests/test_jit_gx_runtime.cpp (opcode, block chaining, invalidation and MMIO bail tests)"
       ],
-      "notes": "JIT is the primary execution path in the FIFA 15 log. Register allocation is basic and invalidation is conservative."
+      "notes": "JIT with direct block-to-block chaining is the primary execution path in FIFA 15. Register allocation stays lightweight per block."
     },
     {
       "id": "X002",
@@ -678,10 +686,10 @@
       "description": "emulazione del dongle USB Broadcom e del Wiimote/Nunchuk",
       "status": "wip",
       "evidence": [
-        "include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport)",
-        "native_runtime.log ([BT-HCI] op=0x0C13, [BT-HID] reports, extension crypto key ready)"
+        "include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport/WriteExt6)",
+        "tests/test_wiimote_feedback.cpp (LED, rumble, status and Classic Controller HID report tests)"
       ],
-      "notes": "HCI/L2CAP/HID and extension encryption work. MotionPlus, Classic Controller and speaker reports are missing."
+      "notes": "HCI/L2CAP/HID, Nunchuk, Classic Controller and extension encryption work. MotionPlus and speaker reports are missing."
     },
     {
       "id": "X006",
@@ -728,10 +736,10 @@
       "description": "mappatura di gamepad, tastiera e mouse sullo stato Wiimote/Nunchuk",
       "status": "done",
       "evidence": [
-        "include/input_manager.hpp (InputManager::Poll: XInput, keyboard, mouse)",
-        "src/runtime/native_main.cpp (g_Input.Poll -> g_Memory.ios.btPadInput[0])"
+        "include/input_manager.hpp (InputManager::Poll: XInput, keyboard, mouse, dual sticks/triggers)",
+        "include/config_manager.hpp + src/runtime/native_main.cpp (g_Input.Poll -> g_Memory.ios.btPadInput[0] for Nunchuk and Classic Controller)"
       ],
-      "notes": "Fixed bindings and slot 0 only. No remapping, deadzone calibration or multiple local players."
+      "notes": "Supports Wiimote, Nunchuk and Classic Controller host bindings on slot 0 (extension configured via config.ini). No GUI remapper or multi-player slots yet."
     }
   ]
 }

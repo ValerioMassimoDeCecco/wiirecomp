@@ -178,7 +178,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     // 0. Caricamento Configurazione
     g_Config.LoadFromFile("config.ini");
-    Log("[CONFIG] Caricata configurazione: " + std::to_string(g_Config.windowWidth) + "x" + std::to_string(g_Config.windowHeight));
+    if (auto bt = g_Memory.ios.GetUsbBt()) {
+        WiiPort::WiiExtType ext = WiiPort::WII_EXT_NUNCHUK;
+        if (g_Config.extension == "classic") ext = WiiPort::WII_EXT_CLASSIC;
+        else if (g_Config.extension == "none") ext = WiiPort::WII_EXT_NONE;
+        bt->SetExtension(ext);
+    }
+    Log("[CONFIG] Caricata configurazione: " + std::to_string(g_Config.windowWidth) + "x" + std::to_string(g_Config.windowHeight) + " ext=" + g_Config.extension);
 
     // 1. Creazione Finestra Win32 Nativa
     const wchar_t CLASS_NAME[] = L"WiiNativeGameWindow";
@@ -291,27 +297,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             if (st.btnMinus)  b |= 0x1000u;
             if (st.btnHome)   b |= 0x8000u;
             auto& dst = g_Memory.ios.btPadInput[0];
-            float benchX = st.irX, benchY = st.irY;
-            if (std::getenv("WII_BENCH_HUB")) {
-                static ULONGLONG s_b0 = GetTickCount64();
-                ULONGLONG dt = GetTickCount64() - s_b0;
-                if (dt >= 27000ULL && dt < 28000ULL) b |= 0x0800u;
-                else if (dt >= 31000ULL && dt < 47000ULL) {
-                    benchX = 0.49f; benchY = 0.66f;
-                    if (((dt - 31000ULL) % 2500ULL) > 800ULL && ((dt - 31000ULL) % 2500ULL) < 1500ULL) b |= 0x0800u;
-                } else if (dt >= 47000ULL && dt < 52000ULL) {
-                    benchX = 0.64f; benchY = 0.82f;
-                    if (((dt - 47000ULL) % 2500ULL) > 800ULL && ((dt - 47000ULL) % 2500ULL) < 1500ULL) b |= 0x0800u;
-                } else if (dt >= 52000ULL && dt < 68000ULL) {
-                    benchX = 0.85f; benchY = 0.84f;
-                    if (((dt - 52000ULL) % 2500ULL) > 800ULL && ((dt - 52000ULL) % 2500ULL) < 1500ULL) b |= 0x0800u;
-                } else if (dt >= 68000ULL) {
-                    benchX = 0.39f; benchY = 0.60f;
-                }
-            }
             dst.buttons  = b;
-            dst.irX      = benchX;
-            dst.irY      = benchY;
+            dst.irX      = st.irX;
+            dst.irY      = st.irY;
             dst.nunchukX = st.nunchukStickX;
             dst.nunchukY = st.nunchukStickY;
             dst.nunchukC = st.btnC;
@@ -319,6 +307,29 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             dst.accelX   = st.accelX;
             dst.accelY   = st.accelY;
             dst.accelZ   = st.accelZ;
+            dst.ccLeftX  = st.nunchukStickX;
+            dst.ccLeftY  = st.nunchukStickY;
+            dst.ccRightX = st.rightStickX;
+            dst.ccRightY = st.rightStickY;
+            dst.ccTrigL  = st.triggerL;
+            dst.ccTrigR  = st.triggerR;
+            uint16_t cc = 0;
+            if (st.btnA)      cc |= WiiPort::WiiClassicBtn::A;
+            if (st.ccBtnB)    cc |= WiiPort::WiiClassicBtn::B;
+            if (st.btnX)      cc |= WiiPort::WiiClassicBtn::X;
+            if (st.btnY)      cc |= WiiPort::WiiClassicBtn::Y;
+            if (st.btnL)      cc |= WiiPort::WiiClassicBtn::L;
+            if (st.btnR)      cc |= WiiPort::WiiClassicBtn::R;
+            if (st.btnZL)     cc |= WiiPort::WiiClassicBtn::ZL;
+            if (st.btnZR)     cc |= WiiPort::WiiClassicBtn::ZR;
+            if (st.btnPlus)   cc |= WiiPort::WiiClassicBtn::PLUS;
+            if (st.btnMinus)  cc |= WiiPort::WiiClassicBtn::MINUS;
+            if (st.btnHome)   cc |= WiiPort::WiiClassicBtn::HOME;
+            if (st.dpadUp)    cc |= WiiPort::WiiClassicBtn::UP;
+            if (st.dpadDown)  cc |= WiiPort::WiiClassicBtn::DOWN;
+            if (st.dpadLeft)  cc |= WiiPort::WiiClassicBtn::LEFT;
+            if (st.dpadRight) cc |= WiiPort::WiiClassicBtn::RIGHT;
+            dst.ccButtons = cc;
         }
         if (auto bt = g_Memory.ios.GetUsbBt()) {
             const uint8_t leds = bt->playerLeds.load(std::memory_order_relaxed);
@@ -444,6 +455,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                 pRPar=g_Prof.usRastPar; pRMain=g_Prof.usRastMainWork; pRSeq=g_Prof.usRastSeq; pFPar=g_Prof.flPar; pFSeq=g_Prof.flSeq;
                 for(int i=0;i<4;++i){pPeB[i]=g_Prof.peBboxPx[i]; pPeT[i]=g_Prof.peTriCnt[i];}
                 pTgT=g_Prof.tevGenTri; pTgB=g_Prof.tevGenBbox;
+                static uint64_t pTsc = ProfCyc(), pCGx=0, pCWg=0, pCJit=0, pCDsp=0, pCStep=0;
+                uint64_t curTsc = ProfCyc();
+                double dTsc = (double)std::max<uint64_t>(1ULL, curTsc - pTsc);
+                uint64_t dCGx = g_Prof.cycGxProc - pCGx, dCWg = g_Prof.cycWgPipe - pCWg;
+                uint64_t dCJit = g_Prof.cycJit - pCJit, dCDsp = g_Prof.cycDispStat - pCDsp, dCStep = g_Prof.cycStep - pCStep;
+                uint64_t known = dCGx + dCWg + dCJit + dCDsp + dCStep;
+                double remPct = (dTsc > (double)known) ? (100.0 * (dTsc - (double)known) / dTsc) : 0.0;
+                char pb3[256];
+                snprintf(pb3, sizeof(pb3), "[PROF3] cpu%%: gx=%.1f%% wg=%.1f%% jitPure=%.1f%% dispStatic=%.1f%% step=%.1f%% topStatic=%.1f%%",
+                    100.0 * dCGx / dTsc, 100.0 * dCWg / dTsc, 100.0 * dCJit / dTsc,
+                    100.0 * dCDsp / dTsc, 100.0 * dCStep / dTsc, remPct);
+                Log(pb3);
+                pTsc = curTsc; pCGx = g_Prof.cycGxProc; pCWg = g_Prof.cycWgPipe;
+                pCJit = g_Prof.cycJit; pCDsp = g_Prof.cycDispStat; pCStep = g_Prof.cycStep;
                 s_prevXfb = curXfbTotal; s_prevUi = g_Prof.uiFrames; s_prevSteps = g_Prof.stepCalls;
                 s_prevJitS = g_Prof.jitSteps; s_prevIntS = g_Prof.interpSteps; s_prevComp = g_Prof.jitCompiles; s_prevInv = g_Prof.jitInvals;
                 s_prevFl = g_Prof.gxFlushes; s_prevStv = curStv; s_prevPsp = curPsp;
