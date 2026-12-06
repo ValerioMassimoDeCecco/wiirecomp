@@ -21,9 +21,9 @@
   },
   "summary": {
     "total": 60,
-    "done": 31,
-    "wip": 22,
-    "todo": 7
+    "done": 33,
+    "wip": 21,
+    "todo": 6
   },
   "items": [
     {
@@ -310,9 +310,13 @@
       "category": "Audio (DSP e AX)",
       "name": "Altoparlante del Wiimote",
       "description": "stream di dati audio verso il controller",
-      "status": "todo",
-      "evidence": [],
-      "notes": "Wiimote speaker output report 0x19 is not parsed or streamed. No host audio path to the controller."
+      "status": "done",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceUsbBt: 0x14 enable, 0x18 speaker stream, 0x19 mute, 0xA20001..0A config, Yamaha ADPCM-B & signed 8-bit PCM DecodeSpeakerData)",
+        "include/audio_xaudio2.hpp + src/runtime/native_main.cpp (XAudio2Manager::StreamSpeakerSamples wired to onSpeakerSamples)",
+        "tests/test_wiimote_feedback.cpp (speaker enable/mute/config and ADPCM-B + PCM8 decode assertions)"
+      ],
+      "notes": "Decodes Wiimote 4-bit Yamaha ADPCM and signed 8-bit PCM streams (up to 48 kHz) into a dedicated XAudio2 source voice. Mute stops host playback cleanly."
     },
     {
       "id": "04.026",
@@ -476,11 +480,13 @@
       "category": "IOS e sistema operativo Wii",
       "name": "Gestione energia",
       "description": "reset, spegnimento, pulsante POWER",
-      "status": "wip",
+      "status": "done",
       "evidence": [
-        "include/ios_ipc.hpp (/dev/stm/immediate and /dev/stm/eventhook generic stubs)"
+        "include/ios_ipc.hpp (DeviceStm for /dev/stm/immediate & /dev/stm/eventhook: 0x1000 async hook, 0x2001..2004 reset/shutdown/idle, 0x3002 release, 0x5001 dimming)",
+        "include/wii_runtime.hpp + src/runtime/native_main.cpp (PI RSWST bit 16 on 0xCC003000, WM_CLOSE POWER event + fallback timeout, F9 RESET event)",
+        "tests/test_wiimote_feedback.cpp (async STM eventhook, RESET/POWER delivery, release and shutdown tests)"
       ],
-      "notes": "No reset, shutdown or POWER-button handling; STM ioctls return zeros. Add a POWER button and IOS reset/shutdown path."
+      "notes": "Delivers POWER (0x00000800) and RESET (0x00020000) events through async /dev/stm/eventhook with immediate shutdown/hot-reset IOCTL support and host window wiring. Standby idle mode exits the host runtime."
     },
     {
       "id": "06.040",
@@ -686,10 +692,10 @@
       "description": "emulazione del dongle USB Broadcom e del Wiimote/Nunchuk",
       "status": "wip",
       "evidence": [
-        "include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport/WriteExt6)",
-        "tests/test_wiimote_feedback.cpp (LED, rumble, status and Classic Controller HID report tests)"
+        "include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport/WriteExt6/DecodeSpeakerData)",
+        "tests/test_wiimote_feedback.cpp (LED, rumble, status, Classic Controller and Wiimote speaker HID tests)"
       ],
-      "notes": "HCI/L2CAP/HID, Nunchuk, Classic Controller and extension encryption work. MotionPlus and speaker reports are missing."
+      "notes": "HCI/L2CAP/HID, Nunchuk, Classic Controller, speaker output and extension encryption work. MotionPlus (0xA60000) is missing."
     },
     {
       "id": "X006",

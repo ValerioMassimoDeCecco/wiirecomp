@@ -30,6 +30,7 @@ namespace WiiPort {
 using namespace WiiPort;
 
 std::atomic<bool> g_IsRunning = true;
+std::atomic<ULONGLONG> g_StmPowerDeadlineMs = 0;
 
 // Prototipo della funzione di avvio del gioco ricompilato
 extern int StartRecompiledGame();
@@ -45,6 +46,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_CLOSE:
+            if (g_StmPowerDeadlineMs.load() == 0 && g_Memory.ios.TriggerPowerEvent()) {
+                g_StmPowerDeadlineMs.store(GetTickCount64() + 2000ULL);
+                Log("[STM] Pulsante POWER: evento inviato a /dev/stm/eventhook...");
+                return 0;
+            }
+            g_IsRunning = false;
+            DestroyWindow(hwnd);
+            return 0;
         case WM_DESTROY:
             g_IsRunning = false;
             PostQuitMessage(0);
@@ -52,6 +62,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             if (wParam < 256) g_Input.msgKeys[wParam] = true;
+            if (wParam == VK_F9 && (lParam & 0x40000000LL) == 0) {
+                g_Memory.ios.TriggerResetEvent(true);
+                Log("[STM] Pulsante RESET (F9) inviato a /dev/stm/eventhook.");
+            }
             if (wParam == VK_F10) {
                 g_IsRunning = false;
                 DestroyWindow(hwnd);
@@ -60,6 +74,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         case WM_KEYUP:
         case WM_SYSKEYUP:
             if (wParam < 256) g_Input.msgKeys[wParam] = false;
+            if (wParam == VK_F9) g_Memory.ios.ReleaseResetButton();
             return 0;
         case WM_LBUTTONDOWN: g_Input.msgMouseL = true; return 0;
         case WM_LBUTTONUP:   g_Input.msgMouseL = false; return 0;
@@ -225,6 +240,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_Memory.onAiDma = [](const int16_t* samples, uint32_t sampleCount) {
         g_Audio.StreamSamples(samples, sampleCount);
     };
+    if (auto bt = g_Memory.ios.GetUsbBt()) {
+        bt->onSpeakerSamples = [](const int16_t* samples, size_t count, uint32_t sampleRate) {
+            g_Audio.StreamSpeakerSamples(samples, count, sampleRate);
+        };
+    }
+    if (auto stm = g_Memory.ios.GetStm()) {
+        stm->onPowerOff = []() {
+            Log("[STM] Shutdown ricevuto dal titolo su /dev/stm/immediate.");
+            g_IsRunning = false;
+        };
+        stm->onHotReset = []() {
+            Log("[STM] HotReset ricevuto dal titolo su /dev/stm/immediate.");
+            g_IsRunning = false;
+        };
+    }
 
     // Install unhandled exception / terminate diagnostics so silent thread exits are logged
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* ep) -> LONG {
@@ -271,6 +301,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     // 4. Main Event Loop di Windows & Presenter Grafico / Input Polling
     MSG msg = {};
     while (g_IsRunning) {
+        const ULONGLONG powerDeadline = g_StmPowerDeadlineMs.load();
+        if (powerDeadline != 0 && GetTickCount64() >= powerDeadline) {
+            Log("[STM] Timeout attesa shutdown ospite; chiusura runtime.");
+            g_IsRunning = false;
+            break;
+        }
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 g_IsRunning = false;

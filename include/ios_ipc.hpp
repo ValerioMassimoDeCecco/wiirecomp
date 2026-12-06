@@ -11,6 +11,8 @@
 #include <cstring>
 #include <algorithm>
 #include <atomic>
+#include <functional>
+#include <mutex>
 #include "wii_types.hpp"
 #include "wbfs_reader.hpp"
 
@@ -694,6 +696,54 @@ public:
     std::atomic<uint8_t> playerLeds{0};
     std::atomic<bool> rumbleActive{false};
 
+    // Wiimote built-in speaker (HID 0x14 enable, 0x18 stream, 0x19 mute, regs 0xA20001..0xA2000A)
+    bool spkEnabled = false;
+    bool spkMuted = false;
+    uint8_t spkFormat = 0x00;      // 0x00 = 4-bit Yamaha ADPCM, 0x40 = signed 8-bit PCM
+    uint16_t spkRateDiv = 0x07D0;  // 12,000,000 / 2000 = 6000 Hz
+    uint8_t spkVolume = 0x40;
+    int32_t spkPredictor = 0;
+    int32_t spkStep = 127;
+    uint8_t spkRegs[10]{};
+    uint64_t speakerPacketsReceived = 0;
+    std::function<void(const int16_t* samples, size_t count, uint32_t sampleRate)> onSpeakerSamples;
+
+    uint32_t GetSpeakerSampleRate() const {
+        return std::clamp<uint32_t>(12000000u / std::max<uint32_t>(spkRateDiv, 250u), 1000u, 48000u);
+    }
+
+    void DecodeSpeakerData(const uint8_t* payload, uint8_t byteCount) {
+        if (!spkEnabled || spkMuted || !payload || byteCount == 0) return;
+        int16_t pcm[40]{};
+        size_t outN = 0;
+        const uint8_t n = std::min<uint8_t>(byteCount, 20u);
+        if ((spkFormat & 0x40u) != 0) {
+            for (uint8_t i = 0; i < n; ++i) {
+                int32_t s = (int8_t)payload[i] * 256;
+                s = (s * (int32_t)spkVolume) / 255;
+                pcm[outN++] = (int16_t)std::clamp(s, -32768, 32767);
+            }
+        } else {
+            static constexpr int32_t kYmSteps[8] = { 57, 57, 57, 57, 77, 102, 128, 153 };
+            const int32_t vol = std::clamp<int32_t>(spkVolume, 0, 64);
+            for (uint8_t i = 0; i < n; ++i) {
+                const uint8_t byte = payload[i];
+                for (int nibShift = 4; nibShift >= 0; nibShift -= 4) {
+                    const uint8_t nib = (uint8_t)((byte >> nibShift) & 0x0Fu);
+                    const int32_t delta = ((nib & 7) * 2 + 1) * spkStep / 8;
+                    spkPredictor += (nib & 8) ? -delta : delta;
+                    spkPredictor = std::clamp(spkPredictor, -32768, 32767);
+                    spkStep = std::clamp((spkStep * kYmSteps[nib & 7]) / 64, 127, 24576);
+                    const int32_t scaled = (spkPredictor * vol) / 64;
+                    pcm[outN++] = (int16_t)std::clamp(scaled, -32768, 32767);
+                }
+            }
+        }
+        if (onSpeakerSamples && outN > 0) {
+            onSpeakerSamples(pcm, outN, GetSpeakerSampleRate());
+        }
+    }
+
     void PushLog(const std::string& s) {
         if (btLogCount < 96) {
             ++btLogCount;
@@ -792,6 +842,10 @@ public:
                 extCryptoEnabled = false;
                 extCryptoReady = false;
                 extKeyMask = 0;
+                spkEnabled = false;
+                spkMuted = false;
+                spkPredictor = 0;
+                spkStep = 127;
                 playerLeds.store(0, std::memory_order_relaxed);
                 rumbleActive.store(false, std::memory_order_relaxed);
                 PushCmdComplete(opcode, { 0x00 });
@@ -1092,6 +1146,16 @@ public:
             if (repId == 0x12 && len >= 12) { // Set Data Reporting Mode
                 reportMode = data[11];
                 PushAclL2cap(intrDcid, { 0xA1, 0x22, (uint8_t)(pad.buttons & 0xFF), (uint8_t)(pad.buttons >> 8), 0x12, 0x00 });
+            } else if (repId == 0x14 && len >= 11) { // Speaker Enable
+                spkEnabled = (data[10] & 0x04u) != 0;
+                if (!spkEnabled) { spkPredictor = 0; spkStep = 127; }
+            } else if (repId == 0x19 && len >= 11) { // Speaker Mute
+                spkMuted = (data[10] & 0x04u) != 0;
+            } else if (repId == 0x18 && len >= 11) { // Speaker Audio Data
+                ++speakerPacketsReceived;
+                const uint8_t hdrLen = (uint8_t)(data[10] >> 3);
+                const uint8_t byteLen = (uint8_t)std::min<uint32_t>(hdrLen, std::min<uint32_t>(len - 11u, 20u));
+                DecodeSpeakerData(data + 11, byteLen);
             } else if (repId == 0x15) { // Status Request
                 PushAclL2cap(intrDcid, BuildStatusReport(pad));
             } else if (repId == 0x16) { // Write Mem/Reg
@@ -1128,6 +1192,20 @@ public:
                         char klog[96];
                         snprintf(klog, sizeof(klog), "[BT-EXT] Crypto key ready=%d", extCryptoReady ? 1 : 0);
                         PushLog(klog);
+                    }
+                } else if (waddr >= 0xA20001u && waddr <= 0xA2000Au) {
+                    const uint32_t baseOff = waddr - 0xA20001u;
+                    for (uint32_t i = 0; i < wlen && baseOff + i < 10u && (15u + i) < len; ++i) {
+                        spkRegs[baseOff + i] = data[15 + i];
+                    }
+                    // Register block 0xA20001..08 configures format, LE sample-rate divisor, and volume.
+                    if (baseOff <= 5u && baseOff + wlen >= 5u) {
+                        spkFormat = spkRegs[1];
+                        const uint16_t div = (uint16_t)spkRegs[2] | ((uint16_t)spkRegs[3] << 8);
+                        if (div >= 250u) spkRateDiv = div;
+                        spkVolume = spkRegs[4];
+                        spkPredictor = 0;
+                        spkStep = 127;
                     }
                 }
                 PushAclL2cap(intrDcid, { 0xA1, 0x22, (uint8_t)(pad.buttons & 0xFF), (uint8_t)(pad.buttons >> 8), 0x16, 0x00 });
@@ -1168,6 +1246,9 @@ public:
                                 };
                                 val = accCal[(a - 0x16) % 10];
                             }
+                        } else if ((a & 0xFF0000u) == 0xA20000u) {
+                            uint32_t off = a & 0xFFu;
+                            if (off >= 0x01u && off <= 0x0Au) val = spkRegs[off - 0x01u];
                         } else if ((a & 0xFF0000u) == 0xA40000u) {
                             uint32_t off = a & 0xFFu;
                             if (off >= 0xFA && off <= 0xFF) {
@@ -1615,6 +1696,178 @@ public:
     }
 };
 
+namespace WiiStmEvent {
+    constexpr uint32_t RESET = 0x00020000u;
+    constexpr uint32_t POWER = 0x00000800u;
+}
+
+/// Emula /dev/stm/immediate e /dev/stm/eventhook (reset, shutdown, dimming, eventhook asincrono).
+class DeviceStm : public IOSDevice {
+public:
+    static constexpr uint32_t IOCTL_EVENTHOOK     = 0x1000u;
+    static constexpr uint32_t IOCTL_HOTRESET      = 0x2001u;
+    static constexpr uint32_t IOCTL_HOTRESET_PULL = 0x2002u;
+    static constexpr uint32_t IOCTL_SHUTDOWN      = 0x2003u;
+    static constexpr uint32_t IOCTL_IDLEMODE      = 0x2004u;
+    static constexpr uint32_t IOCTL_RELEASE_EH    = 0x3002u;
+    static constexpr uint32_t IOCTL_VI_DIMMING    = 0x5001u;
+    static constexpr uint32_t IOCTL_LEDMODE       = 0x6001u;
+    static constexpr uint32_t IOCTL_LEDFLASH      = 0x6002u;
+
+    struct PendingEventHook {
+        uint32_t reqAddr = 0;
+        uint32_t outGuestAddr = 0;
+        uint32_t outLen = 0;
+        bool active = false;
+    };
+
+    std::mutex mtx;
+    PendingEventHook pendingEh;
+    uint32_t latchedEvent = 0;
+    std::atomic<bool> resetHeld{false};
+    bool shutdownRequested = false;
+    bool hotResetRequested = false;
+    uint32_t viDimming = 0;
+    uint32_t ledState = 0;
+    std::function<void()> onPowerOff;
+    std::function<void()> onHotReset;
+
+    int32_t Open(const std::string&, uint32_t) override { return 0; }
+    int32_t Close(int32_t) override { return 0; }
+    int32_t Read(int32_t, uint8_t* dest, uint32_t len) override {
+        if (dest && len > 0) std::memset(dest, 0, len);
+        return (int32_t)len;
+    }
+    int32_t Write(int32_t, const uint8_t*, uint32_t len) override { return (int32_t)len; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return 0; }
+
+    int32_t IOCtl(int32_t, uint32_t ioctlCode, const uint8_t* inBuf, uint32_t inLen,
+                  uint8_t* outBuf, uint32_t outLen) override {
+        if (outBuf && outLen > 0) std::memset(outBuf, 0, outLen);
+        switch (ioctlCode) {
+            case IOCTL_HOTRESET:
+            case IOCTL_HOTRESET_PULL: {
+                resetHeld.store(false, std::memory_order_relaxed);
+                hotResetRequested = true;
+                auto cb = onHotReset;
+                if (cb) cb();
+                return 0;
+            }
+            case IOCTL_SHUTDOWN:
+            case IOCTL_IDLEMODE: {
+                shutdownRequested = true;
+                auto cb = onPowerOff;
+                if (cb) cb();
+                return 0;
+            }
+            case IOCTL_VI_DIMMING:
+                if (inBuf && inLen >= 4) {
+                    uint32_t raw; std::memcpy(&raw, inBuf, 4);
+                    viDimming = WII_BYTESWAP32(raw);
+                }
+                return 0;
+            case IOCTL_LEDMODE:
+            case IOCTL_LEDFLASH:
+                if (inBuf && inLen >= 4) {
+                    uint32_t raw; std::memcpy(&raw, inBuf, 4);
+                    ledState = WII_BYTESWAP32(raw);
+                }
+                return 0;
+            default:
+                return 0;
+        }
+    }
+
+    int32_t IOCtlV(int32_t, uint32_t, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        for (uint32_t i = inCount; i < inCount + outCount && i < ptrs.size(); ++i) {
+            if (ptrs[i] && lens[i] > 0) std::memset(ptrs[i], 0, lens[i]);
+        }
+        return 0;
+    }
+
+    bool HandleEventHook(uint32_t reqAddr, uint32_t outGuestAddr, uint32_t outLen, uint8_t* outHost) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (latchedEvent != 0) {
+            if (outHost && outLen >= 4) {
+                std::memset(outHost, 0, outLen);
+                uint32_t be = WII_BYTESWAP32(latchedEvent);
+                std::memcpy(outHost, &be, 4);
+            }
+            latchedEvent = 0;
+            return true;
+        }
+        pendingEh = { reqAddr, outGuestAddr, outLen, true };
+        return false;
+    }
+
+    uint32_t ReleaseEventHook(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!pendingEh.active) return 0;
+        const PendingEventHook eh = pendingEh;
+        pendingEh.active = false;
+        latchedEvent = 0;
+        WriteReply(mem1, m1Sz, mem2, m2Sz, eh, 0u);
+        return eh.reqAddr;
+    }
+
+    bool TriggerEvent(uint32_t evMask, bool holdReset = false) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (evMask == WiiStmEvent::RESET && holdReset) {
+            resetHeld.store(true, std::memory_order_relaxed);
+        }
+        if (!pendingEh.active) {
+            if (evMask == WiiStmEvent::RESET || evMask == WiiStmEvent::POWER) {
+                latchedEvent |= evMask;
+            }
+            return false;
+        }
+        latchedEvent |= evMask;
+        return true;
+    }
+
+    uint32_t FlushPendingEvent(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!pendingEh.active || latchedEvent == 0) return 0;
+        const PendingEventHook eh = pendingEh;
+        const uint32_t ev = latchedEvent;
+        pendingEh.active = false;
+        latchedEvent = 0;
+        WriteReply(mem1, m1Sz, mem2, m2Sz, eh, ev);
+        return eh.reqAddr;
+    }
+
+private:
+    static uint8_t* MapPtr(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint32_t addr, size_t len) {
+        if (addr == 0) return nullptr;
+        uint8_t top1 = (addr >> 24) & 0xF8;
+        if (top1 == 0x00 || top1 == 0x80 || top1 == 0xC0 || top1 == 0xE0) {
+            uint32_t off = addr & (uint32_t)(m1Sz - 1);
+            return (mem1 && off + len <= m1Sz) ? (mem1 + off) : nullptr;
+        }
+        uint8_t top2 = (addr >> 24) & 0xFC;
+        if (top2 == 0x10 || top2 == 0x90 || top2 == 0xD0) {
+            uint32_t off = addr & (uint32_t)(m2Sz - 1);
+            return (mem2 && off + len <= m2Sz) ? (mem2 + off) : nullptr;
+        }
+        return nullptr;
+    }
+
+    static void WriteReply(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz,
+                           const PendingEventHook& eh, uint32_t evMask) {
+        if (uint8_t* dst = MapPtr(mem1, m1Sz, mem2, m2Sz, eh.outGuestAddr, eh.outLen)) {
+            if (eh.outLen > 0) std::memset(dst, 0, eh.outLen);
+            if (eh.outLen >= 4) {
+                uint32_t be = WII_BYTESWAP32(evMask);
+                std::memcpy(dst, &be, 4);
+            }
+        }
+        if (IPCRequest* req = reinterpret_cast<IPCRequest*>(MapPtr(mem1, m1Sz, mem2, m2Sz, eh.reqAddr, sizeof(IPCRequest)))) {
+            req->ret = 0;
+        }
+    }
+};
+
 class IOSIPCServer {
 private:
     std::shared_ptr<DeviceDiscInterface> diDevice;
@@ -1623,6 +1876,7 @@ private:
     std::shared_ptr<DeviceSettingFile> settingDevice;
     std::shared_ptr<DeviceES> esDevice;
     std::shared_ptr<DeviceUsbBt> usbBtDevice;
+    std::shared_ptr<DeviceStm> stmDevice;
     std::unordered_map<std::string, std::shared_ptr<IOSDevice>> devices;
     std::shared_ptr<IOSDevice> fallbackStub;
     std::unordered_map<int32_t, std::shared_ptr<IOSDevice>> openHandles;
@@ -1654,6 +1908,7 @@ public:
         settingDevice = std::make_shared<DeviceSettingFile>();
         esDevice      = std::make_shared<DeviceES>();
         usbBtDevice   = std::make_shared<DeviceUsbBt>();
+        stmDevice     = std::make_shared<DeviceStm>();
 
         devices["/dev/di"]              = diDevice;
         devices["/dev/fs"]              = fsDevice;
@@ -1662,8 +1917,8 @@ public:
         devices["/dev/es"]              = esDevice;
         devices["/dev/usb/oh1/57e/305"] = usbBtDevice;
         devices["/dev/usb/oh0/57e/305"] = usbBtDevice;
-        devices["/dev/stm/immediate"]   = fallbackStub;
-        devices["/dev/stm/eventhook"]   = fallbackStub;
+        devices["/dev/stm/immediate"]   = stmDevice;
+        devices["/dev/stm/eventhook"]   = stmDevice;
         devices["/dev/usb/oh0"]         = fallbackStub;
         devices["/dev/usb/ven"]         = fallbackStub;
         devices["/dev/usb/hid"]         = fallbackStub;
@@ -1672,6 +1927,11 @@ public:
     }
 
     std::shared_ptr<DeviceUsbBt> GetUsbBt() const { return usbBtDevice; }
+    std::shared_ptr<DeviceStm> GetStm() const { return stmDevice; }
+    bool TriggerPowerEvent() { return stmDevice && stmDevice->TriggerEvent(WiiStmEvent::POWER); }
+    bool TriggerResetEvent(bool holdReset = true) { return stmDevice && stmDevice->TriggerEvent(WiiStmEvent::RESET, holdReset); }
+    void ReleaseResetButton() { if (stmDevice) stmDevice->resetHeld.store(false, std::memory_order_relaxed); }
+    bool IsStmResetHeld() const { return stmDevice && stmDevice->resetHeld.load(std::memory_order_relaxed); }
 
     void AttachDisc(DiscImageReader* discReader) {
         diDevice->disc = discReader;
@@ -1710,13 +1970,22 @@ public:
         }
     }
 
-    void PollUsbBt(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint64_t nowTbTicks, std::vector<uint32_t>& outReadyReqs) {
-        if (!usbBtDevice) return;
-        if (usbBtDevice->aclConnected && usbBtDevice->intrOpen && (nowTbTicks - usbBtDevice->lastHidTick >= 506250ULL)) {
-            usbBtDevice->lastHidTick = nowTbTicks;
-            usbBtDevice->PushPeriodicInputReport(btPadInput[0]);
+    void FlushStm(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, std::vector<uint32_t>& outReadyReqs) {
+        if (!stmDevice) return;
+        if (uint32_t req = stmDevice->FlushPendingEvent(mem1, m1Sz, mem2, m2Sz)) {
+            outReadyReqs.push_back(req);
         }
-        FlushUsbBt(mem1, m1Sz, mem2, m2Sz, outReadyReqs);
+    }
+
+    void PollUsbBt(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint64_t nowTbTicks, std::vector<uint32_t>& outReadyReqs) {
+        if (usbBtDevice) {
+            if (usbBtDevice->aclConnected && usbBtDevice->intrOpen && (nowTbTicks - usbBtDevice->lastHidTick >= 506250ULL)) {
+                usbBtDevice->lastHidTick = nowTbTicks;
+                usbBtDevice->PushPeriodicInputReport(btPadInput[0]);
+            }
+            FlushUsbBt(mem1, m1Sz, mem2, m2Sz, outReadyReqs);
+        }
+        FlushStm(mem1, m1Sz, mem2, m2Sz, outReadyReqs);
     }
 
     bool ProcessRequest(uint8_t* wiiRam, uint32_t requestPhysicalAddr) {
@@ -1822,6 +2091,22 @@ public:
                     uint32_t outLen = WII_BYTESWAP32(req->ioctl.out_len);
                     uint8_t* inBuf  = TranslatePtr(mem1, m1Sz, mem2, m2Sz, inPtr, inLen);
                     uint8_t* outBuf = TranslatePtr(mem1, m1Sz, mem2, m2Sz, outPtr, outLen);
+                    if (stmDevice && it->second == stmDevice) {
+                        if (ioctlCode == DeviceStm::IOCTL_EVENTHOOK) {
+                            if (!stmDevice->HandleEventHook(requestAddr, outPtr, outLen, outBuf)) {
+                                return false;
+                            }
+                            req->ret = 0;
+                            return true;
+                        }
+                        if (ioctlCode == DeviceStm::IOCTL_RELEASE_EH) {
+                            uint32_t releasedReq = stmDevice->ReleaseEventHook(mem1, m1Sz, mem2, m2Sz);
+                            if (releasedReq != 0 && outExtraCompleted) outExtraCompleted->push_back(releasedReq);
+                            if (outBuf && outLen > 0) std::memset(outBuf, 0, outLen);
+                            req->ret = 0;
+                            return true;
+                        }
+                    }
                     int32_t result = it->second->IOCtl(fd, ioctlCode, inBuf, inLen, outBuf, outLen);
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)result);
                 } else {

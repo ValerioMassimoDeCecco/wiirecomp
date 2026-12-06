@@ -679,8 +679,8 @@ public:
         if (addr == 0xCD8000C8 || addr == 0xCD8000C4 || addr == 0xCD8000C0 ||
             addr == 0xCD0000C8 || addr == 0xCD0000C4 || addr == 0xCD0000C0) return 0x00008000; // VI I2C ready/ACK
         if (addr == 0xCC006800 || (addr & 0xFFFFFF00) == 0xCD006800) return 0x00000000; // EXI channel ready
-        // PI Interrupt Cause / Mask Registers (0xCC003000 / 0xCC003004)
-        if (addr == 0xCC003000) return ComputePiIntSr();
+        // PI Interrupt Cause / Mask Registers (0xCC003000 / 0xCC003004); bit 16 (RSWST) active-low
+        if (addr == 0xCC003000) return ComputePiIntSr() | (ios.IsStmResetHeld() ? 0u : 0x00010000u);
         if (addr == 0xCC003004) return piIntMr;
 
         // Audio Interface Registers (0xCD006C00..0C on Wii)

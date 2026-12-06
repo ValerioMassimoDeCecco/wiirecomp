@@ -248,6 +248,121 @@ int main() {
         }
     }
 
+    // 9. Wiimote Speaker (0x14 enable, 0x19 mute, 0xA20001..07 config, 0x18 ADPCM-B + PCM8 decode).
+    {
+        DeviceUsbBt spkBt;
+        spkBt.aclConnected = true;
+        spkBt.intrDcid = 0x0041;
+        spkBt.intrOpen = true;
+
+        std::vector<int16_t> decoded;
+        uint32_t lastRate = 0;
+        spkBt.onSpeakerSamples = [&](const int16_t* s, size_t n, uint32_t sr) {
+            decoded.assign(s, s + n);
+            lastRate = sr;
+        };
+
+        auto pktEnable = MakeAclHidOut(0x0041, 0xA2, 0x14, { 0x04 });
+        spkBt.HandleAclOut(pktEnable.data(), (uint32_t)pktEnable.size(), pad);
+        // 0xA20001..07: format=0x00 (ADPCM), rate=0x07D0 (6000 Hz LE: D0 07), vol=0x40
+        auto pktCfgAdpcm = MakeAclHidOut(0x0041, 0xA2, 0x16, { 0x04, 0xA2, 0x00, 0x01, 0x07, 0x00, 0x00, 0xD0, 0x07, 0x40, 0x00, 0x00 });
+        spkBt.HandleAclOut(pktCfgAdpcm.data(), (uint32_t)pktCfgAdpcm.size(), pad);
+        CHECK(spkBt.GetSpeakerSampleRate() == 6000u);
+
+        auto pktAdpcm = MakeAclHidOut(0x0041, 0xA2, 0x18, { (uint8_t)(2u << 3), 0x12, 0x9A });
+        spkBt.HandleAclOut(pktAdpcm.data(), (uint32_t)pktAdpcm.size(), pad);
+        CHECK(lastRate == 6000u && decoded.size() == 4u && decoded[0] > 0 && decoded[2] < decoded[1]);
+
+        // Muting drops speaker audio packets silently.
+        auto pktMute = MakeAclHidOut(0x0041, 0xA2, 0x19, { 0x04 });
+        spkBt.HandleAclOut(pktMute.data(), (uint32_t)pktMute.size(), pad);
+        decoded.clear();
+        spkBt.HandleAclOut(pktAdpcm.data(), (uint32_t)pktAdpcm.size(), pad);
+        CHECK(decoded.empty());
+
+        // Signed 8-bit PCM mode (format=0x40, rate=0x0FA0 -> 3000 Hz, vol=0xFF).
+        auto pktUnmute = MakeAclHidOut(0x0041, 0xA2, 0x19, { 0x00 });
+        spkBt.HandleAclOut(pktUnmute.data(), (uint32_t)pktUnmute.size(), pad);
+        auto pktCfgPcm = MakeAclHidOut(0x0041, 0xA2, 0x16, { 0x04, 0xA2, 0x00, 0x01, 0x07, 0x00, 0x40, 0xA0, 0x0F, 0xFF, 0x00, 0x00 });
+        spkBt.HandleAclOut(pktCfgPcm.data(), (uint32_t)pktCfgPcm.size(), pad);
+        auto pktPcm = MakeAclHidOut(0x0041, 0xA2, 0x18, { (uint8_t)(2u << 3), 0x7F, 0x80 });
+        spkBt.HandleAclOut(pktPcm.data(), (uint32_t)pktPcm.size(), pad);
+        CHECK(lastRate == 3000u && decoded.size() == 2u && decoded[0] > 30000 && decoded[1] < -30000);
+    }
+
+    // 10. STM Power/Reset management (/dev/stm/immediate & async /dev/stm/eventhook).
+    {
+        std::vector<uint8_t> mem1(0x10000, 0);
+        auto WriteBE32At = [&](uint32_t addr, uint32_t v) {
+            mem1[addr + 0] = (uint8_t)(v >> 24);
+            mem1[addr + 1] = (uint8_t)(v >> 16);
+            mem1[addr + 2] = (uint8_t)(v >> 8);
+            mem1[addr + 3] = (uint8_t)v;
+        };
+        auto ReadBE32At = [&](uint32_t addr) -> uint32_t {
+            return ((uint32_t)mem1[addr + 0] << 24) | ((uint32_t)mem1[addr + 1] << 16) |
+                   ((uint32_t)mem1[addr + 2] << 8) | mem1[addr + 3];
+        };
+
+        IOSIPCServer ios;
+        auto SubmitIpcOpen = [&](uint32_t reqAddr, const char* devPath) -> int32_t {
+            uint32_t pathAddr = 0x2000u;
+            std::memcpy(&mem1[pathAddr], devPath, std::strlen(devPath) + 1);
+            WriteBE32At(reqAddr + 0, (uint32_t)IOSCommand::Open);
+            WriteBE32At(reqAddr + 12, pathAddr);
+            std::vector<uint32_t> extra;
+            CHECK(ios.ProcessRequest(mem1.data(), mem1.size(), nullptr, 0, reqAddr, &extra));
+            return (int32_t)ReadBE32At(reqAddr + 4);
+        };
+        auto SubmitIoctl = [&](uint32_t reqAddr, int32_t fd, uint32_t code, uint32_t outAddr, uint32_t outLen,
+                               std::vector<uint32_t>& extra) -> bool {
+            WriteBE32At(reqAddr + 0, (uint32_t)IOSCommand::IOCtl);
+            WriteBE32At(reqAddr + 8, (uint32_t)fd);
+            WriteBE32At(reqAddr + 12, code);
+            WriteBE32At(reqAddr + 16, 0u);
+            WriteBE32At(reqAddr + 20, 0u);
+            WriteBE32At(reqAddr + 24, outAddr);
+            WriteBE32At(reqAddr + 28, outLen);
+            return ios.ProcessRequest(mem1.data(), mem1.size(), nullptr, 0, reqAddr, &extra);
+        };
+
+        const int32_t fdImm = SubmitIpcOpen(0x1000u, "/dev/stm/immediate");
+        const int32_t fdEh  = SubmitIpcOpen(0x1040u, "/dev/stm/eventhook");
+        CHECK(fdImm >= 10 && fdEh >= 10);
+
+        std::vector<uint32_t> extra;
+        // EventHook blocks asynchronously when no event is pending.
+        CHECK(!SubmitIoctl(0x1100u, fdEh, DeviceStm::IOCTL_EVENTHOOK, 0x3000u, 32u, extra));
+        CHECK(!ios.IsStmResetHeld());
+        CHECK(ios.TriggerResetEvent(true));
+        CHECK(ios.IsStmResetHeld());
+        std::vector<uint32_t> ready;
+        ios.FlushStm(mem1.data(), mem1.size(), nullptr, 0, ready);
+        CHECK(ready.size() == 1u && ready[0] == 0x1100u);
+        CHECK(ReadBE32At(0x3000u) == WiiStmEvent::RESET && ReadBE32At(0x1104u) == 0u);
+        ios.ReleaseResetButton();
+        CHECK(!ios.IsStmResetHeld());
+
+        // Re-arm and trigger POWER event (0x00000800).
+        CHECK(!SubmitIoctl(0x1100u, fdEh, DeviceStm::IOCTL_EVENTHOOK, 0x3000u, 32u, extra));
+        CHECK(ios.TriggerPowerEvent());
+        ready.clear();
+        ios.FlushStm(mem1.data(), mem1.size(), nullptr, 0, ready);
+        CHECK(ready.size() == 1u && ReadBE32At(0x3000u) == WiiStmEvent::POWER);
+
+        // IOCTL_RELEASE_EH (0x3002) wakes pending EventHook with 0 and Shutdown triggers callback.
+        CHECK(!SubmitIoctl(0x1100u, fdEh, DeviceStm::IOCTL_EVENTHOOK, 0x3000u, 32u, extra));
+        extra.clear();
+        CHECK(SubmitIoctl(0x1200u, fdImm, DeviceStm::IOCTL_RELEASE_EH, 0x3040u, 32u, extra));
+        CHECK(extra.size() == 1u && extra[0] == 0x1100u && ReadBE32At(0x3000u) == 0u);
+
+        bool powerOffCalled = false;
+        ios.GetStm()->onPowerOff = [&]() { powerOffCalled = true; };
+        extra.clear();
+        CHECK(SubmitIoctl(0x1200u, fdImm, DeviceStm::IOCTL_SHUTDOWN, 0x3040u, 32u, extra));
+        CHECK(powerOffCalled && ios.GetStm()->shutdownRequested);
+    }
+
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

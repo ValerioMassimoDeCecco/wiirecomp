@@ -2,9 +2,9 @@
 
 **Analyzed:** 2026-12-06
 
-**Summary:** 60 total, 31 done, 22 wip, 7 todo
+**Summary:** 60 total, 33 done, 21 wip, 6 todo
 
-**Progress:** `[############------------]` 52%
+**Progress:** `[#############-----------]` 55%
 
 ## CPU Broadway (PowerPC 750CL)
 
@@ -44,7 +44,7 @@
 | `done` | `03.022` Decodifica ADPCM | DSP-ADPCM, PCM8 e PCM16 | Decoder handles all three formats and persists predictor state in the PB. Not covered by an automated test. | `include/wii_runtime.hpp (ProcessAxCommandList nextSample: DSP-ADPCM fmt 0, PCM16 fmt 10, PCM8 fmt 25)` |
 | `todo` | `03.023` ARAM | memoria audio e trasferimenti DMA | No ARAM aperture or DMA emulation; AX/AI buffers are read directly from MEM1/MEM2. Add ARAM only if a target game needs it. |  |
 | `done` | `03.024` Streaming AI | uscita audio a 48 kHz | AI DMA streams through XAudio2 at 32 kHz in the current build; the class default is 48 kHz. | `include/audio_xaudio2.hpp (XAudio2Manager::Initialize/StreamSamples, PCM16 stereo)`<br>`include/wii_runtime.hpp (AI DMA callback onAiDma)`<br>`src/runtime/native_main.cpp (g_Audio.Initialize(32000), onAiDma -&gt; StreamSamples)` |
-| `todo` | `03.025` Altoparlante del Wiimote | stream di dati audio verso il controller | Wiimote speaker output report 0x19 is not parsed or streamed. No host audio path to the controller. |  |
+| `done` | `03.025` Altoparlante del Wiimote | stream di dati audio verso il controller | Decodes Wiimote 4-bit Yamaha ADPCM and signed 8-bit PCM streams (up to 48 kHz) into a dedicated XAudio2 source voice. Mute stops host playback cleanly. | `include/ios_ipc.hpp (DeviceUsbBt: 0x14 enable, 0x18 speaker stream, 0x19 mute, 0xA20001..0A config, Yamaha ADPCM-B &amp; signed 8-bit PCM DecodeSpeakerData)`<br>`include/audio_xaudio2.hpp + src/runtime/native_main.cpp (XAudio2Manager::StreamSpeakerSamples wired to onSpeakerSamples)`<br>`tests/test_wiimote_feedback.cpp (speaker enable/mute/config and ADPCM-B + PCM8 decode assertions)` |
 
 ## Librerie di sistema (SDK)
 
@@ -68,7 +68,7 @@
 | `wip` | `05.036` Lettore SD e USB | /dev/sdio, /dev/usb | USB Bluetooth HID for Wiimote/Nunchuk works. SDIO is absent and other USB classes are stubs. | `include/ios_ipc.hpp (DeviceUsbBt at /dev/usb/oh1/57e/305; /dev/usb/oh0\|ven\|hid generic stubs)`<br>`native_runtime.log ([BT-HCI] op=0x0C13, [BT-HID] reports)` |
 | `wip` | `05.037` Impostazioni di sistema | SYSCONF, lingua, regione, Mii | SYSCONF, language, aspect and region data are synthetic but valid. No Mii database or /shared2/menu support. | `include/ios_ipc.hpp (DeviceSysconfFile builds SCv0 with IPL.AR/LNG/PGS/E60/SND and BT pairs; DeviceSettingFile)`<br>`native_runtime.log (/shared2/sys/SYSCONF and setting.txt reads)` |
 | `wip` | `05.038` Rete | socket (SO), NCD, DNS | No SO sockets, NCD, DNS or netconf. Network-dependent games will fail at startup or hang. | `include/ios_ipc.hpp (/dev/net/kd/request and /dev/net/ip/top registered as DeviceGenericStub)`<br>`native_runtime.log (IPC open of /dev/net/kd/request)` |
-| `wip` | `05.039` Gestione energia | reset, spegnimento, pulsante POWER | No reset, shutdown or POWER-button handling; STM ioctls return zeros. Add a POWER button and IOS reset/shutdown path. | `include/ios_ipc.hpp (/dev/stm/immediate and /dev/stm/eventhook generic stubs)` |
+| `done` | `05.039` Gestione energia | reset, spegnimento, pulsante POWER | Delivers POWER (0x00000800) and RESET (0x00020000) events through async /dev/stm/eventhook with immediate shutdown/hot-reset IOCTL support and host window wiring. Standby idle mode exits the host runtime. | `include/ios_ipc.hpp (DeviceStm for /dev/stm/immediate &amp; /dev/stm/eventhook: 0x1000 async hook, 0x2001..2004 reset/shutdown/idle, 0x3002 release, 0x5001 dimming)`<br>`include/wii_runtime.hpp + src/runtime/native_main.cpp (PI RSWST bit 16 on 0xCC003000, WM_CLOSE POWER event + fallback timeout, F9 RESET event)`<br>`tests/test_wiimote_feedback.cpp (async STM eventhook, RESET/POWER delivery, release and shutdown tests)` |
 
 ## Input
 
@@ -117,7 +117,7 @@
 
 | Status | Name | Description | Notes | Evidence |
 | --- | --- | --- | --- | --- |
-| `wip` | `X005` Stack Bluetooth virtuale (HCI/L2CAP/HID) | emulazione del dongle USB Broadcom e del Wiimote/Nunchuk | HCI/L2CAP/HID, Nunchuk, Classic Controller and extension encryption work. MotionPlus and speaker reports are missing. | `include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport/WriteExt6)`<br>`tests/test_wiimote_feedback.cpp (LED, rumble, status and Classic Controller HID report tests)` |
+| `wip` | `X005` Stack Bluetooth virtuale (HCI/L2CAP/HID) | emulazione del dongle USB Broadcom e del Wiimote/Nunchuk | HCI/L2CAP/HID, Nunchuk, Classic Controller, speaker output and extension encryption work. MotionPlus (0xA60000) is missing. | `include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport/WriteExt6/DecodeSpeakerData)`<br>`tests/test_wiimote_feedback.cpp (LED, rumble, status, Classic Controller and Wiimote speaker HID tests)` |
 | `done` | `X009` Backend input host (XInput/tastiera/mouse) | mappatura di gamepad, tastiera e mouse sullo stato Wiimote/Nunchuk | Supports Wiimote, Nunchuk and Classic Controller host bindings on slot 0 (extension configured via config.ini). No GUI remapper or multi-player slots yet. | `include/input_manager.hpp (InputManager::Poll: XInput, keyboard, mouse, dual sticks/triggers)`<br>`include/config_manager.hpp + src/runtime/native_main.cpp (g_Input.Poll -&gt; g_Memory.ios.btPadInput[0] for Nunchuk and Classic Controller)` |
 
 ### Strumenti del progetto
