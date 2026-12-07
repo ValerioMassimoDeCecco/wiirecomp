@@ -87,9 +87,6 @@ public:
     HANDLE fenceEvent = nullptr;
     ID3D12Fence* fence = nullptr;
     UINT64 fenceValue = 0;
-    uint64_t lastXfbSeq = ~0ULL;
-    const uint8_t* lastXfbPtr = nullptr;
-    uint32_t lastXfbW = 0, lastXfbH = 0;
 
     bool CreateXfbPipeline() {
         // 1. Root Signature con 1 SRV (t0), 1 Root Constant (b0, 4 float) e 1 Static Sampler (s0)
@@ -343,6 +340,7 @@ public:
     void RenderFrame(const std::vector<UniversalVertex>& vertices, const uint8_t* xfb = nullptr,
                      uint32_t fbWidth = 640, uint32_t fbHeight = 480, uint64_t xfbSeq = 0) {
         (void)vertices;
+        (void)xfbSeq;
         if (!device || !swapChain || !commandAllocator || !commandList) return;
 
         if (fbWidth < 16 || fbWidth > 720) fbWidth = 640;
@@ -356,11 +354,10 @@ public:
 
         bool xfbUploaded = false;
         if (xfb != nullptr && xfbUpload && xfbTexture) {
-            bool needsUpload = (xfbSeq == 0 || xfbSeq != lastXfbSeq || xfb != lastXfbPtr ||
-                                fbWidth != lastXfbW || fbHeight != lastXfbH);
-            if (!needsUpload) {
-                xfbUploaded = true;
-            } else {
+            // XFB memory can be modified directly by the guest CPU without a VI
+            // register write or GX copy. The sequence only tracks those events,
+            // so it cannot be used to cache the framebuffer contents.
+            {
                 uint8_t* pUpload = nullptr;
                 D3D12_RANGE readRange = { 0, 0 };
                 if (SUCCEEDED(xfbUpload->Map(0, &readRange, reinterpret_cast<void**>(&pUpload)))) {
@@ -438,10 +435,6 @@ public:
                     bCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
                     bCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                     commandList->ResourceBarrier(1, &bCopy);
-                    lastXfbSeq = xfbSeq;
-                    lastXfbPtr = xfb;
-                    lastXfbW = fbWidth;
-                    lastXfbH = fbHeight;
                     xfbUploaded = true;
                 }
             }
