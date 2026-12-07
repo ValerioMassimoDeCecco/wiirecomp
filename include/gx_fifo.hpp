@@ -44,6 +44,19 @@ struct TEVStage {
 
     uint8_t texMap = 0, texCoord = 0, rasChan = 7;
     bool texEnable = false;
+
+    uint8_t indStage = 0, indFmt = 0, indBias = 0, indAlphaSel = 0;
+    uint8_t indMtxSel = 0, indWrapS = 0, indWrapT = 0;
+    bool indAddPrev = false, indUtcLod = false;
+};
+
+struct IndStageCfg {
+    uint8_t texMap = 0, texCoord = 0, scaleS = 0, scaleT = 0;
+};
+
+struct IndMtxCfg {
+    int16_t m[2][3] = {};
+    int32_t scaleExp = 0;
 };
 
 struct GXTextureState {
@@ -84,6 +97,11 @@ public:
 
     TEVStage tevStages[16];
     uint8_t activeTevStages = 1;
+    uint8_t numIndStages = 0;
+    IndStageCfg indStages[4]{};
+    IndMtxCfg indMtx[3]{};
+    uint8_t indMtxScaleBits[3]{};
+    uint8_t indIMask = 0xFF;
     uint8_t numTexGens = 1;
     uint8_t numColorChans = 1;
     uint8_t cullMode = 0; // 0=none, 1=front, 2=back, 3=all
@@ -194,6 +212,11 @@ public:
         tevStages[0].alphaClamp = 1;
         tevStages[0].rasChan = 0;
         activeTevStages = 1;
+        numIndStages = 0;
+        std::memset(indStages, 0, sizeof(indStages));
+        std::memset(indMtx, 0, sizeof(indMtx));
+        std::memset(indMtxScaleBits, 0, sizeof(indMtxScaleBits));
+        indIMask = 0xFF;
         fogA = fogC = 0.0f;
         fogBMag = fogBShft = 0;
         fogProj = false;
@@ -338,6 +361,26 @@ private:
         return p ? BE32(p) : 0;
     }
 
+    static inline int32_t Sign11(uint32_t v) {
+        v &= 0x7FFu;
+        return (v & 0x400u) ? (int32_t)(v | 0xFFFFF800u) : (int32_t)v;
+    }
+    static inline bool StageUsesIndirect(const TEVStage& ts) {
+        return ts.indMtxSel != 0 || ts.indAlphaSel != 0 || ts.indWrapS != 0 || ts.indWrapT != 0 || ts.indAddPrev;
+    }
+    static inline int32_t ShiftScaleS17_7(int64_t val, int32_t sh) {
+        if (sh < 0) {
+            const uint32_t rsh = (uint32_t)(-sh);
+            return (rsh >= 63u) ? (int32_t)(val >> 63) : (int32_t)(val >> rsh);
+        }
+        return (sh < 31) ? (int32_t)((uint64_t)val << (uint32_t)sh) : 0;
+    }
+    static inline int32_t IndWrapCoord(int32_t coord, uint8_t mode) {
+        if (mode == 0) return coord;
+        if (mode < 6) return coord & (int32_t)(0xFFFEu >> mode);
+        return 0;
+    }
+
     enum TevOpTag : uint8_t { TEVOP_ZERO = 0, TEVOP_COPY_D, TEVOP_MUL_BC, TEVOP_LERP, TEVOP_FULL_CLAMP, TEVOP_GENERIC };
     enum TevFastMode : uint8_t {
         TEV_GENERIC = 0, TEV_CONST, TEV_PASS_RAS, TEV_REPLACE_TEX, TEV_TEX_ONLY_COLOR,
@@ -380,6 +423,11 @@ private:
         const CachedTexture* singleTexPtr = nullptr;
         uint32_t singleTexWrapS = 0, singleTexWrapT = 0;
         uint8_t kcsel[16] = {}, kasel[16] = {};
+        bool hasIndirect = false;
+        uint8_t numIndStages = 0, indIMask = 0xFF;
+        IndStageCfg indStages[4]{};
+        IndMtxCfg indMtx[3]{};
+        const CachedTexture* indTex[4] = {};
     };
 
     struct QueuedTri {
@@ -718,8 +766,8 @@ private:
     }
 
     void HandleBPRegister(uint8_t reg, uint32_t val) {
-        if (reg == 0x00 || reg == 0x20 || reg == 0x21 ||
-            (reg >= 0x28 && reg <= 0x2F) || reg == 0x40 || reg == 0x41 ||
+        if (reg == 0x00 || (reg >= 0x06 && reg <= 0x1F) || reg == 0x20 || reg == 0x21 ||
+            (reg >= 0x25 && reg <= 0x2F) || reg == 0x40 || reg == 0x41 ||
             (reg >= 0x64 && reg <= 0xBB) || (reg >= 0xC0 && reg <= 0xFD)) {
             stateDirty = true;
         }
@@ -728,12 +776,46 @@ private:
             numColorChans = (uint8_t)((val >> 4) & 7);
             activeTevStages = (uint8_t)(((val >> 10) & 0xF) + 1);
             cullMode = (uint8_t)((val >> 14) & 3);
+            numIndStages = (uint8_t)((val >> 16) & 7);
+        } else if (reg >= 0x06 && reg <= 0x0E) { // IND_MTXA/B/C slots 0..2
+            const uint8_t d = reg - 0x06;
+            const uint8_t slot = d / 3, col = d % 3;
+            indMtx[slot].m[0][col] = (int16_t)Sign11(val);
+            indMtx[slot].m[1][col] = (int16_t)Sign11(val >> 11);
+            const uint8_t sh = (uint8_t)(col * 2);
+            indMtxScaleBits[slot] = (uint8_t)((indMtxScaleBits[slot] & ~(3u << sh)) | (((val >> 22) & 3u) << sh));
+            indMtx[slot].scaleExp = (int32_t)indMtxScaleBits[slot] - 17;
+        } else if (reg == 0x0F) { // IND_IMASK
+            indIMask = (uint8_t)(val & 0xFF);
+        } else if (reg >= 0x10 && reg <= 0x1F) { // IND_CMD0..15
+            auto& ts = tevStages[reg - 0x10];
+            ts.indStage    = (uint8_t)(val & 3u);
+            ts.indFmt      = (uint8_t)((val >> 2) & 3u);
+            ts.indBias     = (uint8_t)((val >> 4) & 7u);
+            ts.indAlphaSel = (uint8_t)((val >> 7) & 3u);
+            ts.indMtxSel   = (uint8_t)((val >> 9) & 0xFu);
+            ts.indWrapS    = (uint8_t)((val >> 13) & 7u);
+            ts.indWrapT    = (uint8_t)((val >> 16) & 7u);
+            ts.indUtcLod   = ((val >> 19) & 1u) != 0;
+            ts.indAddPrev  = ((val >> 20) & 1u) != 0;
         } else if (reg == 0x20) { // SCISSOR_TL
             scissorY0 = (int32_t)(val & 0xFFF) - 342;
             scissorX0 = (int32_t)((val >> 12) & 0xFFF) - 342;
         } else if (reg == 0x21) { // SCISSOR_BR
             scissorY1 = (int32_t)(val & 0xFFF) - 342;
             scissorX1 = (int32_t)((val >> 12) & 0xFFF) - 342;
+        } else if (reg == 0x25 || reg == 0x26) { // RAS1_SS0/1
+            const uint8_t base = (reg == 0x26) ? 2 : 0;
+            indStages[base + 0].scaleS = (uint8_t)(val & 0xFu);
+            indStages[base + 0].scaleT = (uint8_t)((val >> 4) & 0xFu);
+            indStages[base + 1].scaleS = (uint8_t)((val >> 8) & 0xFu);
+            indStages[base + 1].scaleT = (uint8_t)((val >> 12) & 0xFu);
+        } else if (reg == 0x27) { // RAS1_IREF
+            for (uint8_t i = 0; i < 4; ++i) {
+                const uint32_t s = val >> (i * 6);
+                indStages[i].texMap   = (uint8_t)(s & 7u);
+                indStages[i].texCoord = (uint8_t)((s >> 3) & 7u);
+            }
         } else if (reg >= 0x28 && reg <= 0x2F) { // TEV_ORDER
             uint8_t s0 = (reg - 0x28) * 2;
             uint8_t s1 = s0 + 1;
@@ -848,10 +930,6 @@ private:
         } else if (reg >= 0xE0 && reg <= 0xE7) {
             uint8_t regId = (reg - 0xE0) >> 1;
             bool isKonst = ((val >> 23) & 1) != 0;
-            auto Sign11 = [](uint32_t v) -> int32_t {
-                v &= 0x7FF;
-                return (v & 0x400) ? (int32_t)(v | 0xFFFFF800u) : (int32_t)v;
-            };
             int32_t (*tbl)[4] = isKonst ? tevKonst : tevReg;
             if ((reg & 1) == 0) {
                 tbl[regId][0] = Sign11(val);
@@ -1112,9 +1190,15 @@ private:
         if (L.byteSize == 0) return;
         uint8_t usedTexGenLimit = 0;
         const uint8_t nTev = std::min<uint8_t>(activeTevStages, 16);
+        const uint8_t nInd = std::min<uint8_t>(numIndStages, 4);
         for (uint8_t s = 0; s < nTev; ++s) {
-            if (tevStages[s].texEnable && tevStages[s].texCoord < numTexGens) {
+            if ((tevStages[s].texEnable || (nInd > 0 && StageUsesIndirect(tevStages[s]))) && tevStages[s].texCoord < numTexGens) {
                 usedTexGenLimit = std::max<uint8_t>(usedTexGenLimit, (uint8_t)(tevStages[s].texCoord + 1));
+            }
+        }
+        for (uint8_t b = 0; b < nInd; ++b) {
+            if (indStages[b].texCoord < numTexGens) {
+                usedTexGenLimit = std::max<uint8_t>(usedTexGenLimit, (uint8_t)(indStages[b].texCoord + 1));
             }
         }
         usedTexGenLimit = std::min<uint8_t>(usedTexGenLimit, 8);
@@ -1799,12 +1883,120 @@ private:
         }
     }
 
+    static WII_NOINLINE void EvaluateTEVIndirect(const QueuedState& state, const int32_t ras[4],
+                                                 const float u[8], const float v[8], uint8_t out[4]) {
+        const uint8_t nInd = std::min<uint8_t>(state.numIndStages, 4);
+        uint8_t indRaw[4][3]{}; // [b][0=A(S), 1=B(T), 2=G(U)]
+        for (uint8_t b = 0; b < nInd; ++b) {
+            if (!state.indTex[b]) continue;
+            const auto& cfg = state.indStages[b];
+            const uint8_t tc = cfg.texCoord & 7;
+            const float invSS = kPow2Neg[cfg.scaleS & 0xFu];
+            const float invST = kPow2Neg[cfg.scaleT & 0xFu];
+            const uint32_t c = SampleCachedTextureFast(*state.indTex[b], state.textures[cfg.texMap & 7],
+                                                       u[tc] * invSS, v[tc] * invST);
+            indRaw[b][0] = (uint8_t)((c >> 24) & 0xFFu);
+            indRaw[b][1] = (uint8_t)((c >> 16) & 0xFFu);
+            indRaw[b][2] = (uint8_t)((c >> 8) & 0xFFu);
+        }
+
+        const uint8_t nStages = std::min<uint8_t>(state.activeTevStages, 16);
+        int32_t regs[4][4];
+        if (state.usesRegs123) std::memcpy(regs, state.tevReg, sizeof(regs));
+        else std::memcpy(regs[0], state.tevReg[0], sizeof(regs[0]));
+
+        int32_t prevTcS = 0, prevTcT = 0;
+        int32_t alphaBump = 0;
+        for (uint8_t s = 0; s < nStages; ++s) {
+            const auto& ts = state.tevStages[s];
+            const uint8_t tc = ts.texCoord & 7;
+            const uint32_t texW = state.stageTex[s] ? state.stageTex[s]->width : std::max<uint32_t>(1, state.textures[ts.texMap & 7].width);
+            const uint32_t texH = state.stageTex[s] ? state.stageTex[s]->height : std::max<uint32_t>(1, state.textures[ts.texMap & 7].height);
+            const int32_t baseS = (int32_t)std::clamp<int64_t>(FastFloor64((double)u[tc] * (double)texW * 128.0), INT32_MIN / 4, INT32_MAX / 4);
+            const int32_t baseT = (int32_t)std::clamp<int64_t>(FastFloor64((double)v[tc] * (double)texH * 128.0), INT32_MIN / 4, INT32_MAX / 4);
+
+            int32_t dS = 0, dT = 0;
+            if (ts.indStage < nInd) {
+                const uint8_t* raw = indRaw[ts.indStage];
+                if (ts.indAlphaSel != 0) {
+                    const uint8_t rc = raw[ts.indAlphaSel - 1];
+                    switch (ts.indFmt) {
+                        case 0: alphaBump = rc & 0xF8; break;
+                        case 1: alphaBump = (rc << 5) & 0xE0; break;
+                        case 2: alphaBump = (rc << 4) & 0xF0; break;
+                        default: alphaBump = (rc << 3) & 0xF8; break;
+                    }
+                }
+                if (ts.indMtxSel != 0) {
+                    int32_t indVec[3];
+                    if (ts.indFmt == 0) {
+                        indVec[0] = (int32_t)raw[0] + ((ts.indBias & 1) ? -128 : 0);
+                        indVec[1] = (int32_t)raw[1] + ((ts.indBias & 2) ? -128 : 0);
+                        indVec[2] = (int32_t)raw[2] + ((ts.indBias & 4) ? -128 : 0);
+                    } else {
+                        const uint8_t rsh = (uint8_t)(2 + ts.indFmt);
+                        indVec[0] = (int32_t)(raw[0] >> rsh) + ((ts.indBias & 1) ? 1 : 0);
+                        indVec[1] = (int32_t)(raw[1] >> rsh) + ((ts.indBias & 2) ? 1 : 0);
+                        indVec[2] = (int32_t)(raw[2] >> rsh) + ((ts.indBias & 4) ? 1 : 0);
+                    }
+                    if (ts.indMtxSel >= 1 && ts.indMtxSel <= 3) {
+                        const auto& mtx = state.indMtx[ts.indMtxSel - 1];
+                        const int64_t rS = (int64_t)mtx.m[0][0] * indVec[0] + (int64_t)mtx.m[0][1] * indVec[1] + (int64_t)mtx.m[0][2] * indVec[2];
+                        const int64_t rT = (int64_t)mtx.m[1][0] * indVec[0] + (int64_t)mtx.m[1][1] * indVec[1] + (int64_t)mtx.m[1][2] * indVec[2];
+                        dS = ShiftScaleS17_7(rS, mtx.scaleExp - 3);
+                        dT = ShiftScaleS17_7(rT, mtx.scaleExp - 3);
+                    } else if (ts.indMtxSel >= 5 && ts.indMtxSel <= 7) {
+                        const int32_t sh = state.indMtx[ts.indMtxSel - 5].scaleExp - 8;
+                        dS = ShiftScaleS17_7((int64_t)baseS * indVec[0], sh);
+                        dT = ShiftScaleS17_7((int64_t)baseT * indVec[0], sh);
+                    } else if (ts.indMtxSel >= 9 && ts.indMtxSel <= 11) {
+                        const int32_t sh = state.indMtx[ts.indMtxSel - 9].scaleExp - 8;
+                        dS = ShiftScaleS17_7((int64_t)baseS * indVec[1], sh);
+                        dT = ShiftScaleS17_7((int64_t)baseT * indVec[1], sh);
+                    }
+                }
+            }
+
+            int32_t curS = IndWrapCoord(baseS, ts.indWrapS) + dS;
+            int32_t curT = IndWrapCoord(baseT, ts.indWrapT) + dT;
+            if (ts.indAddPrev) { curS += prevTcS; curT += prevTcT; }
+            prevTcS = curS;
+            prevTcT = curT;
+
+            int32_t stageRasArr[4];
+            const int32_t* stageRas = ras;
+            if (ts.rasChan == 5 || ts.rasChan == 6) {
+                const int32_t ab = (ts.rasChan == 6) ? (alphaBump | (alphaBump >> 5)) : alphaBump;
+                stageRasArr[0] = stageRasArr[1] = stageRasArr[2] = stageRasArr[3] = ab;
+                stageRas = stageRasArr;
+            }
+
+            int32_t nr[4];
+            EvalTevStage(state, regs, stageRas, [&](uint8_t si) -> uint32_t {
+                const CachedTexture* tex = state.stageTex[si];
+                if (!tex) return 0xFFFFFFFFu;
+                const auto& txs = state.textures[state.tevStages[si].texMap & 7];
+                const int32_t tx = WrapCoordFast(curS >> 7, (int32_t)tex->width, txs.wrapS);
+                const int32_t ty = WrapCoordFast(curT >> 7, (int32_t)tex->height, txs.wrapT);
+                return tex->rgba[(size_t)ty * tex->width + (size_t)tx];
+            }, s, nr);
+            const uint8_t cD = state.usesRegs123 ? (ts.colorRegId & 3) : 0;
+            const uint8_t aD = state.usesRegs123 ? (ts.alphaRegId & 3) : 0;
+            regs[cD][0] = nr[0]; regs[cD][1] = nr[1]; regs[cD][2] = nr[2]; regs[aD][3] = nr[3];
+        }
+        for (int k = 0; k < 4; ++k) out[k] = (uint8_t)std::clamp(regs[0][k], 0, 255);
+    }
+
     static void EvaluateTEV(const QueuedState& state, const int32_t ras[4], const float u[8], const float v[8],
                             uint8_t out[4]) {
-        EvaluateTEVImpl(state, ras, [&](uint8_t s) -> uint32_t {
-            const uint8_t tc = state.tevStages[s].texCoord & 7;
-            return SampleCachedTextureFast(*state.stageTex[s], state.textures[state.tevStages[s].texMap & 7], u[tc], v[tc]);
-        }, out);
+        if (!state.hasIndirect) {
+            EvaluateTEVImpl(state, ras, [&](uint8_t s) -> uint32_t {
+                const uint8_t tc = state.tevStages[s].texCoord & 7;
+                return SampleCachedTextureFast(*state.stageTex[s], state.textures[state.tevStages[s].texMap & 7], u[tc], v[tc]);
+            }, out);
+            return;
+        }
+        EvaluateTEVIndirect(state, ras, u, v, out);
     }
 
     static inline bool TestAlpha(uint8_t a, uint8_t ref, uint8_t comp) {
@@ -2064,6 +2256,7 @@ private:
         st.tevFastMode = TEV_GENERIC; st.tevFastAlphaMode = ALPHA_TEX;
         st.tevFastTexS0 = 0; st.tevFastTexS1 = 1; st.tevFastFlags = 0; st.tevFastSub = 0;
         std::memset(st.tevFastC0, 0, 4); std::memset(st.tevFastC1, 0, 4); std::memset(st.tevFastC2, 0, 4);
+        if (st.hasIndirect) return;
         if (nStages == 0) { for (int k = 0; k < 4; ++k) st.tevFastC0[k] = (uint8_t)std::clamp(st.tevReg[0][k], 0, 255); st.tevFastMode = TEV_CONST; return; }
         if (!st.hasAnyTex && !st.needRas) { const int32_t zr[4] = {}; EvaluateTEVGeneric(st, zr, [](uint8_t) -> uint32_t { return 0xFFFFFFFFu; }, st.tevFastC0); st.tevFastMode = TEV_CONST; return; }
         if (!st.identitySwaps) return;
@@ -2231,7 +2424,8 @@ private:
         return TEVOP_FULL_CLAMP;
     }
 
-    WII_NOINLINE void BuildQueuedState(QueuedState& st, const CachedTexture* const* preTex = nullptr) {
+    WII_NOINLINE void BuildQueuedState(QueuedState& st, const CachedTexture* const* preTex = nullptr,
+                                       const CachedTexture* const* preIndTex = nullptr) {
         st.scissorX0 = scissorX0; st.scissorY0 = scissorY0; st.scissorX1 = scissorX1; st.scissorY1 = scissorY1;
         st.activeTevStages = activeTevStages; st.numTexGens = numTexGens;
         st.zEnable = zEnable; st.zUpdate = zUpdate; st.zFunc = zFunc;
@@ -2272,8 +2466,23 @@ private:
         std::memcpy(st.tevStages, tevStages, sizeof(tevStages)); std::memcpy(st.tevReg, tevReg, sizeof(tevReg));
         std::memcpy(st.tevKonst, tevKonst, sizeof(tevKonst)); std::memcpy(st.kSelRaw, kSelRaw, sizeof(kSelRaw));
         std::memcpy(st.swapTable, swapTable, sizeof(swapTable)); std::memcpy(st.textures, textures, sizeof(textures));
+        st.numIndStages = std::min<uint8_t>(numIndStages, 4);
+        st.indIMask = indIMask;
+        std::memcpy(st.indStages, indStages, sizeof(indStages));
+        std::memcpy(st.indMtx, indMtx, sizeof(indMtx));
 
         const uint8_t nStages = std::min<uint8_t>(activeTevStages, 16);
+        st.hasIndirect = false;
+        uint8_t indUsedMask = 0;
+        if (st.numIndStages > 0) {
+            for (uint8_t s = 0; s < nStages; ++s) {
+                const auto& ts = tevStages[s];
+                if (StageUsesIndirect(ts) || ts.rasChan == 5 || ts.rasChan == 6) st.hasIndirect = true;
+                if (ts.indStage < st.numIndStages && (ts.indMtxSel != 0 || ts.indAlphaSel != 0)) {
+                    indUsedMask |= (uint8_t)(1u << ts.indStage);
+                }
+            }
+        }
         auto IsIdSwap = [&](uint8_t i) { const uint8_t* w = swapTable[i & 3]; return w[0] == 0 && w[1] == 1 && w[2] == 2 && w[3] == 3; };
         st.identitySwaps = true;
         for (uint8_t s = 0; s < nStages; ++s) {
@@ -2329,9 +2538,19 @@ private:
                 const auto& tx = textures[ts.texMap & 7];
                 if (!st.singleTexPtr) { st.singleTexPtr = st.stageTex[s]; st.singleTexCoord = tc; st.singleTexWrapS = tx.wrapS; st.singleTexWrapT = tx.wrapT; }
                 else if (st.singleTexPtr != st.stageTex[s] || st.singleTexCoord != tc || st.singleTexWrapS != tx.wrapS || st.singleTexWrapT != tx.wrapT) singleTexOk = false;
+            } else if (st.hasIndirect && (ts.texEnable || StageUsesIndirect(ts))) {
+                st.usedTcMask |= (uint8_t)(1u << (ts.texCoord & 7));
             }
         }
-        if (!singleTexOk || !st.hasAnyTex) st.singleTexPtr = nullptr;
+        for (uint8_t b = 0; b < 4; ++b) {
+            const bool needB = (b < st.numIndStages) && (indUsedMask & (1u << b)) && (indIMask & (1u << indStages[b].texMap));
+            st.indTex[b] = needB ? (preIndTex ? preIndTex[b] : &GetDecodedTexture(indStages[b].texMap)) : nullptr;
+            if (needB) {
+                st.usedTcMask |= (uint8_t)(1u << (indStages[b].texCoord & 7));
+                st.hasAnyTex = true;
+            }
+        }
+        if (!singleTexOk || !st.hasAnyTex || st.hasIndirect) st.singleTexPtr = nullptr;
         ClassifyTevFastMode(st, nStages);
         if (pendingStates.size() <= 4096) {
             static std::atomic<uint32_t> s_peLogCnt{0}, s_tevLogCnt{0};
@@ -2453,12 +2672,24 @@ private:
 
         if (stateDirty || pendingStates.empty()) {
             const CachedTexture* preTex[16] = {};
+            const CachedTexture* preIndTex[4] = {};
             const uint8_t nS = std::min<uint8_t>(activeTevStages, 16);
+            const uint8_t nInd = std::min<uint8_t>(numIndStages, 4);
+            uint8_t indUsedMask = 0;
             for (uint8_t s = 0; s < nS; ++s) {
                 if (tevStages[s].texEnable) preTex[s] = &GetDecodedTexture(tevStages[s].texMap);
+                if (nInd > 0 && tevStages[s].indStage < nInd &&
+                    (tevStages[s].indMtxSel != 0 || tevStages[s].indAlphaSel != 0)) {
+                    indUsedMask |= (uint8_t)(1u << tevStages[s].indStage);
+                }
+            }
+            for (uint8_t b = 0; b < nInd; ++b) {
+                if ((indUsedMask & (1u << b)) && (indIMask & (1u << indStages[b].texMap))) {
+                    preIndTex[b] = &GetDecodedTexture(indStages[b].texMap);
+                }
             }
             pendingStates.emplace_back();
-            BuildQueuedState(pendingStates.back(), preTex);
+            BuildQueuedState(pendingStates.back(), preTex, preIndTex);
             stateDirty = false;
         }
 
@@ -2695,7 +2926,7 @@ private:
                     affDu[t] = db0 * (v0.u[t] - v2.u[t]) + db1 * (v1.u[t] - v2.u[t]);
                     affDv[t] = db0 * (v0.v[t] - v2.v[t]) + db1 * (v1.v[t] - v2.v[t]);
                 }
-                canAffMultiFp = (st.texStageCount > 0);
+                canAffMultiFp = !st.hasIndirect && (st.texStageCount > 0);
                 for (uint8_t k = 0; k < st.texStageCount; ++k) {
                     const uint8_t s = st.texStageIdx[k], tc = st.tevStages[s].texCoord & 7;
                     const CachedTexture* tex = st.stageTex[s];
@@ -2709,7 +2940,7 @@ private:
         }
 
         const float minTriIW = (std::min)(v0.invW, (std::min)(v1.invW, v2.invW));
-        const bool perspSpanOk = !tri.affine && (st.hasAnyTex || smoothRas) && (minTriIW > 1e-6f);
+        const bool perspSpanOk = !tri.affine && (st.hasAnyTex || st.hasIndirect || smoothRas) && (minTriIW > 1e-6f);
         float dq = 0.0f, duq[8] = {}, dvq[8] = {}, drq = 0.0f, dgq = 0.0f, dbq = 0.0f, daq = 0.0f;
         if (perspSpanOk) {
             dq = db0 * (v0.invW - v2.invW) + db1 * (v1.invW - v2.invW);
@@ -2751,7 +2982,7 @@ private:
                 }, step0);
             };
 
-            if (!st.hasAnyTex) {
+            if (!st.hasAnyTex && !st.hasIndirect) {
                 RunScanlinePE(sx, ex, idx, z, dz, tri.flatZ, tri.flatZ24, st,
                               [&](uint8_t px[4]) { EvaluateTEVImpl(st, GetRas(), [](uint8_t) -> uint32_t { return 0xFFFFFFFFu; }, px); }, StepRas);
                 return;
@@ -2809,7 +3040,7 @@ private:
 
             float locU[8], locV[8];
             for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { locU[t] = curU[t]; locV[t] = curV[t]; }
-            bool rowFp = preMultiFp || (!tri.affine && st.texStageCount > 0);
+            bool rowFp = !st.hasIndirect && (preMultiFp || (!tri.affine && st.texStageCount > 0));
             int64_t fpU[16], fpV[16], mFpDu[16], mFpDv[16];
             if (rowFp) {
                 for (uint8_t k = 0; k < st.texStageCount; ++k) {
@@ -2884,7 +3115,7 @@ private:
                 EmitLinearSpan(sx0, sx1, idx0, zStart, u0, v0c, affDu0, affDv0, canAffFixedTex, affFpDu, affFpDv,
                                curU, curV, affDu, affDv, canAffMultiFp, affStFpDu, affStFpDv,
                                fpR, fpG, fpB, fpA, affFpDr, affFpDg, affFpDb, affFpDa);
-            } else if (!st.hasAnyTex && !smoothRas) {
+            } else if (!st.hasAnyTex && !st.hasIndirect && !smoothRas) {
                 RunScanlinePE(sx0, sx1, idx0, zStart, dz, tri.flatZ, tri.flatZ24, st,
                               [&](uint8_t px[4]) { EvaluateTEVImpl(st, flatRas, [](uint8_t) -> uint32_t { return 0xFFFFFFFFu; }, px); }, []() {});
             } else if (perspSpanOk) {

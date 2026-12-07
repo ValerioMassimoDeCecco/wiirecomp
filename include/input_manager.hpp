@@ -118,96 +118,88 @@ public:
         }
     }
 
-    // Aggiorna lo stato combinando Controller Xbox (XInput), Tastiera e Mouse di Windows
+    static void ResetSlotInputs(VirtualWiimoteState& s) {
+        s.btnA = s.btnB = s.btn1 = s.btn2 = false;
+        s.btnPlus = s.btnMinus = s.btnHome = false;
+        s.dpadUp = s.dpadDown = s.dpadLeft = s.dpadRight = false;
+        s.nunchukStickX = s.nunchukStickY = 0.0f;
+        s.btnC = s.btnZ = false;
+        s.rightStickX = s.rightStickY = 0.0f;
+        s.triggerL = s.triggerR = 0.0f;
+        s.ccBtnB = s.btnX = s.btnY = s.btnL = s.btnR = s.btnZL = s.btnZR = false;
+    }
+
+    static float NormThumb(SHORT v) {
+        return (v >= 0) ? (v / 32767.0f) : (v / 32768.0f);
+    }
+
+    // Aggiorna lo stato combinando Controller Xbox (XInput 0..3), Tastiera e Mouse di Windows (slot 0)
     void Poll(HWND hwnd) {
-        auto& st = controllerState[0];
-        st.btnA = false;
-        st.btnB = false;
-        st.btn1 = false;
-        st.btn2 = false;
-        st.btnPlus = false;
-        st.btnMinus = false;
-        st.btnHome = false;
-        st.dpadUp = false;
-        st.dpadDown = false;
-        st.dpadLeft = false;
-        st.dpadRight = false;
-        st.nunchukStickX = 0.0f;
-        st.nunchukStickY = 0.0f;
-        st.btnC = false;
-        st.btnZ = false;
-        st.rightStickX = 0.0f;
-        st.rightStickY = 0.0f;
-        st.triggerL = 0.0f;
-        st.triggerR = 0.0f;
-        st.ccBtnB = false;
-        st.btnX = false;
-        st.btnY = false;
-        st.btnL = false;
-        st.btnR = false;
-        st.btnZL = false;
-        st.btnZR = false;
+        // 1. Controller 0..3 via XInput
+        for (uint32_t slot = 0; slot < 4u; ++slot) {
+            auto& s = controllerState[slot];
+            ResetSlotInputs(s);
 
-        // 1. Controller 0 (Giocatore 1) via XInput
-        XINPUT_STATE xstate;
-        ZeroMemory(&xstate, sizeof(XINPUT_STATE));
-
-        if (XInputGetState(0, &xstate) == ERROR_SUCCESS) {
-            const bool reconnected = !xinputConnected[0];
-            xinputChecked[0] = true;
-            xinputConnected[0] = true;
-            if (reconnected && st.rumble && !appliedRumble[0]) {
-                if (WriteXInputRumble(0, true) == ERROR_SUCCESS) {
-                    appliedRumble[0] = true;
+            XINPUT_STATE xstate{};
+            if (XInputGetState((DWORD)slot, &xstate) == ERROR_SUCCESS) {
+                const bool reconnected = !xinputConnected[slot];
+                xinputChecked[slot] = true;
+                xinputConnected[slot] = true;
+                if (reconnected && s.rumble && !appliedRumble[slot]) {
+                    if (WriteXInputRumble(slot, true) == ERROR_SUCCESS) {
+                        appliedRumble[slot] = true;
+                    }
                 }
+                const WORD buttons = xstate.Gamepad.wButtons;
+
+                s.btnA      = (buttons & XINPUT_GAMEPAD_A) != 0;
+                s.ccBtnB    = (buttons & XINPUT_GAMEPAD_B) != 0; // Stays strictly B (not RB/RT)
+                s.btnB      = s.ccBtnB || (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0 || (xstate.Gamepad.bRightTrigger > 30);
+                s.btn1      = (buttons & XINPUT_GAMEPAD_X) != 0;
+                s.btn2      = (buttons & XINPUT_GAMEPAD_Y) != 0;
+                s.btnX      = s.btn1;
+                s.btnY      = s.btn2;
+                s.btnPlus   = (buttons & XINPUT_GAMEPAD_START) != 0;
+                s.btnMinus  = (buttons & XINPUT_GAMEPAD_BACK) != 0;
+                s.btnHome   = ((buttons & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) == (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER));
+
+                s.dpadUp    = (buttons & XINPUT_GAMEPAD_DPAD_UP) != 0;
+                s.dpadDown  = (buttons & XINPUT_GAMEPAD_DPAD_DOWN) != 0;
+                s.dpadLeft  = (buttons & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
+                s.dpadRight = (buttons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0;
+
+                // Stick sinistro -> Nunchuk / Classic / GC Stick (deadzone 12%)
+                const float lx = NormThumb(xstate.Gamepad.sThumbLX);
+                const float ly = NormThumb(xstate.Gamepad.sThumbLY);
+                if (fabs(lx) > 0.12f) s.nunchukStickX = lx;
+                if (fabs(ly) > 0.12f) s.nunchukStickY = ly;
+
+                s.btnC     = (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+                s.btnZ     = (xstate.Gamepad.bLeftTrigger > 30);
+                s.triggerL = xstate.Gamepad.bLeftTrigger / 255.0f;
+                s.triggerR = xstate.Gamepad.bRightTrigger / 255.0f;
+                s.btnL     = (xstate.Gamepad.bLeftTrigger > 128);
+                s.btnR     = (xstate.Gamepad.bRightTrigger > 128);
+                s.btnZL    = (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+                s.btnZR    = (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
+
+                // Stick destro -> Classic / GC C-Stick (deadzone 15%) e IR opzionale su slot 0
+                const float rx = NormThumb(xstate.Gamepad.sThumbRX);
+                const float ry = NormThumb(xstate.Gamepad.sThumbRY);
+                if (fabs(rx) > 0.15f) s.rightStickX = rx;
+                if (fabs(ry) > 0.15f) s.rightStickY = ry;
+                if (slot == 0u && (fabs(rx) > 0.2f || fabs(ry) > 0.2f)) {
+                    s.irX += rx * 0.02f;
+                    s.irY -= ry * 0.02f;
+                }
+            } else {
+                xinputChecked[slot] = true;
+                xinputConnected[slot] = false;
+                appliedRumble[slot] = false;
             }
-            WORD buttons = xstate.Gamepad.wButtons;
-
-            st.btnA      = (buttons & XINPUT_GAMEPAD_A) != 0;
-            st.ccBtnB    = (buttons & XINPUT_GAMEPAD_B) != 0;
-            st.btnB      = st.ccBtnB || (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0 || (xstate.Gamepad.bRightTrigger > 30);
-            st.btn1      = (buttons & XINPUT_GAMEPAD_X) != 0;
-            st.btn2      = (buttons & XINPUT_GAMEPAD_Y) != 0;
-            st.btnX      = st.btn1;
-            st.btnY      = st.btn2;
-            st.btnPlus   = (buttons & XINPUT_GAMEPAD_START) != 0;
-            st.btnMinus  = (buttons & XINPUT_GAMEPAD_BACK) != 0;
-            st.btnHome   = ((buttons & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER)) == (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER));
-
-            st.dpadUp    = (buttons & XINPUT_GAMEPAD_DPAD_UP) != 0;
-            st.dpadDown  = (buttons & XINPUT_GAMEPAD_DPAD_DOWN) != 0;
-            st.dpadLeft  = (buttons & XINPUT_GAMEPAD_DPAD_LEFT) != 0;
-            st.dpadRight = (buttons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0;
-
-            // Stick sinistro -> Nunchuk / Classic Left Stick (con deadzone 12%)
-            float lx = (xstate.Gamepad.sThumbLX >= 0) ? (xstate.Gamepad.sThumbLX / 32767.0f) : (xstate.Gamepad.sThumbLX / 32768.0f);
-            float ly = (xstate.Gamepad.sThumbLY >= 0) ? (xstate.Gamepad.sThumbLY / 32767.0f) : (xstate.Gamepad.sThumbLY / 32768.0f);
-            if (fabs(lx) > 0.12f) st.nunchukStickX = lx;
-            if (fabs(ly) > 0.12f) st.nunchukStickY = ly;
-
-            st.btnC     = (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
-            st.btnZ     = (xstate.Gamepad.bLeftTrigger > 30);
-            st.triggerL = xstate.Gamepad.bLeftTrigger / 255.0f;
-            st.triggerR = xstate.Gamepad.bRightTrigger / 255.0f;
-            st.btnL     = (xstate.Gamepad.bLeftTrigger > 128);
-            st.btnR     = (xstate.Gamepad.bRightTrigger > 128);
-            st.btnZL    = (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
-            st.btnZR    = (buttons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
-
-            // Stick destro -> Classic Right Stick (deadzone 15%) e puntatore IR opzionale
-            float rx = (xstate.Gamepad.sThumbRX >= 0) ? (xstate.Gamepad.sThumbRX / 32767.0f) : (xstate.Gamepad.sThumbRX / 32768.0f);
-            float ry = (xstate.Gamepad.sThumbRY >= 0) ? (xstate.Gamepad.sThumbRY / 32767.0f) : (xstate.Gamepad.sThumbRY / 32768.0f);
-            if (fabs(rx) > 0.15f) st.rightStickX = rx;
-            if (fabs(ry) > 0.15f) st.rightStickY = ry;
-            if (fabs(rx) > 0.2f || fabs(ry) > 0.2f) {
-                st.irX += rx * 0.02f;
-                st.irY -= ry * 0.02f;
-            }
-        } else {
-            xinputChecked[0] = true;
-            xinputConnected[0] = false;
-            appliedRumble[0] = false;
         }
+
+        auto& st = controllerState[0];
 
         // 2. Tastiera (quando la finestra ha il focus o tramite messaggi finestra)
         const bool hasFocus = (hwnd == nullptr) || (GetForegroundWindow() == hwnd);

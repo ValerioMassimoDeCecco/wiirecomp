@@ -367,16 +367,52 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             if (st.dpadRight) cc |= WiiPort::WiiClassicBtn::RIGHT;
             dst.ccButtons = cc;
         }
-        if (auto bt = g_Memory.ios.GetUsbBt()) {
-            const uint8_t leds = bt->playerLeds.load(std::memory_order_relaxed);
-            const bool rumble = bt->rumbleActive.load(std::memory_order_relaxed);
-            g_Input.ApplyFeedback(0, rumble, leds);
+        for (uint32_t slot = 0; slot < 4u; ++slot) {
+            const auto& s = g_Input.controllerState[slot];
+            auto& gc = g_Memory.siPadInput[slot];
+            gc.connected = (slot == 0u) ? true : g_Input.xinputConnected[slot];
+            if (!gc.connected) {
+                gc.buttons = 0;
+                gc.stickX = gc.stickY = gc.substickX = gc.substickY = 128;
+                gc.trigL = gc.trigR = 0;
+                continue;
+            }
+            uint16_t gb = 0;
+            if (s.dpadLeft)  gb |= 0x0001u;
+            if (s.dpadRight) gb |= 0x0002u;
+            if (s.dpadDown)  gb |= 0x0004u;
+            if (s.dpadUp)    gb |= 0x0008u;
+            if (s.btnZR)     gb |= 0x0010u; // Z
+            if (s.btnR)      gb |= 0x0020u; // R
+            if (s.btnL)      gb |= 0x0040u; // L
+            if (s.btnA)      gb |= 0x0100u; // A
+            if (s.ccBtnB)    gb |= 0x0200u; // B
+            if (s.btnX)      gb |= 0x0400u; // X
+            if (s.btnY)      gb |= 0x0800u; // Y
+            if (s.btnPlus)   gb |= 0x1000u; // START
+            gc.buttons   = gb;
+            gc.stickX    = (uint8_t)std::clamp<int>(128 + (int)std::lround(s.nunchukStickX * 127.0f), 0, 255);
+            gc.stickY    = (uint8_t)std::clamp<int>(128 + (int)std::lround(s.nunchukStickY * 127.0f), 0, 255);
+            gc.substickX = (uint8_t)std::clamp<int>(128 + (int)std::lround(s.rightStickX * 127.0f), 0, 255);
+            gc.substickY = (uint8_t)std::clamp<int>(128 + (int)std::lround(s.rightStickY * 127.0f), 0, 255);
+            gc.trigL     = (uint8_t)std::clamp<int>((int)std::lround(s.triggerL * 255.0f), 0, 255);
+            gc.trigR     = (uint8_t)std::clamp<int>((int)std::lround(s.triggerR * 255.0f), 0, 255);
+        }
+        {
+            auto bt = g_Memory.ios.GetUsbBt();
+            const uint8_t btLeds = bt ? bt->playerLeds.load(std::memory_order_relaxed) : 0u;
+            const bool btRumble = bt ? bt->rumbleActive.load(std::memory_order_relaxed) : false;
+            for (uint32_t slot = 0; slot < 4u; ++slot) {
+                const bool rumble = g_Memory.siRumble[slot] || (slot == 0u && btRumble);
+                g_Input.ApplyFeedback(slot, rumble, (slot == 0u) ? btLeds : 0u);
+            }
+            const bool titleRumble = g_Memory.siRumble[0] || btRumble;
             static uint8_t s_lastTitleLeds = 0;
             static bool s_lastTitleRumble = false;
-            if (leds != s_lastTitleLeds || rumble != s_lastTitleRumble) {
-                s_lastTitleLeds = leds;
-                s_lastTitleRumble = rumble;
-                const std::wstring title = FormatWiimoteWindowTitle(leds, rumble);
+            if (btLeds != s_lastTitleLeds || titleRumble != s_lastTitleRumble) {
+                s_lastTitleLeds = btLeds;
+                s_lastTitleRumble = titleRumble;
+                const std::wstring title = FormatWiimoteWindowTitle(btLeds, titleRumble);
                 SetWindowTextW(hwnd, title.c_str());
             }
         }

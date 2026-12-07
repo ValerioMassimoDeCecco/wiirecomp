@@ -9,11 +9,16 @@
 #include <string>
 #include <vector>
 
+#include "wii_runtime.hpp"
 #include "ios_ipc.hpp"
 #include "input_manager.hpp"
 #include "config_manager.hpp"
 
-namespace WiiPort { GameConfig g_Config; }
+namespace WiiPort {
+GameConfig g_Config;
+NativeWiiRuntime g_Memory;
+PPCContext g_GameContext;
+}
 
 using namespace WiiPort;
 
@@ -361,6 +366,119 @@ int main() {
         extra.clear();
         CHECK(SubmitIoctl(0x1200u, fdImm, DeviceStm::IOCTL_SHUTDOWN, 0x3040u, 32u, extra));
         CHECK(powerOffCalled && ios.GetStm()->shutdownRequested);
+    }
+
+    // 11. GameCube Controller / Serial Interface SI (0xCC006400 / 0xCD006400).
+    {
+        g_Memory.Reset();
+        CHECK(g_Memory.siPadInput[0].connected == true);
+        CHECK(!g_Memory.siPadInput[1].connected && !g_Memory.siPadInput[2].connected && !g_Memory.siPadInput[3].connected);
+        // Old colliding 0xCD0064xx DI/HW stubs must not shadow SI registers.
+        CHECK(g_Memory.Read32(0xCD006404u) == 0u && g_Memory.Read32(0xCD00640Cu) == 0u);
+
+        // 0x00 GetType -> 0x09000000 via both 0xCC0064xx and 0xCD0064xx, plus 1/2/4-byte BE siBuf R/W.
+        g_Memory.Write8(0xCC006483u, 0xAAu);
+        g_Memory.Write8(0xCC006480u, 0x00u);
+        g_Memory.Write32(0xCC006434u, 0x40000000u | (1u << 16) | (3u << 8) | 0x01u); // TCINTMSK | out=1 | in=3 | TSTART
+        CHECK(g_Memory.Read32(0xCC006480u) == 0x09000000u);
+        CHECK(g_Memory.Read32(0xCD006480u) == 0x09000000u);
+        CHECK(g_Memory.Read16(0xCC006480u) == 0x0900u);
+        CHECK(g_Memory.Read8(0xCC006480u) == 0x09u);
+        const uint32_t csrAfterGet = g_Memory.Read32(0xCD006434u);
+        CHECK((csrAfterGet & 0x80000000u) != 0u); // TCINT set
+        CHECK((csrAfterGet & 0x20000000u) == 0u); // COMERR clear
+        CHECK((csrAfterGet & 0x00000001u) == 0u); // TSTART cleared
+        CHECK((g_Memory.ComputePiIntSr() & 0x00000008u) != 0u);
+        g_Memory.Write32(0xCD006434u, 0x80000000u); // W1C TCINT
+        CHECK((g_Memory.Read32(0xCC006434u) & 0x80000000u) == 0u);
+        CHECK((g_Memory.ComputePiIntSr() & 0x00000008u) == 0u);
+
+        // 0x40 Poll: buttons, sticks, triggers, USE_ORIGIN (0x00800000), ERRSTAT==0, siRumble from cmd[2].
+        g_Memory.siPadInput[0].buttons = 0x1000u | 0x0100u | 0x0010u | 0x0001u; // START | A | Z | LEFT
+        g_Memory.siPadInput[0].stickX = 200;
+        g_Memory.siPadInput[0].stickY = 40;
+        g_Memory.siPadInput[0].substickX = 160;
+        g_Memory.siPadInput[0].substickY = 90;
+        g_Memory.siPadInput[0].trigL = 210;
+        g_Memory.siPadInput[0].trigR = 55;
+        g_Memory.Write16(0xCC006480u, 0x4003u);
+        g_Memory.Write8(0xCC006482u, 0x01u); // rumble ON
+        g_Memory.Write32(0xCC006434u, 0x80000000u | (3u << 16) | (8u << 8) | 0x01u);
+        CHECK(g_Memory.siRumble[0] == true);
+        const uint32_t inH = g_Memory.Read32(0xCC006404u);
+        const uint32_t inL = g_Memory.Read32(0xCC006408u);
+        CHECK((inH & 0x80000000u) == 0u);          // ERRSTAT == 0
+        CHECK((inH & 0x00800000u) == 0x00800000u); // USE_ORIGIN
+        CHECK(((inH >> 16) & 0x1F7Fu) == g_Memory.siPadInput[0].buttons);
+        CHECK(inH == 0x1191C828u);
+        CHECK(inL == 0xA05AD237u);
+        CHECK(g_Memory.Read32(0xCC006480u) == inH && g_Memory.Read32(0xCC006484u) == inL);
+
+        g_Memory.Write16(0xCC006480u, 0x4003u);
+        g_Memory.Write8(0xCC006482u, 0x02u); // hard stop clears rumble
+        g_Memory.Write32(0xCC006434u, 0x80000000u | (3u << 16) | (8u << 8) | 0x01u);
+        CHECK(g_Memory.siRumble[0] == false);
+
+        // 0x41 Origin and 0x42 Recalibrate -> 10-byte centered status with buf[8]=2, buf[9]=2.
+        g_Memory.Write8(0xCC006480u, 0x41u);
+        g_Memory.Write32(0xCC006434u, 0x80000000u | (1u << 16) | (10u << 8) | 0x01u);
+        CHECK(g_Memory.Read32(0xCC006480u) == 0x00808080u);
+        CHECK(g_Memory.Read32(0xCC006484u) == 0x80800000u);
+        CHECK(g_Memory.Read16(0xCC006488u) == 0x0202u);
+        g_Memory.Write16(0xCC006480u, 0x4200u);
+        g_Memory.Write8(0xCC006482u, 0x00u);
+        g_Memory.Write32(0xCC006434u, 0x80000000u | (3u << 16) | (10u << 8) | 0x01u);
+        CHECK(g_Memory.Read32(0xCC006480u) == 0x00808080u && g_Memory.Read16(0xCC006488u) == 0x0202u);
+
+        // SIPOLL + SISR WR copies siOutBuf[0] rumble & poll data; SICnINBUFL read clears RDST & RDSTINT.
+        g_Memory.Write32(0xCC006434u, 0x88000000u); // W1C TCINT | enable RDSTINTMSK
+        g_Memory.Write32(0xCC006400u, 0x00400301u); // SIC0OUTBUF: poll mode 3, rumble ON
+        g_Memory.Write32(0xCC006430u, 0x00010180u); // SIPOLL: EN0
+        CHECK(g_Memory.Read32(0xCC006430u) == 0x00010180u);
+        g_Memory.Write32(0xCC006438u, 0x80000000u); // SISR WR
+        CHECK(g_Memory.siRumble[0] == true);
+        CHECK((g_Memory.Read32(0xCC006438u) & 0x20000000u) != 0u); // RDST ch0
+        CHECK((g_Memory.Read32(0xCC006434u) & 0x10000000u) != 0u); // RDSTINT
+        CHECK((g_Memory.ComputePiIntSr() & 0x00000008u) != 0u);
+        (void)g_Memory.Read32(0xCC006404u); // Reading SIC0INBUFH must not clear RDST
+        CHECK((g_Memory.Read32(0xCC006438u) & 0x20000000u) != 0u);
+        CHECK(g_Memory.Read32(0xCC006408u) == 0xA05AD237u); // Reading SIC0INBUFL clears RDST & RDSTINT
+        CHECK((g_Memory.Read32(0xCC006438u) & 0x20000000u) == 0u);
+        CHECK((g_Memory.Read32(0xCC006434u) & 0x10000000u) == 0u);
+        CHECK((g_Memory.ComputePiIntSr() & 0x00000008u) == 0u);
+
+        // VI retrace tick in CheckPendingInterrupts pumps SIPOLL enabled channels.
+        g_Memory.disc.isOpen = true;
+        g_GameContext.Reset();
+        g_GameContext.msr = 0x8000u;
+        g_Memory.lastViTbTicks = GetTimeBaseTicks() - 2000000ULL;
+        g_Memory.CheckPendingInterrupts(&g_GameContext);
+        CHECK((g_Memory.Read32(0xCC006438u) & 0x20000000u) != 0u);
+        CHECK((g_Memory.ComputePiIntSr() & 0x00000008u) != 0u);
+        (void)g_Memory.Read32(0xCC006408u);
+        g_Memory.disc.isOpen = false;
+
+        // Disconnected port sets channel NOREP + COMERR, and SISR low-nibble W1C clears NOREP without clearing RDST.
+        g_Memory.Write8(0xCC006480u, 0x00u);
+        g_Memory.Write32(0xCC006434u, 0x80000000u | (1u << 16) | (3u << 8) | (1u << 1) | 0x01u); // ch1 disconnected
+        CHECK((g_Memory.Read32(0xCC006438u) & 0x00080000u) != 0u); // ch1 NOREP
+        CHECK((g_Memory.Read32(0xCC006434u) & 0xA0000000u) == 0xA0000000u); // TCINT | COMERR
+        g_Memory.Write32(0xCC006438u, 0x0F0F0F0Fu);
+        CHECK((g_Memory.Read32(0xCC006438u) & 0x0F0F0F0Fu) == 0u);
+
+        // siBuf tail write/read bounds safety + InputManager multi-slot disconnected clearing.
+        g_Memory.Write32(0xCC0064FEu, 0x12345678u);
+        CHECK(g_Memory.Read16(0xCC0064FEu) == 0x1234u);
+        CHECK(g_Memory.Read32(0xCC0064FEu) == 0x12340000u);
+
+        InputManager multi;
+        multi.controllerState[1].btnA = true;
+        multi.controllerState[1].nunchukStickX = 0.75f;
+        multi.Poll(nullptr);
+        if (!multi.xinputConnected[1]) {
+            CHECK(!multi.controllerState[1].btnA);
+            CHECK(multi.controllerState[1].nunchukStickX == 0.0f);
+        }
     }
 
     if (g_failures != 0) {

@@ -69,6 +69,18 @@ static uint32_t EncodeFogFloat20(float f) {
     std::memcpy(&u, &f, 4);
     return (((u >> 31) & 1u) << 19) | (((u >> 23) & 0xFFu) << 11) | ((u >> 12) & 0x7FFu);
 }
+static void EncodeRGBA8Tile4x4(uint8_t* dst, const uint8_t rgba[16][4]) {
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const int p = y * 4 + x, idx = p * 2;
+            dst[idx + 0] = rgba[p][3];
+            dst[idx + 1] = rgba[p][0];
+            dst[32 + idx + 0] = rgba[p][1];
+            dst[32 + idx + 1] = rgba[p][2];
+        }
+    }
+}
+static uint32_t Pack11(int32_t v) { return (uint32_t)(v & 0x7FF); }
 
 int main() {
     // 1. Test JIT opcodes: fctiwz, cntlzw, mulhw, mulhwu, divw, divwu
@@ -389,6 +401,236 @@ int main() {
     gx->BuildQueuedState(st);
     GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00FFFFFFu);
     CHECK(fogOut[0] == 200u && fogOut[1] == 100u && fogOut[2] == 50u);
+
+    // 10. Test GX Indirect Texturing (02.015): BP decoding, passthrough parity, warp/shift/wrap/addPrev, bsa bump alpha, render
+    gx->ResetState();
+    CHECK(gx->numIndStages == 0 && gx->indIMask == 0xFF);
+    CHECK(gx->indStages[0].texMap == 0 && gx->indMtx[0].scaleExp == 0 && gx->tevStages[0].indMtxSel == 0 && !gx->tevStages[0].indAddPrev);
+
+    gx->HandleBPRegister(0x00, 2u | (1u << 4) | (1u << 10) | (3u << 16));
+    CHECK(gx->numTexGens == 2 && gx->numColorChans == 1 && gx->activeTevStages == 2 && gx->numIndStages == 3);
+    gx->HandleBPRegister(0x06, Pack11(512) | (Pack11(-512) << 11) | (1u << 22));
+    gx->HandleBPRegister(0x07, Pack11(-256) | (Pack11(64) << 11) | (0u << 22));
+    gx->HandleBPRegister(0x08, Pack11(128) | (Pack11(-1) << 11) | (1u << 22));
+    CHECK(gx->indMtx[0].m[0][0] == 512 && gx->indMtx[0].m[0][1] == -256 && gx->indMtx[0].m[0][2] == 128);
+    CHECK(gx->indMtx[0].m[1][0] == -512 && gx->indMtx[0].m[1][1] == 64 && gx->indMtx[0].m[1][2] == -1);
+    CHECK(gx->indMtx[0].scaleExp == 0);
+    gx->HandleBPRegister(0x0C, Pack11(-1024) | (Pack11(0) << 11) | (2u << 22));
+    gx->HandleBPRegister(0x0D, Pack11(1023) | (Pack11(256) << 11) | (2u << 22));
+    gx->HandleBPRegister(0x0E, Pack11(0) | (Pack11(-128) << 11) | (0u << 22));
+    CHECK(gx->indMtx[2].m[0][0] == -1024 && gx->indMtx[2].m[0][1] == 1023 && gx->indMtx[2].m[1][1] == 256 && gx->indMtx[2].m[1][2] == -128);
+    CHECK(gx->indMtx[2].scaleExp == -7);
+    gx->HandleBPRegister(0x0F, 0xA5u);
+    CHECK(gx->indIMask == 0xA5u);
+    gx->HandleBPRegister(0x15, 2u | (3u << 2) | (5u << 4) | (1u << 7) | (7u << 9) | (4u << 13) | (6u << 16) | (1u << 19) | (1u << 20));
+    CHECK(gx->tevStages[5].indStage == 2 && gx->tevStages[5].indFmt == 3 && gx->tevStages[5].indBias == 5);
+    CHECK(gx->tevStages[5].indAlphaSel == 1 && gx->tevStages[5].indMtxSel == 7 && gx->tevStages[5].indWrapS == 4 && gx->tevStages[5].indWrapT == 6);
+    CHECK(gx->tevStages[5].indUtcLod && gx->tevStages[5].indAddPrev);
+    gx->HandleBPRegister(0x25, 1u | (2u << 4) | (3u << 8) | (4u << 12));
+    gx->HandleBPRegister(0x26, 5u | (6u << 4) | (7u << 8) | (8u << 12));
+    CHECK(gx->indStages[0].scaleS == 1 && gx->indStages[0].scaleT == 2 && gx->indStages[1].scaleS == 3 && gx->indStages[1].scaleT == 4);
+    CHECK(gx->indStages[2].scaleS == 5 && gx->indStages[2].scaleT == 6 && gx->indStages[3].scaleS == 7 && gx->indStages[3].scaleT == 8);
+    gx->HandleBPRegister(0x27, (1u | (0u << 3)) | ((2u | (1u << 3)) << 6) | ((5u | (3u << 3)) << 12) | ((7u | (6u << 3)) << 18));
+    CHECK(gx->indStages[0].texMap == 1 && gx->indStages[0].texCoord == 0 && gx->indStages[1].texMap == 2 && gx->indStages[1].texCoord == 1);
+    CHECK(gx->indStages[2].texMap == 5 && gx->indStages[2].texCoord == 3 && gx->indStages[3].texMap == 7 && gx->indStages[3].texCoord == 6);
+
+    gx->ResetState();
+    CHECK(gx->numIndStages == 0 && gx->indIMask == 0xFF && !gx->tevStages[5].indAddPrev && gx->indMtx[2].scaleExp == 0 && gx->indStages[3].texMap == 0);
+
+    // 10b. Zero-offset passthrough parity + numIndStages=0 guard
+    uint8_t colorTex[16][4]{}, indTexNeutral[16][4]{}, indTexWarp[16][4]{};
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const int p = y * 4 + x;
+            colorTex[p][0] = (uint8_t)(20 + x * 50);
+            colorTex[p][1] = (uint8_t)(30 + y * 50);
+            colorTex[p][2] = (uint8_t)(40 + x * 20 + y * 20);
+            colorTex[p][3] = 255u;
+            indTexNeutral[p][0] = 0u; indTexNeutral[p][1] = 128u; indTexNeutral[p][2] = 128u; indTexNeutral[p][3] = 128u;
+            indTexWarp[p][0] = 0u; indTexWarp[p][1] = 128u; indTexWarp[p][2] = 128u; indTexWarp[p][3] = 128u;
+        }
+    }
+    EncodeRGBA8Tile4x4(gm1.data() + 0x3000, colorTex);
+    EncodeRGBA8Tile4x4(gm1.data() + 0x3100, indTexNeutral);
+
+    gx->HandleBPRegister(0x40, (1u << 0) | (7u << 1) | (1u << 4)); // Z ALWAYS + update
+    gx->HandleBPRegister(0x41, (0u << 0) | (1u << 3) | (1u << 4)); // no blend, color+alpha update
+    gx->HandleBPRegister(0xF3, (7u << 16) | (7u << 19));           // Alpha ALWAYS
+    gx->HandleBPRegister(0x00, 2u | (1u << 4) | (0u << 10));       // 2 texGens, 1 TEV stage, 0 indStages
+    gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (7u << 7)); // stage0: tex0, tc0, enable=1, ras=NULL
+    gx->HandleBPRegister(0xC0, (15u << 12) | (15u << 8) | (15u << 4) | 8u | (1u << 19)); // TEXC
+    gx->HandleBPRegister(0xC1, (7u << 13) | (7u << 10) | (7u << 7) | (4u << 4) | (1u << 19)); // TEXA
+    gx->HandleBPRegister(0x80, 0u);                                // tex0 clamp
+    gx->HandleBPRegister(0x88, 3u | (3u << 10) | (6u << 20));      // tex0 4x4 RGBA8
+    gx->HandleBPRegister(0x94, 0x80003000u >> 5);
+    gx->HandleBPRegister(0x81, 0u);                                // tex1 clamp
+    gx->HandleBPRegister(0x89, 3u | (3u << 10) | (6u << 20));      // tex1 4x4 RGBA8
+    gx->HandleBPRegister(0x95, 0x80003100u >> 5);
+
+    const float uTest[8] = {0.3f, 0.05f}, vTest[8] = {0.6f, 0.05f};
+    uint8_t dirOut[4]{}, indZeroOut[4]{};
+    gx->BuildQueuedState(st);
+    CHECK(!st.hasIndirect && st.tevFastMode == GXCommandProcessor::TEV_REPLACE_TEX);
+    GXCommandProcessor::EvaluateTEV(st, ras, uTest, vTest, dirOut);
+    CHECK(std::memcmp(dirOut, colorTex[2 * 4 + 1], 4) == 0);
+
+    // Enable 1 indirect stage with neutral (128, 128) + ITB_ST (-128 bias -> 0 offset)
+    gx->HandleBPRegister(0x00, 2u | (1u << 4) | (0u << 10) | (1u << 16));
+    gx->HandleBPRegister(0x27, 1u | (1u << 3)); // ind0: texMap1, tc1
+    gx->HandleBPRegister(0x25, 0u);
+    gx->HandleBPRegister(0x06, Pack11(512) | (Pack11(0) << 11) | (1u << 22));
+    gx->HandleBPRegister(0x07, Pack11(0) | (Pack11(512) << 11) | (0u << 22));
+    gx->HandleBPRegister(0x08, Pack11(0) | (Pack11(0) << 11) | (1u << 22)); // scaleExp = 0
+    gx->HandleBPRegister(0x10, 0u | (0u << 2) | (3u << 4) | (1u << 9));    // stage0: ind0, ITF_8, ITB_ST, ITM_0
+    gx->BuildQueuedState(st);
+    CHECK(st.hasIndirect && st.tevFastMode == GXCommandProcessor::TEV_GENERIC && st.singleTexPtr == nullptr);
+    GXCommandProcessor::EvaluateTEV(st, ras, uTest, vTest, indZeroOut);
+    CHECK(std::memcmp(indZeroOut, dirOut, 4) == 0);
+
+    // Turning numIndStages=0 in GENMODE must restore fast path even with IND_CMD0 non-zero
+    gx->HandleBPRegister(0x00, 2u | (1u << 4) | (0u << 10) | (0u << 16));
+    gx->BuildQueuedState(st);
+    CHECK(!st.hasIndirect && st.tevFastMode == GXCommandProcessor::TEV_REPLACE_TEX);
+
+    // 10c. Static indirect UV warp/shift (ITF_8, ITM_0, RAS1_SS scale, IND_IMASK, wrap, addPrev, dynamic ITM_S0)
+    indTexWarp[0 * 4 + 0][3] = 192u; indTexWarp[0 * 4 + 0][2] = 192u; // (+64, +64)
+    indTexWarp[1 * 4 + 1][3] = 192u; indTexWarp[1 * 4 + 1][2] = 128u; // (+64, 0)
+    indTexWarp[2 * 4 + 2][3] = 255u; indTexWarp[2 * 4 + 2][2] = 64u;  // (+127, -64)
+    indTexWarp[3 * 4 + 3][3] = 64u;  indTexWarp[3 * 4 + 3][2] = 64u;  // (-64, -64)
+    EncodeRGBA8Tile4x4(gm1.data() + 0x3100, indTexWarp);
+    gx->HandleBPRegister(0x00, 2u | (1u << 4) | (0u << 10) | (1u << 16));
+    // scaleExp = -5 -> sh = -8 -> +64 * 512 >> 8 = +128 in S17.7 = +1 texel
+    // rawScale = -5 + 17 = 12 = 0 | (3 << 2) | (0 << 4) -> sa=0, sb=3, sc=0
+    gx->HandleBPRegister(0x06, Pack11(512) | (Pack11(0) << 11) | (0u << 22));
+    gx->HandleBPRegister(0x07, Pack11(0) | (Pack11(512) << 11) | (3u << 22));
+    gx->HandleBPRegister(0x08, Pack11(0) | (Pack11(0) << 11) | (0u << 22));
+    gx->BuildQueuedState(st);
+    uint8_t warpOut[4]{};
+    const float uBase0[8] = {0.05f, 0.05f}, vBase0[8] = {0.05f, 0.05f};
+    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    CHECK(std::memcmp(warpOut, colorTex[1 * 4 + 1], 4) == 0); // (0,0) + (+1,+1) = (1,1)
+
+    // RAS1_SS scaleS=1, scaleT=1 halves (0.55, 0.55) -> ind(1,1) (+1, 0) instead of ind(2,2)
+    const float uScale[8] = {0.05f, 0.55f}, vScale[8] = {0.05f, 0.55f};
+    gx->HandleBPRegister(0x25, 1u | (1u << 4));
+    gx->BuildQueuedState(st);
+    GXCommandProcessor::EvaluateTEV(st, ras, uScale, vScale, warpOut);
+    CHECK(std::memcmp(warpOut, colorTex[0 * 4 + 1], 4) == 0); // (0,0) + (+1,0) = (1,0)
+    gx->HandleBPRegister(0x25, 0u);
+
+    // IND_IMASK masking out texMap 1 (bit 1 cleared) with bias=0 produces zero warp
+    gx->HandleBPRegister(0x10, 0u | (0u << 2) | (0u << 4) | (1u << 9));
+    gx->HandleBPRegister(0x0F, 0xFDu);
+    gx->BuildQueuedState(st);
+    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    CHECK(std::memcmp(warpOut, colorTex[0 * 4 + 0], 4) == 0);
+    gx->HandleBPRegister(0x0F, 0xFFu);
+
+    // Wrap ITW_0 (6): zeroes base (3,3) -> (0,0) + (+1,+1) = (1,1)
+    gx->HandleBPRegister(0x10, 0u | (0u << 2) | (3u << 4) | (1u << 9) | (6u << 13) | (6u << 16));
+    gx->BuildQueuedState(st);
+    const float uThree[8] = {0.8f, 0.05f}, vThree[8] = {0.8f, 0.05f};
+    GXCommandProcessor::EvaluateTEV(st, ras, uThree, vThree, warpOut);
+    CHECK(std::memcmp(warpOut, colorTex[1 * 4 + 1], 4) == 0);
+
+    // Wrap ITW_16 (5): 4.25 * 4 = 17 texels wraps mod 16 -> 1 texel (with zero offset)
+    gx->HandleBPRegister(0x10, 0u | (0u << 2) | (0u << 4) | (0u << 9) | (5u << 13) | (5u << 16));
+    gx->BuildQueuedState(st);
+    const float uWrap16[8] = {4.25f, 0.0f}, vWrap16[8] = {4.05f, 0.0f};
+    GXCommandProcessor::EvaluateTEV(st, ras, uWrap16, vWrap16, warpOut);
+    CHECK(std::memcmp(warpOut, colorTex[0 * 4 + 1], 4) == 0);
+
+    // Chained addPrev (2 stages): stage0 (0,0) + (+1,+1) = (1,1); stage1 ITW_0 + addPrev + (+1,+1) = (2,2)
+    gx->HandleBPRegister(0x00, 2u | (1u << 4) | (1u << 10) | (1u << 16));
+    gx->HandleBPRegister(0x28, (0u | (0u << 3) | (0u << 6) | (7u << 7)) | ((0u | (0u << 3) | (1u << 6) | (7u << 7)) << 12));
+    gx->HandleBPRegister(0xC2, (15u << 12) | (15u << 8) | (15u << 4) | 8u | (1u << 19));
+    gx->HandleBPRegister(0xC3, (7u << 13) | (7u << 10) | (7u << 7) | (4u << 4) | (1u << 19));
+    gx->HandleBPRegister(0x10, 0u | (0u << 2) | (3u << 4) | (1u << 9));
+    gx->HandleBPRegister(0x11, 0u | (0u << 2) | (3u << 4) | (1u << 9) | (6u << 13) | (6u << 16) | (1u << 20));
+    gx->BuildQueuedState(st);
+    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    CHECK(std::memcmp(warpOut, colorTex[2 * 4 + 2], 4) == 0);
+
+    // Dynamic ITM_S0 (mtxSel=5): u=0.55 (2.2 texels = 281 S17.7), ind=128 (ITF_8, bias=0), scaleExp=0 -> 281 + (281*128>>8) = 421 -> texel 3
+    gx->HandleBPRegister(0x00, 2u | (1u << 4) | (0u << 10) | (1u << 16));
+    gx->HandleBPRegister(0x06, 1u << 22);
+    gx->HandleBPRegister(0x07, 0u);
+    gx->HandleBPRegister(0x08, 1u << 22); // scaleExp = 0
+    gx->HandleBPRegister(0x10, 0u | (0u << 2) | (0u << 4) | (5u << 9)); // ITM_S0
+    gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (7u << 7));
+    gx->BuildQueuedState(st);
+    const float uDyn[8] = {0.55f, 0.55f}, vDyn[8] = {0.55f, 0.55f};
+    GXCommandProcessor::EvaluateTEV(st, ras, uDyn, vDyn, warpOut);
+    CHECK(std::memcmp(warpOut, colorTex[3 * 4 + 3], 4) == 0);
+    // Dynamic ITM_T0 (mtxSel=9): ind(2,2) B=64 -> 281 + (281*64>>8) = 351 -> texel 2
+    gx->HandleBPRegister(0x10, 0u | (0u << 2) | (0u << 4) | (9u << 9));
+    gx->BuildQueuedState(st);
+    GXCommandProcessor::EvaluateTEV(st, ras, uDyn, vDyn, warpOut);
+    CHECK(std::memcmp(warpOut, colorTex[2 * 4 + 2], 4) == 0);
+
+    // 10d. bsa bump alpha modulation (ITF_3, ITF_4, ITF_5, ITBA_S, GX_ALPHA_BUMP & GX_ALPHA_BUMP_N)
+    indTexWarp[0][3] = (1u << 5) | 20u; // 5-bit bump alpha = 20 -> 20 << 3 = 160; norm = 160 | (160 >> 5) = 165
+    EncodeRGBA8Tile4x4(gm1.data() + 0x3100, indTexWarp);
+    gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (5u << 7)); // rasChan = 5 (GX_ALPHA_BUMP)
+    gx->HandleBPRegister(0xC0, (15u << 12) | (8u << 8) | (10u << 4) | 15u | (1u << 19)); // TEXC * RASC
+    gx->HandleBPRegister(0xC1, (7u << 13) | (7u << 10) | (7u << 7) | (5u << 4) | (1u << 19)); // RASA
+    gx->HandleBPRegister(0x10, 0u | (3u << 2) | (0u << 4) | (1u << 7) | (0u << 9)); // ITF_3, ITBA_S, ITM_OFF
+    gx->BuildQueuedState(st);
+    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    CHECK(warpOut[3] == 160u);
+    CHECK(warpOut[0] == (uint8_t)(((colorTex[0][0] * 160 + 128) * 257) >> 16));
+    gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (6u << 7)); // rasChan = 6 (GX_ALPHA_BUMP_N)
+    gx->BuildQueuedState(st);
+    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    CHECK(warpOut[3] == 165u);
+    // Verify ITF_5 (1) and ITF_4 (2) bump alpha extraction: low 3 bits = 4 -> 128; low 4 bits = 4 -> 64
+    gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (5u << 7));
+    gx->HandleBPRegister(0x10, 0u | (1u << 2) | (0u << 4) | (1u << 7) | (0u << 9));
+    gx->BuildQueuedState(st);
+    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    CHECK(warpOut[3] == 128u);
+    gx->HandleBPRegister(0x10, 0u | (2u << 2) | (0u << 4) | (1u << 7) | (0u << 9));
+    gx->BuildQueuedState(st);
+    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    CHECK(warpOut[3] == 64u);
+
+    // 10e. Full QueueTriangle / FlushRasterBatch indirect textured triangle render
+    indTexWarp[0][3] = 192u; indTexWarp[0][2] = 192u; // (+1, +1) texels at ind(0,0)
+    EncodeRGBA8Tile4x4(gm1.data() + 0x3100, indTexWarp);
+    gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (7u << 7));
+    gx->HandleBPRegister(0xC0, (15u << 12) | (15u << 8) | (15u << 4) | 8u | (1u << 19));
+    gx->HandleBPRegister(0xC1, (7u << 13) | (7u << 10) | (7u << 7) | (4u << 4) | (1u << 19));
+    gx->HandleBPRegister(0x06, Pack11(512) | (Pack11(0) << 11) | (0u << 22));
+    gx->HandleBPRegister(0x07, Pack11(0) | (Pack11(512) << 11) | (3u << 22));
+    gx->HandleBPRegister(0x08, Pack11(0) | (Pack11(0) << 11) | (0u << 22)); // scaleExp = -5
+    gx->HandleBPRegister(0x10, 0u | (0u << 2) | (3u << 4) | (1u << 9));    // ITF_8, ITB_ST, ITM_0
+    std::fill(gx->efbColor.begin(), gx->efbColor.end(), 0u);
+    std::fill(gx->efbDepth24.begin(), gx->efbDepth24.end(), 0x00FFFFFFu);
+    RasterVertex irv[4]{};
+    irv[0].sx = 0.0f;  irv[0].sy = 0.0f;  irv[0].sz = 100.0f; irv[0].invW = 1.0f; irv[0].u[0] = 0.3f; irv[0].v[0] = 0.3f; irv[0].u[1] = 0.0f; irv[0].v[1] = 0.0f;
+    irv[1].sx = 12.0f; irv[1].sy = 0.0f;  irv[1].sz = 100.0f; irv[1].invW = 1.0f; irv[1].u[0] = 0.3f; irv[1].v[0] = 0.3f; irv[1].u[1] = 1.0f; irv[1].v[1] = 0.0f;
+    irv[2].sx = 12.0f; irv[2].sy = 12.0f; irv[2].sz = 100.0f; irv[2].invW = 1.0f; irv[2].u[0] = 0.3f; irv[2].v[0] = 0.3f; irv[2].u[1] = 1.0f; irv[2].v[1] = 1.0f;
+    irv[3].sx = 0.0f;  irv[3].sy = 12.0f; irv[3].sz = 100.0f; irv[3].invW = 1.0f; irv[3].u[0] = 0.3f; irv[3].v[0] = 0.3f; irv[3].u[1] = 0.0f; irv[3].v[1] = 1.0f;
+    gx->stateDirty = true;
+    gx->QueueTriangle(irv[0], irv[1], irv[2]);
+    gx->QueueTriangle(irv[0], irv[2], irv[3]);
+    gx->FlushRasterBatch();
+    auto PackRGBA8 = [](const uint8_t c[4]) -> uint32_t {
+        return (uint32_t)c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
+    };
+    CHECK(gx->efbColor[1 * GXCommandProcessor::EFB_MAX_W + 1] == PackRGBA8(colorTex[2 * 4 + 2]));   // base (1,1) + (+1,+1)
+    CHECK(gx->efbColor[10 * GXCommandProcessor::EFB_MAX_W + 10] == PackRGBA8(colorTex[0 * 4 + 0])); // base (1,1) + (-1,-1)
+
+    // Perspective indirect triangle check (verifies perspSpanOk + EmitLinearSpan !rowFp path)
+    std::fill(gx->efbColor.begin(), gx->efbColor.end(), 0u);
+    std::fill(gx->efbDepth24.begin(), gx->efbDepth24.end(), 0x00FFFFFFu);
+    irv[1].invW = 0.5f; irv[2].invW = 0.5f;
+    gx->stateDirty = true;
+    gx->QueueTriangle(irv[0], irv[1], irv[2]);
+    gx->QueueTriangle(irv[0], irv[2], irv[3]);
+    gx->FlushRasterBatch();
+    CHECK(gx->efbColor[1 * GXCommandProcessor::EFB_MAX_W + 1] == PackRGBA8(colorTex[2 * 4 + 2]));
+    CHECK(gx->efbColor[10 * GXCommandProcessor::EFB_MAX_W + 10] == PackRGBA8(colorTex[0 * 4 + 0]));
 
     std::puts("ALL_JIT_AND_GX_FAST_TESTS_PASSED");
     return 0;

@@ -1,6 +1,10 @@
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +31,20 @@ constexpr uint32_t MAGIC_IRQ_RETURN = 0x80002FF0u;
 inline void PPC_SetMSR(PPCContext* ctx, uint32_t newMsr);
 inline void PPC_SystemCall(PPCContext* ctx, uint32_t nextPc);
 inline void PPC_HandleRfi(PPCContext* ctx);
+
+// GameCube Controller / Serial Interface (SI) pad input snapshot.
+// Bitmask matches PAD: 0x1000 START, 0x0800 Y, 0x0400 X, 0x0200 B, 0x0100 A,
+// 0x0040 L, 0x0020 R, 0x0010 Z, 0x0008 UP, 0x0004 DOWN, 0x0002 RIGHT, 0x0001 LEFT.
+struct SiPadInput {
+    uint16_t buttons = 0;
+    uint8_t stickX = 128;
+    uint8_t stickY = 128;
+    uint8_t substickX = 128;
+    uint8_t substickY = 128;
+    uint8_t trigL = 0;
+    uint8_t trigR = 0;
+    bool connected = false;
+};
 
 class NativeWiiRuntime {
 public:
@@ -99,6 +117,16 @@ public:
     uint32_t aiVol = 0;
     uint32_t aiSampleCnt = 0;
     uint32_t aiItTarget = 0;
+    SiPadInput siPadInput[4]{};
+    uint32_t siOutBuf[4]{};
+    uint32_t siInBufH[4]{};
+    uint32_t siInBufL[4]{};
+    uint32_t siPoll = 0;
+    uint32_t siComCsr = 0;
+    uint32_t siSr = 0;
+    uint32_t siExiLk = 0;
+    uint8_t  siBuf[128]{};
+    bool     siRumble[4]{};
     uint32_t mmioStore[0x8000] = {};
     uint32_t wgPiBas = 0;
     uint32_t wgPiTop = 0;
@@ -128,6 +156,9 @@ public:
         if (gx.peStatus & 0x0004u) sr |= 0x00000200u; // PE_TOKEN
         if (gx.peStatus & 0x0008u) sr |= 0x00000400u; // PE_FINISH
         if ((cpSr & 0x0010u) && (cpCr & 0x0020u)) sr |= 0x00000800u; // PI_CP (BPINT)
+        if (((siComCsr & 0xC0000000u) == 0xC0000000u) || ((siComCsr & 0x18000000u) == 0x18000000u)) {
+            sr |= 0x00000008u; // PI_SI (TCINT | RDSTINT masked)
+        }
         if (disc.isOpen && ((dspCsr & 0x0088u) || ((dspCsr & 0x0060u) == 0x0060u))) sr |= 0x00000040u; // PI_DSP (AIDINT/DSPINT/masked ARINT)
         return sr;
     }
@@ -177,13 +208,89 @@ public:
     inline bool ConsumeWokeFromIdle(PPCContext* ctx);
     inline bool ShouldUnwindRfi(PPCContext* ctx);
 
+    void ResetSi() {
+        std::memset(siOutBuf, 0, sizeof(siOutBuf));
+        std::memset(siInBufH, 0, sizeof(siInBufH));
+        std::memset(siInBufL, 0, sizeof(siInBufL));
+        siPoll = 0;
+        siComCsr = 0;
+        siSr = 0;
+        siExiLk = 0;
+        std::memset(siBuf, 0, sizeof(siBuf));
+        std::memset(siRumble, 0, sizeof(siRumble));
+        for (auto& pad : siPadInput) pad = SiPadInput{};
+        siPadInput[0].connected = true;
+    }
+
+    void Reset() {
+        std::memset(mmioStore, 0, sizeof(mmioStore));
+        currentFramebufferAddress = 0;
+        frameReady = false;
+        xfbSeq = 0;
+        xfbWidth = 640;
+        xfbHeight = 480;
+        xfbChangeLogCount = 0;
+        dspCsr = disc.isOpen ? 0x0004u : 0x0020u;
+        dspDmaDone = false;
+        dspMailReady = false;
+        dspOutMails.clear();
+        dspInHi = 0;
+        dspBootExpectVec = false;
+        dspTaskBooted = false;
+        dspIromBootPending = false;
+        dspAxCmdListNext = false;
+        dspInitMailArmed = false;
+        dspInitReadyTb = 0;
+        dspResumeArmed = false;
+        dspResumeReadyTb = 0;
+        aiDmaArmed = false;
+        aiDmaStartTb = 0;
+        aiDmaReadyTb = 0;
+        aiDmaPeriodTb = 182250ULL;
+        ipcPpcMsg = 0;
+        ipcArmMsg = 0;
+        ipcCtrl = disc.isOpen ? 0u : 0x00000036u;
+        ipcProcessedMsg = 0;
+        pendingIpcReplies.clear();
+        delayedIpcReplies.clear();
+        cpSr = 0x000Cu;
+        cpCr = 0x0000u;
+        piCpWrtExact = 0;
+        std::memset(wparBuf, 0, sizeof(wparBuf));
+        wparCount = 0;
+        wgPiBas = 0;
+        wgPiTop = 0;
+        wgIsWparRedirect = false;
+        wgRedirected = false;
+        cpBpArmed = false;
+        cpBpReadyTb = 0;
+        aiCtrl = 0;
+        aiVol = 0;
+        aiSampleCnt = 0;
+        aiItTarget = 0;
+        piIntSr = 0;
+        piIntMr = 0;
+        hwIrqFlag = 0;
+        hwIrqMask = 0;
+        lastViTbTicks = GetTimeBaseTicks();
+        decStartTb = 0;
+        decStartVal = 0xFFFFFFFFu;
+        decArmed = false;
+        pollCounter = 0;
+        activeGuestThread = 0;
+        deliveringIrq = false;
+        fibers.clear();
+        ResetSi();
+        gx.ResetState();
+        jit.Reset();
+    }
+
     NativeWiiRuntime() {
         mem1 = (uint8_t*)malloc(MEM1_SIZE);
         mem2 = (uint8_t*)malloc(MEM2_SIZE);
         dispatchTable = (void(**)(PPCContext*))calloc(MEM1_SIZE / 4, sizeof(void*));
         std::memset(mem1, 0, MEM1_SIZE);
         std::memset(mem2, 0, MEM2_SIZE);
-        std::memset(mmioStore, 0, sizeof(mmioStore));
         gx.BindMemory(mem1, MEM1_SIZE, mem2, MEM2_SIZE, [this](uint32_t xfbAddr, const char* src) {
             this->SetXfbAddress(xfbAddr, src);
         });
@@ -193,6 +300,7 @@ public:
         jit.SetWgPipeHandler(this, [](void* o, uint32_t sz, uint32_t v) {
             static_cast<NativeWiiRuntime*>(o)->HandleWgPipeWrite(sz, v);
         });
+        Reset();
     }
 
     ~NativeWiiRuntime() {
@@ -273,63 +381,7 @@ public:
         Log(buf);
         std::memset(mem1, 0, MEM1_SIZE);
         std::memset(mem2, 0, MEM2_SIZE);
-        std::memset(mmioStore, 0, sizeof(mmioStore));
-        currentFramebufferAddress = 0;
-        frameReady = false;
-        xfbSeq = 0;
-        xfbWidth = 640;
-        xfbHeight = 480;
-        xfbChangeLogCount = 0;
-        dspCsr = disc.isOpen ? 0x0004u : 0x0020u;
-        dspDmaDone = false;
-        dspMailReady = false;
-        dspOutMails.clear();
-        dspInHi = 0;
-        dspBootExpectVec = false;
-        dspTaskBooted = false;
-        dspIromBootPending = false;
-        dspAxCmdListNext = false;
-        dspInitMailArmed = false;
-        dspInitReadyTb = 0;
-        dspResumeArmed = false;
-        dspResumeReadyTb = 0;
-        aiDmaArmed = false;
-        aiDmaStartTb = 0;
-        aiDmaReadyTb = 0;
-        aiDmaPeriodTb = 182250ULL;
-        ipcPpcMsg = 0;
-        ipcArmMsg = 0;
-        ipcCtrl = disc.isOpen ? 0u : 0x00000036u;
-        ipcProcessedMsg = 0;
-        pendingIpcReplies.clear();
-        delayedIpcReplies.clear();
-        cpSr = 0x000Cu;
-        cpCr = 0x0000u;
-        piCpWrtExact = 0;
-        std::memset(wparBuf, 0, sizeof(wparBuf));
-        wparCount = 0;
-        std::memset(mmioStore, 0, sizeof(mmioStore));
-        wgPiBas = 0;
-        wgPiTop = 0;
-        wgIsWparRedirect = false;
-        wgRedirected = false;
-        cpBpArmed = false;
-        cpBpReadyTb = 0;
-        aiCtrl = 0;
-        aiVol = 0;
-        aiSampleCnt = 0;
-        aiItTarget = 0;
-        piIntSr = 0;
-        piIntMr = 0;
-        hwIrqFlag = 0;
-        hwIrqMask = 0;
-        lastViTbTicks = GetTimeBaseTicks();
-        pollCounter = 0;
-        activeGuestThread = 0;
-        deliveringIrq = false;
-        fibers.clear();
-        gx.ResetState();
-        jit.Reset();
+        Reset();
 
         // Zero BSS prima di copiare le sezioni: nei DOL CodeWarrior bss spanna anche .sdata/.sdata2!
         if (dol.bssAddress && dol.bssSize) {
@@ -624,7 +676,200 @@ public:
         Write8Slow(addr, val);
     }
 
-    WII_NOINLINE uint32_t HandleMMIO_Read(uint32_t addr) {
+    inline void UpdateSiRdstInt() {
+        if (siSr & 0x20202020u) siComCsr |= 0x10000000u;
+        else                    siComCsr &= ~0x10000000u;
+    }
+
+    inline void PackSiPadPoll(uint32_t ch, uint8_t out[8]) const {
+        const SiPadInput& pad = siPadInput[ch];
+        out[0] = (uint8_t)((pad.buttons >> 8) & 0x1Fu);
+        out[1] = (uint8_t)((pad.buttons & 0x7Fu) | 0x80u); // USE_ORIGIN bit 0x00800000, ERRSTAT=0
+        out[2] = pad.stickX;
+        out[3] = pad.stickY;
+        out[4] = pad.substickX;
+        out[5] = pad.substickY;
+        out[6] = pad.trigL;
+        out[7] = pad.trigR;
+    }
+
+    inline void PollSiChannel(uint32_t ch) {
+        if (ch >= 4u) return;
+        const uint32_t shift = (3u - ch) * 8u;
+        if (!siPadInput[ch].connected) {
+            siSr &= ~(0x20u << shift);
+            siSr |= (0x08u << shift);
+            siInBufH[ch] = 0x80000000u; // ERRSTAT
+            siInBufL[ch] = 0u;
+            siRumble[ch] = false;
+            return;
+        }
+        const uint32_t cmd = (siOutBuf[ch] >> 16) & 0xFFu;
+        if (cmd == 0x40u || (siOutBuf[ch] >> 16) == 0u) {
+            siRumble[ch] = ((siOutBuf[ch] & 0x03u) == 1u);
+        }
+        uint8_t r[8]{};
+        PackSiPadPoll(ch, r);
+        siInBufH[ch] = ((uint32_t)r[0] << 24) | ((uint32_t)r[1] << 16) |
+                       ((uint32_t)r[2] << 8)  | (uint32_t)r[3];
+        siInBufL[ch] = ((uint32_t)r[4] << 24) | ((uint32_t)r[5] << 16) |
+                       ((uint32_t)r[6] << 8)  | (uint32_t)r[7];
+        siSr &= ~(0x08u << shift);
+        siSr |= (0x20u << shift);
+    }
+
+    inline void PumpSiPoll() {
+        for (uint32_t ch = 0; ch < 4u; ++ch) {
+            if (siPoll & (0x80u >> ch)) {
+                PollSiChannel(ch);
+            }
+        }
+        UpdateSiRdstInt();
+    }
+
+    WII_NOINLINE uint32_t HandleSiRead(uint32_t addr, uint8_t width = 4u) {
+        const uint32_t off = addr & 0xFFu;
+        if (off >= 0x80u) {
+            const uint32_t idx = off - 0x80u;
+            if (width == 1u) return siBuf[idx];
+            if (width == 2u) {
+                const uint32_t b0 = siBuf[idx];
+                const uint32_t b1 = (idx + 1u < 128u) ? siBuf[idx + 1u] : 0u;
+                return (b0 << 8) | b1;
+            }
+            uint32_t v = 0;
+            for (uint32_t i = 0; i < 4u; ++i) {
+                const uint8_t b = (idx + i < 128u) ? siBuf[idx + i] : 0u;
+                v = (v << 8) | b;
+            }
+            return v;
+        }
+        const uint32_t regOff = off & ~3u;
+        uint32_t regVal = 0;
+        if (regOff < 0x30u) {
+            const uint32_t ch = regOff / 12u;
+            const uint32_t sub = regOff % 12u;
+            if (sub == 0u)      regVal = siOutBuf[ch];
+            else if (sub == 4u) regVal = siInBufH[ch];
+            else {
+                regVal = siInBufL[ch];
+                if (width == 4u || (off & 3u) + width >= 4u) {
+                    siSr &= ~(0x20u << ((3u - ch) * 8u));
+                    UpdateSiRdstInt();
+                }
+            }
+        } else if (regOff == 0x30u) {
+            regVal = siPoll;
+        } else if (regOff == 0x34u) {
+            UpdateSiRdstInt();
+            regVal = siComCsr;
+        } else if (regOff == 0x38u) {
+            regVal = siSr;
+        } else if (regOff == 0x3Cu) {
+            regVal = siExiLk;
+        }
+        if (width == 1u) return (regVal >> ((3u - (off & 3u)) * 8u)) & 0xFFu;
+        if (width == 2u) return (regVal >> ((2u - (off & 2u)) * 8u)) & 0xFFFFu;
+        return regVal;
+    }
+
+    WII_NOINLINE void HandleSiWrite(uint32_t addr, uint32_t val, uint8_t width = 4u) {
+        const uint32_t off = addr & 0xFFu;
+        if (off >= 0x80u) {
+            const uint32_t idx = off - 0x80u;
+            if (width == 1u) {
+                siBuf[idx] = (uint8_t)(val & 0xFFu);
+            } else if (width == 2u) {
+                siBuf[idx] = (uint8_t)((val >> 8) & 0xFFu);
+                if (idx + 1u < 128u) siBuf[idx + 1u] = (uint8_t)(val & 0xFFu);
+            } else {
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    if (idx + i < 128u) siBuf[idx + i] = (uint8_t)((val >> (24u - i * 8u)) & 0xFFu);
+                }
+            }
+            return;
+        }
+        uint32_t mask = 0xFFFFFFFFu;
+        uint32_t shifted = val;
+        if (width == 1u) {
+            const uint32_t s = (3u - (off & 3u)) * 8u;
+            mask = 0xFFu << s;
+            shifted = (val & 0xFFu) << s;
+        } else if (width == 2u) {
+            const uint32_t s = (2u - (off & 2u)) * 8u;
+            mask = 0xFFFFu << s;
+            shifted = (val & 0xFFFFu) << s;
+        }
+        const uint32_t regOff = off & ~3u;
+        if (regOff < 0x30u) {
+            if ((regOff % 12u) == 0u) {
+                const uint32_t ch = regOff / 12u;
+                siOutBuf[ch] = (siOutBuf[ch] & ~mask) | shifted;
+            }
+            return;
+        }
+        if (regOff == 0x30u) {
+            siPoll = (siPoll & ~mask) | shifted;
+            return;
+        }
+        if (regOff == 0x3Cu) {
+            siExiLk = (siExiLk & ~mask) | shifted;
+            return;
+        }
+        if (regOff == 0x38u) {
+            siSr &= ~(shifted & 0x0F0F0F0Fu);
+            if (shifted & 0x80000000u) {
+                PumpSiPoll();
+            }
+            return;
+        }
+        if (regOff == 0x34u) {
+            if (shifted & 0x80000000u) siComCsr &= ~0x80000000u; // TCINT W1C
+            const uint32_t wmask = 0x487F7F06u & mask;
+            siComCsr = (siComCsr & ~wmask) | (shifted & wmask);
+            if (shifted & 0x00000001u) {
+                const uint32_t ch = (siComCsr >> 1) & 0x03u;
+                uint32_t outLen = (siComCsr >> 16) & 0x7Fu;
+                uint32_t inLen  = (siComCsr >> 8)  & 0x7Fu;
+                if (outLen == 0u) outLen = 128u;
+                if (inLen == 0u)  inLen  = 128u;
+                siComCsr &= ~0x20000000u; // clear COMERR before transaction
+                if (!siPadInput[ch].connected) {
+                    siSr |= (0x08u << ((3u - ch) * 8u));
+                    siComCsr |= 0x20000000u;
+                    siRumble[ch] = false;
+                } else {
+                    siSr &= ~(0x08u << ((3u - ch) * 8u));
+                    const uint8_t cmd = siBuf[0];
+                    if (cmd == 0x00u || cmd == 0xFFu) {
+                        const uint8_t id[3] = { 0x09u, 0x00u, 0x00u };
+                        std::memcpy(siBuf, id, std::min<uint32_t>(inLen, 3u));
+                        if (inLen >= 3u) siBuf[3] = 0u; // clean 32-bit BE 0x09000000 read
+                    } else if (cmd == 0x40u) {
+                        if (outLen >= 3u) siRumble[ch] = ((siBuf[2] & 0x03u) == 1u);
+                        uint8_t r[8]{};
+                        PackSiPadPoll(ch, r);
+                        std::memcpy(siBuf, r, std::min<uint32_t>(inLen, 8u));
+                        siInBufH[ch] = ((uint32_t)r[0] << 24) | ((uint32_t)r[1] << 16) |
+                                       ((uint32_t)r[2] << 8)  | (uint32_t)r[3];
+                        siInBufL[ch] = ((uint32_t)r[4] << 24) | ((uint32_t)r[5] << 16) |
+                                       ((uint32_t)r[6] << 8)  | (uint32_t)r[7];
+                    } else if (cmd == 0x41u || cmd == 0x42u) {
+                        const uint8_t orig[10] = { 0x00u, 0x80u, 128u, 128u, 128u, 128u, 0u, 0u, 2u, 2u };
+                        std::memcpy(siBuf, orig, std::min<uint32_t>(inLen, 10u));
+                    } else {
+                        siSr |= (0x08u << ((3u - ch) * 8u));
+                        siComCsr |= 0x20000000u;
+                    }
+                }
+                siComCsr |= 0x80000000u;  // TCINT
+                siComCsr &= ~0x00000001u; // clear TSTART
+            }
+            UpdateSiRdstInt();
+        }
+    }
+
+    WII_NOINLINE uint32_t HandleMMIO_Read(uint32_t addr, uint8_t width = 4u) {
         // CP Status / Control / Clear Registers
         if (addr == 0xCC000000) return disc.isOpen ? (uint32_t)cpSr : 0x0000000Cu;
         if (addr == 0xCC000002) return disc.isOpen ? (uint32_t)cpCr : 0x0000000Cu;
@@ -708,12 +953,8 @@ public:
         }
         if (addr == 0xCD000030 || addr == 0xCD800030) return hwIrqFlag;
         if (addr == 0xCD000034 || addr == 0xCD800034) return hwIrqMask;
-        if (addr == 0xCD00000C || addr == 0xCD80000C || (!disc.isOpen && addr == 0xCD006C0C) || addr == 0xCD00640C) return 0x00000036u;
-        if (addr == 0xCD006404) return 0x00000030u; // HW Revision
-        if (addr == 0xCD006434 || addr == 0xCC006434) return mmioStore[(addr & 0xFFFF) >> 1] & ~0x00000001; // DI command not busy (bit 0 = 0)
-        if ((addr & 0xFFFFFF00) == 0xCD006400) {
-            return mmioStore[(addr & 0xFFFF) >> 1] & ~0x00000001;
-        }
+        if (addr == 0xCD00000C || addr == 0xCD80000C || (!disc.isOpen && addr == 0xCD006C0C)) return 0x00000036u;
+        if ((addr & 0xFE00FF00u) == 0xCC006400u) return HandleSiRead(addr, width);
         return mmioStore[(addr & 0xFFFF) >> 1];
     }
 
@@ -1452,9 +1693,9 @@ public:
             return;
         }
 
-        // 4. DI Command Register: azzera immediatamente bit 0 (comando completato subito)
-        if (addr == 0xCD006434 || addr == 0xCC006434) {
-            mmioStore[(addr & 0xFFFF) >> 1] = val & ~0x00000001;
+        // 4. Serial Interface (0xCC006400 / 0xCD006400)
+        if ((addr & 0xFE00FF00u) == 0xCC006400u) {
+            HandleSiWrite(addr, val, width);
             return;
         }
 
@@ -1731,7 +1972,7 @@ public:
 };
 
 inline uint32_t NativeWiiRuntime::Read32Slow(uint32_t addr) {
-    if ((addr & 0xFE000000u) == 0xCC000000u) return HandleMMIO_Read(addr);
+    if ((addr & 0xFE000000u) == 0xCC000000u) return HandleMMIO_Read(addr, 4u);
     uint8_t top = (addr >> 24) & 0xF8;
     if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
         return WII_BYTESWAP32(*reinterpret_cast<uint32_t*>(mem1 + (addr & (MEM1_SIZE - 1))));
@@ -1764,7 +2005,7 @@ inline void NativeWiiRuntime::Write32Slow(uint32_t addr, uint32_t val) {
 }
 
 inline uint16_t NativeWiiRuntime::Read16Slow(uint32_t addr) {
-    if ((addr & 0xFE000000u) == 0xCC000000u) return (uint16_t)HandleMMIO_Read(addr);
+    if ((addr & 0xFE000000u) == 0xCC000000u) return (uint16_t)HandleMMIO_Read(addr, 2u);
     uint8_t top = (addr >> 24) & 0xF8;
     if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
         return WII_BYTESWAP16(*reinterpret_cast<uint16_t*>(mem1 + (addr & (MEM1_SIZE - 1))));
@@ -1796,7 +2037,7 @@ inline void NativeWiiRuntime::Write16Slow(uint32_t addr, uint16_t val) {
 }
 
 inline uint8_t NativeWiiRuntime::Read8Slow(uint32_t addr) {
-    if ((addr & 0xFE000000u) == 0xCC000000u) return (uint8_t)HandleMMIO_Read(addr);
+    if ((addr & 0xFE000000u) == 0xCC000000u) return (uint8_t)HandleMMIO_Read(addr, 1u);
     uint8_t top = (addr >> 24) & 0xF8;
     if (top == 0x00 || top == 0x80 || top == 0xC0 || top == 0xE0) {
         return mem1[addr & (MEM1_SIZE - 1)];
@@ -1898,6 +2139,7 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
         piIntSr |= 0x00000100u; // VI Retrace Interrupt
         mmioStore[0x2030 >> 1] |= 0x8000u; // VI_DI0.INT asserted
         beamPos = 1u;
+        PumpSiPoll();
     }
 
     // Pump /dev/usb/oh1/57e/305 (Wii BT HCI/ACL + periodic Wiimote HID reports) + deferred /dev/di replies
@@ -2027,6 +2269,8 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
         uint16_t beforeCpSr = cpSr;
         uint16_t beforeCpCr = cpCr;
         uint16_t beforeDsp  = dspCsr;
+        uint32_t beforeSiComCsr = siComCsr;
+        uint32_t beforeSiSr     = siSr;
         uint32_t preIrqThread = activeGuestThread;
         if (preIrqThread != 0) SaveFiberFpu(preIrqThread, ctx);
         rfiUnwind = false;
@@ -2043,7 +2287,8 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
 
         uint32_t srAfter = ComputePiIntSr();
         if ((srAfter & piIntMr) == pending && ipcArmMsg == beforeArm && ipcCtrl == beforeCtrl &&
-            gx.peStatus == beforePe && cpSr == beforeCpSr && cpCr == beforeCpCr && dspCsr == beforeDsp) {
+            gx.peStatus == beforePe && cpSr == beforeCpSr && cpCr == beforeCpCr && dspCsr == beforeDsp &&
+            siComCsr == beforeSiComCsr && siSr == beforeSiSr) {
             // Handler non ha azzerato i bit pendenti (es. IRQ mascherata in 0x800000C4): non scartare dspCsr!
             piIntSr &= ~pending;
             break;

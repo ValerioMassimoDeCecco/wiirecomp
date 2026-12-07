@@ -17,13 +17,13 @@
   "project": {
     "name": "AnyWii",
     "target": "native conversion of Wii executables (PowerPC Broadway to x86-64)",
-    "analyzed_at": "2026-12-06"
+    "analyzed_at": "2026-12-07"
   },
   "summary": {
     "total": 60,
-    "done": 33,
+    "done": 35,
     "wip": 21,
-    "todo": 6
+    "todo": 4
   },
   "items": [
     {
@@ -199,9 +199,12 @@
       "category": "GPU Hollywood (GX)",
       "name": "Texturing indiretto",
       "description": "bump e warp tramite stadi indiretti",
-      "status": "todo",
-      "evidence": [],
-      "notes": "No indirect TEV stages, IND_CMD/IND_MTX, bump or warp. Games using indirect texturing will render incorrectly."
+      "status": "done",
+      "evidence": [
+        "include/gx_fifo.hpp (GENMODE numIndStages, IND_MTXA/B/C 0x06-0x0E, IND_IMASK 0x0F, IND_CMD 0x10-0x1F, RAS1_SS 0x25-0x26, RAS1_IREF 0x27, EvaluateTEVIndirect)",
+        "tests/test_jit_gx_runtime.cpp (BP register decode, passthrough parity, static/dynamic matrix warp, wrap, addPrev, bump alpha, affine & perspective quad raster tests)"
+      ],
+      "notes": "4 indirect stages, ITF_8/5/4/3 formats, static/dynamic matrices, wrap modes and bump alpha apply on active draws with zero overhead on non-indirect paths. Mipmap LOD offset (utcLod) is parsed without mip selection."
     },
     {
       "id": "02.016",
@@ -578,9 +581,13 @@
       "category": "Input",
       "name": "Controller GameCube",
       "description": "porte PAD per i giochi retrocompatibili",
-      "status": "todo",
-      "evidence": [],
-      "notes": "No SI/PAD emulation or GameCube controller host mapping. Retrocompatible titles cannot use the PAD ports."
+      "status": "done",
+      "evidence": [
+        "include/wii_runtime.hpp (SiPadInput[4], HandleSiRead/Write across 0xCC/0xCD006400-FF, SIPOLL/SICOMCSR/SISR W1C, SI PI IRQ 0x08)",
+        "include/input_manager.hpp + src/runtime/native_main.cpp (XInput 0-3 + keyboard/mouse -> siPadInput[0..3] & siRumble feedback)",
+        "tests/test_wiimote_feedback.cpp (0x00/0x40/0x41/0x42 Joybus commands, SIPOLL RDST clear, NOREP, PI IRQ and multi-slot InputManager tests)"
+      ],
+      "notes": "Standard GameCube controller commands (GetType 0x09000000, Poll, Origin, Recalibrate), SIPOLL auto-polling, SI IRQ 0x08 and rumble across ports 0-3 work. Specialized peripherals (GBA/DK Bongos/wavebird/keyboard) return NOREP."
     },
     {
       "id": "07.048",
@@ -742,10 +749,10 @@
       "description": "mappatura di gamepad, tastiera e mouse sullo stato Wiimote/Nunchuk",
       "status": "done",
       "evidence": [
-        "include/input_manager.hpp (InputManager::Poll: XInput, keyboard, mouse, dual sticks/triggers)",
-        "include/config_manager.hpp + src/runtime/native_main.cpp (g_Input.Poll -> g_Memory.ios.btPadInput[0] for Nunchuk and Classic Controller)"
+        "include/input_manager.hpp (InputManager::Poll: XInput slots 0-3, keyboard, mouse, dual sticks/triggers)",
+        "include/config_manager.hpp + src/runtime/native_main.cpp (btPadInput[0] for Nunchuk/Classic + siPadInput[0..3] and rumble feedback for GameCube PAD)"
       ],
-      "notes": "Supports Wiimote, Nunchuk and Classic Controller host bindings on slot 0 (extension configured via config.ini). No GUI remapper or multi-player slots yet."
+      "notes": "Supports Wiimote, Nunchuk and Classic Controller on slot 0 plus GameCube controller ports 0-3 via XInput/keyboard/mouse. No GUI remapper yet."
     }
   ]
 }

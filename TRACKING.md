@@ -1,10 +1,10 @@
 # AnyWii Tracking
 
-**Analyzed:** 2026-12-06
+**Analyzed:** 2026-12-07
 
-**Summary:** 60 total, 33 done, 21 wip, 6 todo
+**Summary:** 60 total, 35 done, 21 wip, 4 todo
 
-**Progress:** `[#############-----------]` 55%
+**Progress:** `[##############----------]` 58%
 
 ## CPU Broadway (PowerPC 750CL)
 
@@ -29,7 +29,7 @@
 | `done` | `02.012` Stadi TEV | fino a 16 stadi, tradotti in shader Vulkan | Implemented as a CPU evaluator with multi-stage specialized fast paths, not Vulkan shaders. All 16 stages and compare/select operations are covered. | `include/gx_fifo.hpp (TEVStage[16], EvalTevStage/EvalTevCompareRGB, BuildQueuedState, TEV fast-path specializations)`<br>`tests/test_jit_gx_runtime.cpp (multi-stage fast vs generic TEV bit-exact parity)` |
 | `done` | `02.013` Formati texture | I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, CMPR | All listed formats decode with correct tiling. No sRGB/linear conversion. | `include/gx_fifo.hpp (ComputeTextureByteLen and decoders for I4/I8/IA4/IA8/RGB565/RGB5A3/RGBA8/CMPR)` |
 | `done` | `02.014` Texture con palette | CI4, CI8, CI14X2 e TLUT | Palette cache is keyed by TLUT signature. CI14X2 uses 4x4 tiles as expected. | `include/gx_fifo.hpp (TMEM TLUT, LOAD_TLUT0/1, TX_SETTLUT, CI4/CI8/CI14X2 decode)` |
-| `todo` | `02.015` Texturing indiretto | bump e warp tramite stadi indiretti | No indirect TEV stages, IND_CMD/IND_MTX, bump or warp. Games using indirect texturing will render incorrectly. |  |
+| `done` | `02.015` Texturing indiretto | bump e warp tramite stadi indiretti | 4 indirect stages, ITF_8/5/4/3 formats, static/dynamic matrices, wrap modes and bump alpha apply on active draws with zero overhead on non-indirect paths. Mipmap LOD offset (utcLod) is parsed without mip selection. | `include/gx_fifo.hpp (GENMODE numIndStages, IND_MTXA/B/C 0x06-0x0E, IND_IMASK 0x0F, IND_CMD 0x10-0x1F, RAS1_SS 0x25-0x26, RAS1_IREF 0x27, EvaluateTEVIndirect)`<br>`tests/test_jit_gx_runtime.cpp (BP register decode, passthrough parity, static/dynamic matrix warp, wrap, addPrev, bump alpha, affine &amp; perspective quad raster tests)` |
 | `done` | `02.016` Blend, Z-mode e alpha test | operazioni di fusione e profondità | All blend factors, subtract, Z functions and alpha-test logic are implemented in the software rasterizer. | `include/gx_fifo.hpp (ZMODE, CMODE0/1, AlphaPass, WriteColorEFB, ZPass24)`<br>`native_runtime.log (transparent menu/world geometry renders)` |
 | `done` | `02.017` Nebbia (fog) | fog lineare, esponenziale | Hardware BP fog registers (ortho and perspective; linear, exp, exp2, backward-exp, backward-exp2) apply before blending with zero overhead when disabled. Fog range adjustment LUT (0xE8) is not modeled. | `include/gx_fifo.hpp (BP 0xEE-0xF2 FOG_PARAM_0..3/FOG_COLOR, ApplyFog in WriteColorEFB)`<br>`tests/test_jit_gx_runtime.cpp (ortho/perspective linear, exp, b-exp, zEnable=0 fog tests)` |
 | `done` | `02.018` EFB e copie verso XFB | copy to texture, copy to XFB, clear | Copy-to-texture only supports RGBA8. Other EFB copy formats are ignored. | `include/gx_fifo.hpp (ExecuteEFBCopy: clear, GX_CopyDisp YUYV to XFB, GX_CopyTex RGBA8)`<br>`native_runtime.log (xfb=120/60.0fps, nonBlack=306528, FB=0x0172EE60)` |
@@ -81,7 +81,7 @@
 | `done` | `06.044` Classic Controller | stick analogici e trigger | Classic Controller reports, dual sticks, analog triggers, all 15 buttons and extension config/wiring work across XInput, keyboard and virtual BT HID. Classic Controller Pro works via the same 0x01 report format. | `include/ios_ipc.hpp (DeviceUsbBt Classic ID 00 00 A4 20 01 01, 0xA40020 calibration, WriteExt6 report format)`<br>`include/input_manager.hpp + include/config_manager.hpp + src/runtime/native_main.cpp (dual sticks, triggers, buttons, extension=classic config)`<br>`tests/test_wiimote_feedback.cpp (Classic ID/calibration/packed 6-byte HID report and config round-trip)` |
 | `todo` | `06.045` Wii MotionPlus | giroscopio | MotionPlus register space (0xA60000) is explicitly answered with a HID read error. No gyro support. |  |
 | `done` | `06.046` Rumble e LED del Wiimote | vibrazione e indicatore giocatore | Player 1-4 LEDs and rumble are wired to the window title indicator and XInput slot 0. Only slot 0 is mapped, matching InputManager. | `include/ios_ipc.hpp (DeviceUsbBt::HandleAclOut decodes 0x11 LEDs and bit-0 rumble on 0x10-0x1A; BuildStatusReport reflects LED flags)`<br>`include/input_manager.hpp (InputManager::ApplyFeedback/Shutdown -&gt; XInputSetState; FormatWiimoteWindowTitle)`<br>`src/runtime/native_main.cpp (syncs playerLeds/rumble to g_Input.ApplyFeedback and SetWindowTextW; calls g_Input.Shutdown on exit)`<br>`tests/test_wiimote_feedback.cpp + native_runtime.log ([BT-HID] LED=0x1 rumble=0 on FIFA 15)` |
-| `todo` | `06.047` Controller GameCube | porte PAD per i giochi retrocompatibili | No SI/PAD emulation or GameCube controller host mapping. Retrocompatible titles cannot use the PAD ports. |  |
+| `done` | `06.047` Controller GameCube | porte PAD per i giochi retrocompatibili | Standard GameCube controller commands (GetType 0x09000000, Poll, Origin, Recalibrate), SIPOLL auto-polling, SI IRQ 0x08 and rumble across ports 0-3 work. Specialized peripherals (GBA/DK Bongos/wavebird/keyboard) return NOREP. | `include/wii_runtime.hpp (SiPadInput[4], HandleSiRead/Write across 0xCC/0xCD006400-FF, SIPOLL/SICOMCSR/SISR W1C, SI PI IRQ 0x08)`<br>`include/input_manager.hpp + src/runtime/native_main.cpp (XInput 0-3 + keyboard/mouse -&gt; siPadInput[0..3] &amp; siRumble feedback)`<br>`tests/test_wiimote_feedback.cpp (0x00/0x40/0x41/0x42 Joybus commands, SIPOLL RDST clear, NOREP, PI IRQ and multi-slot InputManager tests)` |
 
 ## Strumenti del progetto
 
@@ -118,7 +118,7 @@
 | Status | Name | Description | Notes | Evidence |
 | --- | --- | --- | --- | --- |
 | `wip` | `X005` Stack Bluetooth virtuale (HCI/L2CAP/HID) | emulazione del dongle USB Broadcom e del Wiimote/Nunchuk | HCI/L2CAP/HID, Nunchuk, Classic Controller, speaker output and extension encryption work. MotionPlus (0xA60000) is missing. | `include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport/WriteExt6/DecodeSpeakerData)`<br>`tests/test_wiimote_feedback.cpp (LED, rumble, status, Classic Controller and Wiimote speaker HID tests)` |
-| `done` | `X009` Backend input host (XInput/tastiera/mouse) | mappatura di gamepad, tastiera e mouse sullo stato Wiimote/Nunchuk | Supports Wiimote, Nunchuk and Classic Controller host bindings on slot 0 (extension configured via config.ini). No GUI remapper or multi-player slots yet. | `include/input_manager.hpp (InputManager::Poll: XInput, keyboard, mouse, dual sticks/triggers)`<br>`include/config_manager.hpp + src/runtime/native_main.cpp (g_Input.Poll -&gt; g_Memory.ios.btPadInput[0] for Nunchuk and Classic Controller)` |
+| `done` | `X009` Backend input host (XInput/tastiera/mouse) | mappatura di gamepad, tastiera e mouse sullo stato Wiimote/Nunchuk | Supports Wiimote, Nunchuk and Classic Controller on slot 0 plus GameCube controller ports 0-3 via XInput/keyboard/mouse. No GUI remapper yet. | `include/input_manager.hpp (InputManager::Poll: XInput slots 0-3, keyboard, mouse, dual sticks/triggers)`<br>`include/config_manager.hpp + src/runtime/native_main.cpp (btPadInput[0] for Nunchuk/Classic + siPadInput[0..3] and rumble feedback for GameCube PAD)` |
 
 ### Strumenti del progetto
 
