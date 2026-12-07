@@ -1842,7 +1842,7 @@ public:
                     if (jitDepth > 0) {
                         --jitDepth;
                     } else if (!interpCallStack.empty() && ctx->pc != MAGIC_IRQ_RETURN) {
-                        unwindCallStack(ctx->pc);
+                        interpCallStack.pop_back();
                     } else {
                         shouldReturn = true;
                     }
