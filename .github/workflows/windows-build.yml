@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -26,3 +26,12 @@ jobs:
           name: WiiRecomp-Studio-Windows
           path: build/Release/WiiRecomp_Studio.exe
           if-no-files-found: error
+      - name: Publish v0.1.1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/arena/a50d404e-wiirecomp' && contains(github.event.head_commit.message, '[publish v0.1.1]')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create v0.1.1 build/Release/WiiRecomp_Studio.exe
+          --target ${{ github.sha }}
+          --title "WiiRecomp Studio v0.1.1"
+          --notes "Runtime standalone ricompilato con il fix per gli aggiornamenti del framebuffer XFB scritti direttamente dalla CPU. Per applicarlo ai canali gia convertiti, riconvertili con questa versione. La correzione affronta una possibile causa dello schermo nero; la compatibilita di ogni titolo non e garantita."
