@@ -693,6 +693,10 @@ public:
     uint64_t lastHidTick = 0;
     int btLogCount = 0;
     uint64_t aclReportsDelivered = 0;
+    uint64_t periodicPushes = 0;
+    uint64_t stateLogTick = 0;
+    uint64_t lastLinkAttemptTick = 0;
+    bool sessionStarted = false;
     std::atomic<uint8_t> playerLeds{0};
     std::atomic<bool> rumbleActive{false};
 
@@ -745,7 +749,7 @@ public:
     }
 
     void PushLog(const std::string& s) {
-        if (btLogCount < 96) {
+        if (btLogCount < 4000) {
             ++btLogCount;
             debugLogs.push_back(s);
         }
@@ -907,9 +911,16 @@ public:
             }
             case 0x0C1A: // Write_Scan_Enable
                 scanEnable = (len >= 4) ? data[3] : 0;
+                {
+                    char sb[64];
+                    snprintf(sb, sizeof(sb), "[BT-HCI] scanEnable=0x%02X", scanEnable);
+                    PushLog(sb);
+                }
                 PushCmdComplete(opcode, { 0x00 });
                 if ((scanEnable & 0x02) && !connRequested && !aclConnected) {
                     connRequested = true;
+                    sessionStarted = true;
+                    lastLinkAttemptTick = 0;
                     hciEventQueue.push_back({
                         0x04, 0x0A,
                         pairedMac[0], pairedMac[1], pairedMac[2], pairedMac[3], pairedMac[4], pairedMac[5],
@@ -924,6 +935,7 @@ public:
                 if (len >= 9) std::memcpy(pairedMac, &data[3], 6);
                 PushCmdStatus(opcode, 0x00);
                 aclConnected = true;
+                sessionStarted = true;
                 hciEventQueue.push_back({
                     0x03, 0x0B, 0x00,
                     (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
@@ -941,8 +953,14 @@ public:
                 aclConnected = false;
                 ctrlOpen = false;
                 intrOpen = false;
+                connRequested = false;
+                ctrlDcid = intrDcid = 0;
+                ctrlHostCfg = ctrlDevCfg = intrHostCfg = intrDevCfg = false;
+                l2capCtlReqSent = l2capIntrReqSent = false;
+                l2capSigId = 1;
                 playerLeds.store(0, std::memory_order_relaxed);
                 rumbleActive.store(false, std::memory_order_relaxed);
+                PushLog("[BT-LINK] Disconnect dal gioco: Wiimote tenuto pronto alla riconnessione");
                 hciEventQueue.push_back({
                     0x05, 0x04, 0x00,
                     (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
@@ -954,6 +972,8 @@ public:
                 if (len >= 9) std::memcpy(pairedMac, &data[3], 6);
                 PushCmdStatus(opcode, 0x00);
                 aclConnected = true;
+                sessionStarted = true;
+                PushLog("[BT-LINK] Connection Complete verso il gioco");
                 hciEventQueue.push_back({
                     0x03, 0x0B, 0x00,
                     (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8),
@@ -1065,6 +1085,11 @@ public:
                 uint16_t psm  = (uint16_t)data[12] | ((uint16_t)data[13] << 8);
                 uint16_t hostCid = (uint16_t)data[14] | ((uint16_t)data[15] << 8);
                 uint16_t localCid = (psm == 0x0011) ? ctrlScid : (psm == 0x0013) ? intrScid : 0x0042;
+                {
+                    char cb[80];
+                    snprintf(cb, sizeof(cb), "[BT-L2CAP] connReq psm=0x%04X hostCid=0x%04X", psm, hostCid);
+                    PushLog(cb);
+                }
                 if (psm == 0x0011) { ctrlDcid = hostCid; l2capCtlReqSent = true; }
                 else if (psm == 0x0013) { intrDcid = hostCid; l2capIntrReqSent = true; }
                 SendL2capSig(0x03, id, {
@@ -1111,7 +1136,7 @@ public:
                     if (ctrlHostCfg && ctrlDevCfg) { ctrlOpen = true; MaybeStartIntrChannel(); }
                 } else if (peerLocalCid == intrScid || peerLocalCid == intrDcid) {
                     intrDevCfg = true;
-                    if (intrHostCfg && intrDevCfg) { intrOpen = true; PushAclL2cap(intrDcid, BuildStatusReport(pad)); }
+                    if (intrHostCfg && intrDevCfg && intrDcid != 0) { intrOpen = true; PushAclL2cap(intrDcid, BuildStatusReport(pad)); }
                 }
             } else if (code == 0x06 && len >= 16) { // L2CAP_DISCONN_REQ
                 SendL2capSig(0x07, id, { data[12], data[13], data[14], data[15] });
@@ -1145,6 +1170,11 @@ public:
             }
             if (repId == 0x12 && len >= 12) { // Set Data Reporting Mode
                 reportMode = data[11];
+                {
+                    char mb[64];
+                    snprintf(mb, sizeof(mb), "[BT-MODE] reportMode=0x%02X", reportMode);
+                    PushLog(mb);
+                }
                 PushAclL2cap(intrDcid, { 0xA1, 0x22, (uint8_t)(pad.buttons & 0xFF), (uint8_t)(pad.buttons >> 8), 0x12, 0x00 });
             } else if (repId == 0x14 && len >= 11) { // Speaker Enable
                 spkEnabled = (data[10] & 0x04u) != 0;
@@ -1374,6 +1404,7 @@ public:
         pkt.resize(totalSize);
         if (aclInQueue.size() < 4) {
             PushAclL2cap(intrDcid, pkt);
+            ++periodicPushes;
         }
     }
 };
@@ -1979,6 +2010,32 @@ public:
 
     void PollUsbBt(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint64_t nowTbTicks, std::vector<uint32_t>& outReadyReqs) {
         if (usbBtDevice) {
+            if (nowTbTicks - usbBtDevice->stateLogTick >= 60750000ULL) {
+                usbBtDevice->stateLogTick = nowTbTicks;
+                char sb[224];
+                snprintf(sb, sizeof(sb),
+                    "[BT-STATE] acl=%d ctrl=%d intr=%d iDcid=0x%04X cDcid=0x%04X mode=0x%02X pushes=%llu reports=%llu hciQ=%zu intrQ=%zu aclQ=%zu",
+                    usbBtDevice->aclConnected ? 1 : 0, usbBtDevice->ctrlOpen ? 1 : 0, usbBtDevice->intrOpen ? 1 : 0,
+                    usbBtDevice->intrDcid, usbBtDevice->ctrlDcid, usbBtDevice->reportMode,
+                    (unsigned long long)usbBtDevice->periodicPushes,
+                    (unsigned long long)usbBtDevice->aclReportsDelivered,
+                    usbBtDevice->hciEventQueue.size(), usbBtDevice->pendingIntr.size(), usbBtDevice->pendingAcl.size());
+                usbBtDevice->PushLog(sb);
+            }
+            // "Sempre collegato": se il gioco e' attivo e il link cade, il dongle continua a
+            // proporre la connessione finche' il titolo non la riaccetta.
+            if (usbBtDevice->sessionStarted && !usbBtDevice->aclConnected &&
+                nowTbTicks - usbBtDevice->lastLinkAttemptTick >= 60750000ULL) {
+                usbBtDevice->lastLinkAttemptTick = nowTbTicks;
+                usbBtDevice->connRequested = true;
+                usbBtDevice->hciEventQueue.push_back({
+                    0x04, 0x0A,
+                    usbBtDevice->pairedMac[0], usbBtDevice->pairedMac[1], usbBtDevice->pairedMac[2],
+                    usbBtDevice->pairedMac[3], usbBtDevice->pairedMac[4], usbBtDevice->pairedMac[5],
+                    0x04, 0x25, 0x00, 0x01
+                });
+                usbBtDevice->PushLog("[BT-LINK] Richiesta di riconnessione Wiimote");
+            }
             if (usbBtDevice->aclConnected && usbBtDevice->intrOpen && (nowTbTicks - usbBtDevice->lastHidTick >= 506250ULL)) {
                 usbBtDevice->lastHidTick = nowTbTicks;
                 usbBtDevice->PushPeriodicInputReport(btPadInput[0]);

@@ -35,3 +35,17 @@ __pycache__/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Runtime Captures & Scratch Test Files
+*.png
+*.bmp
+nand/
+run_diag/
+run_out/
+channel-test/
+dummy.cpp
+test.cpp
+test_out.cpp
+test_res.cpp
+test_recompiled.cpp
+game_path.txt

@@ -1732,6 +1732,10 @@ public:
                 if (jitDepthPtr) *jitDepthPtr = depths[cnt];
             }
         }
+        void clear() {
+            cnt = 0;
+            if (jitDepthPtr) *jitDepthPtr = 0;
+        }
         uint32_t operator[](size_t i) const { return data[i]; }
     };
     bool Step(PPCContext* ctx, bool* outReturned = nullptr, SmallCallStack* interpCallStack = nullptr,
@@ -1819,9 +1823,20 @@ public:
             return false;
         };
         while (ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
+            if (interpCallStack.size() >= 90 && interpCallStack.size() <= 91) {
+                Log("[JIT-STACK] size=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
+                    " lr=" + HexStr(ctx->lr) + " jitDepth=" + std::to_string(jitDepth));
+            }
+            if (interpCallStack.size() >= 150 && interpCallStack.size() <= 151) {
+                Log("[JIT-STACK] size=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
+                    " lr=" + HexStr(ctx->lr) + " jitDepth=" + std::to_string(jitDepth) +
+                    " top=" + HexStr(interpCallStack.back()));
+            }
             if (interpCallStack.size() >= 180) {
-                Log("[RSO] Stopping runaway RSO recursion depth=" + std::to_string(interpCallStack.size()) + " sp=" + HexStr(ctx->r[1]));
-                break;
+                Log("[RSO] Call stack pieno (depth=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
+                    " lr=" + HexStr(ctx->lr) + " sp=" + HexStr(ctx->r[1]) +
+                    " top=" + HexStr(interpCallStack.back()) + "): stack azzerato, esecuzione prosegue");
+                interpCallStack.clear();
             }
             uint64_t jitSteps = 0;
             uint8_t jitExit = 0;
