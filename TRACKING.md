@@ -2,11 +2,9 @@
 
 **Analyzed:** 2026-12-07
 
-**Summary:** 60 total, 36 done, 20 wip, 4 todo
+**Summary:** 60 total, 35 done, 21 wip, 4 todo
 
-**Progress:** `[###############---------]` 60%
-
-**Fix applied 2026-12-07:** JIT call/return bookkeeping in `include/wii_runtime.hpp` — replaced `unwindCallStack(ctx->pc)` with `interpCallStack.pop_back()` on `EXIT_RETURN` path. The original unwind logic searched for a matching program counter in OSEnableInterrupts (a simple inline that sets MSR EE and returns via `blr`), which never matched, so the call stack grew by one entry per loop iteration until the 180-depth guard falsely fired `[RSO] Stopping runaway RSO recursion depth=180`, killing the game thread (rc=0, stale XFB). Fix balances push/pop, allowing FIFA to pass the abort point and reach the match at ~60 FPS with live XFB.
+**Progress:** `[##############----------]` 58%
 
 ## CPU Broadway (PowerPC 750CL)
 
