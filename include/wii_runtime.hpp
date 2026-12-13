@@ -1705,15 +1705,18 @@ public:
 
     // ================= ESECUZIONE NATIVA & FALLBACK CPU =================
     struct SmallCallStack {
-        uint32_t data[256];
-        int32_t  depths[256];
+        // FIFA 15 legitimately nests >180 interpreted frames around scene loading.
+        // 1024 covers it with room to spare while still bounding runaway recursion.
+        static constexpr size_t CAPACITY = 1024;
+        uint32_t data[CAPACITY];
+        int32_t  depths[CAPACITY];
         size_t   cnt = 0;
         int32_t* jitDepthPtr = nullptr;
         bool empty() const { return cnt == 0; }
         size_t size() const { return cnt; }
         uint32_t back() const { return data[cnt - 1]; }
         void push_back(uint32_t v) {
-            if (cnt < 256) {
+            if (cnt < CAPACITY) {
                 data[cnt] = v;
                 depths[cnt] = jitDepthPtr ? *jitDepthPtr : 0;
                 ++cnt;
@@ -1832,7 +1835,7 @@ public:
                     " lr=" + HexStr(ctx->lr) + " jitDepth=" + std::to_string(jitDepth) +
                     " top=" + HexStr(interpCallStack.back()));
             }
-            if (interpCallStack.size() >= 180) {
+            if (interpCallStack.size() >= SmallCallStack::CAPACITY) {
                 Log("[RSO] Call stack pieno (depth=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
                     " lr=" + HexStr(ctx->lr) + " sp=" + HexStr(ctx->r[1]) +
                     " top=" + HexStr(interpCallStack.back()) + "): stack azzerato, esecuzione prosegue");

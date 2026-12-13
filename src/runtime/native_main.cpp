@@ -62,6 +62,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             if (wParam < 256) g_Input.msgKeys[wParam] = true;
+            Log("[INPUT] keydown vk=" + std::to_string((int)wParam));
             if (wParam == VK_F9 && (lParam & 0x40000000LL) == 0) {
                 g_Memory.ios.TriggerResetEvent(true);
                 Log("[STM] Pulsante RESET (F9) inviato a /dev/stm/eventhook.");
@@ -339,6 +340,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             if (st.btnA)      b |= 0x0800u;
             if (st.btnMinus)  b |= 0x1000u;
             if (st.btnHome)   b |= 0x8000u;
+            static uint16_t s_lastLoggedButtons = 0;
+            if (b != s_lastLoggedButtons) {
+                char ibuf[64];
+                snprintf(ibuf, sizeof(ibuf), "[INPUT] buttons=0x%04X", b);
+                Log(ibuf);
+                s_lastLoggedButtons = b;
+            }
             auto& dst = g_Memory.ios.btPadInput[0];
             dst.buttons  = b;
             dst.irX      = st.irX;

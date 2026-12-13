@@ -35,6 +35,8 @@ gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
 gdi32.DeleteDC.argtypes = [wintypes.HDC]
 user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 user32.PrintWindow.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
 
 
 class RECT(ctypes.Structure):
@@ -132,15 +134,26 @@ class INPUT(ctypes.Structure):
     _fields_ = [('type', wintypes.DWORD), ('u', _INPUTunion)]
 
 
-def send_key(vk, hold_ms=80):
+SEND_INPUT = False
+
+
+def send_key(hwnd, vk, hold_ms=80):
     def ev(flags):
         inp = INPUT(type=INPUT_KEYBOARD)
         inp.u.ki.wVk = vk
         inp.u.ki.dwFlags = flags
         user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
-    ev(0)
+    # PostMessage reaches the native runtime even when the foreground lock refuses SetForegroundWindow.
+    # Dolphin's DInput keyboard device polls the global key state, so it needs SendInput instead.
+    if hwnd:
+        user32.PostMessageW(hwnd, 0x0100, vk, 0)
+    if SEND_INPUT or not hwnd:
+        ev(0)
     time.sleep(hold_ms / 1000.0)
-    ev(KEYEVENTF_KEYUP)
+    if hwnd:
+        user32.PostMessageW(hwnd, 0x0101, vk, 0)
+    if SEND_INPUT or not hwnd:
+        ev(KEYEVENTF_KEYUP)
 
 
 def send_mouse_abs(hwnd, fx, fy):
@@ -157,14 +170,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--exe', required=True)
     ap.add_argument('--disc', default='')
+    ap.add_argument('--extra', action='append', default=[], help='extra arguments before the disc path')
     ap.add_argument('--duration', type=float, default=30.0)
     ap.add_argument('--shots', default='')
     ap.add_argument('--keys', default='')
+    ap.add_argument('--send-input', action='store_true',
+                    help='also inject keys with SendInput (needed by Dolphin DInput)')
     ap.add_argument('--outdir', default='run_out')
     args = ap.parse_args()
 
+    global SEND_INPUT
+    SEND_INPUT = args.send_input
     os.makedirs(args.outdir, exist_ok=True)
-    cmd = [os.path.abspath(args.exe)]
+    cmd = [os.path.abspath(args.exe)] + args.extra
     if args.disc:
         cmd.append(os.path.abspath(args.disc))
     log_path = os.path.abspath('native_runtime.log')
@@ -198,15 +216,17 @@ def main():
         while key_idx < len(keys) and t >= keys[key_idx][0]:
             name = keys[key_idx][1]
             vk = getattr(wintypes, 'VK_' + name) if hasattr(wintypes, 'VK_' + name) else None
-            vk = vk or {'RETURN': 0x0D, 'SPACE': 0x20, 'UP': 0x26, 'DOWN': 0x28,
-                        'LEFT': 0x25, 'RIGHT': 0x27, 'ESCAPE': 0x1B}.get(name)
+            if vk is None:
+                vk = ord(name.upper()) if len(name) == 1 else {'RETURN': 0x0D, 'SPACE': 0x20,
+                    'UP': 0x26, 'DOWN': 0x28, 'LEFT': 0x25, 'RIGHT': 0x27,
+                    'ESCAPE': 0x1B, 'TAB': 0x09}.get(name)
             if hwnd:
                 user32.ShowWindow(hwnd, 9)
                 user32.SetForegroundWindow(hwnd)
                 time.sleep(0.05)
             print(f'[KEY] t={t:.1f} {name} vk={vk}', flush=True)
             if vk:
-                send_key(vk)
+                send_key(hwnd, vk)
             key_idx += 1
         while shot_idx < len(shots) and t >= shots[shot_idx]:
             if hwnd:
