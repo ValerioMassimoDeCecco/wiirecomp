@@ -21,8 +21,8 @@
   },
   "summary": {
     "total": 60,
-    "done": 35,
-    "wip": 21,
+    "done": 39,
+    "wip": 17,
     "todo": 4
   },
   "items": [
@@ -132,33 +132,36 @@
       "category": "GPU Hollywood (GX)",
       "name": "Vertex descriptor e formati",
       "description": "posizione, normali, colori, texcoord",
-      "status": "wip",
+      "status": "done",
       "evidence": [
-        "include/gx_fifo.hpp (VCD/VAT parsing, VtxAttrLayout, DecodeTransformVertex)"
+        "include/gx_fifo.hpp (VCD/VAT parsing, VtxFmtLayout, GetVtxFmtLayout, ReadNormalComp, ResolveAttrPtr, DecodeTransformVertex)",
+        "tests/test_jit_gx_runtime.cpp (layout offsets + s8 normal decode test)"
       ],
-      "notes": "Position, color and texcoord attributes are decoded; normals are skipped and not stored, so hardware lighting cannot use them."
+      "notes": "Direct and indexed VCD/VAT attributes for position, normal, color0/color1 and texcoord are decoded, including 9-component normals (3 index bytes) and all normal component formats (u8/s8/u16/s16/f32)."
     },
     {
       "id": "02.010",
       "category": "GPU Hollywood (GX)",
       "name": "Trasformazioni XF",
       "description": "matrici di posizione, normali, texgen",
-      "status": "wip",
+      "status": "done",
       "evidence": [
-        "include/gx_fifo.hpp (XF position matrix + projection, texgen matrices, viewport)"
+        "include/gx_fifo.hpp (position matrix + projection + viewport, texgen matrices, normal matrix transform in DecodeTransformVertex)",
+        "tests/test_jit_gx_runtime.cpp (normal-matrix x->z rotation changes lighting result)"
       ],
-      "notes": "Position and texgen transforms work; normal-matrix transforms are absent because normals/lighting are not implemented."
+      "notes": "Position, projection, texgen and hardware normal matrices (XF 0x400 + 3*posMtx, dot(n,row) then normalize) are implemented."
     },
     {
       "id": "02.011",
       "category": "GPU Hollywood (GX)",
       "name": "Illuminazione",
       "description": "8 luci hardware, canali colore",
-      "status": "wip",
+      "status": "done",
       "evidence": [
-        "include/gx_fifo.hpp (xfAmbColor, xfMatColor, xfColorChan)"
+        "include/gx_fifo.hpp (ComputeLightingChannel, XF 0x600 light structs, xfColorChan/xfAmbColor/xfMatColor)",
+        "tests/test_jit_gx_runtime.cpp (diffuse clamp + light color -> exact EFB pixel)"
       ],
-      "notes": "Only ambient/material color channels are wired. The 8 XF lights and diffuse/specular equations are missing."
+      "notes": "Both color channels, 8 XF lights, material/ambient sources, diffuse None/Sign/Clamp, attenuation None/Specular/Spot and alpha lighting follow the hardware formulas."
     },
     {
       "id": "02.012",
@@ -225,10 +228,10 @@
       "description": "fog lineare, esponenziale",
       "status": "done",
       "evidence": [
-        "include/gx_fifo.hpp (BP 0xEE-0xF2 FOG_PARAM_0..3/FOG_COLOR, ApplyFog in WriteColorEFB)",
-        "tests/test_jit_gx_runtime.cpp (ortho/perspective linear, exp, b-exp, zEnable=0 fog tests)"
+        "include/gx_fifo.hpp (BP 0xE8-0xED range LUT, BP 0xEE-0xF2 FOG_PARAM_0..3/FOG_COLOR, ApplyFog in WriteColorEFB)",
+        "tests/test_jit_gx_runtime.cpp (ortho/perspective linear, exp, b-exp, zEnable=0 fog tests, fog-range center/edge LUT test)"
       ],
-      "notes": "Hardware BP fog registers (ortho and perspective; linear, exp, exp2, backward-exp, backward-exp2) apply before blending with zero overhead when disabled. Fog range adjustment LUT (0xE8) is not modeled."
+      "notes": "Hardware BP fog registers (ortho and perspective; linear, exp, exp2, backward-exp, backward-exp2) apply before blending with zero overhead when disabled. The hardware fog-range LUT (BP 0xE8..0xED, center + 10 K coefficients, viewport-scaled x) is also modeled."
     },
     {
       "id": "02.018",
@@ -237,10 +240,11 @@
       "description": "copy to texture, copy to XFB, clear",
       "status": "done",
       "evidence": [
-        "include/gx_fifo.hpp (ExecuteEFBCopy: clear, GX_CopyDisp YUYV to XFB, GX_CopyTex RGBA8)",
-        "native_runtime.log (xfb=120/60.0fps, nonBlack=306528, FB=0x0172EE60)"
+        "include/gx_fifo.hpp (ExecuteEFBCopy: clear, GX_CopyDisp YUYV to XFB, GX_CopyTex all formats, BP 0x49/0x4D/0x52 parsing)",
+        "tests/test_jit_gx_runtime.cpp (RGBA8/I8 copy tests, RGB565/RGB5A3/RGBA8/half-scale I8 formats test)",
+        "native_runtime.log (xfb=120/60.0fps, nonBlack=307200, FB=0x0172EE60)"
       ],
-      "notes": "Copy-to-texture only supports RGBA8. Other EFB copy formats are ignored."
+      "notes": "Copy-to-texture supports every GX texel format (I4/R4, I8/R8, IA4/RA4, IA8/RA8, RGB565, RGB5A3, RGBA8, A8, G8, B8, RG8, GB8) with hardware 4x4/8x4/8x8 tiling, half-scale box filter, intensity conversion and auto-conversion."
     },
     {
       "id": "02.019",
@@ -258,11 +262,13 @@
       "category": "GPU Hollywood (GX)",
       "name": "Anti-aliasing e viewport",
       "description": "scissor, MSAA, risoluzione interna",
-      "status": "wip",
+      "status": "done",
       "evidence": [
-        "include/gx_fifo.hpp (scissorX0/Y0/X1/Y1, vpHalfW/H, vpOffX/Y/Z, vpZRange)"
+        "include/gx_fifo.hpp (SetInternalScale/GetInternalScale, MAX_INTERNAL_SCALE, efbW/efbH, SampleLogical, scaled scissor/vertices, downsample in copy)",
+        "tests/test_jit_gx_runtime.cpp (2x EFB size + box-downsample XFB test)",
+        "src/runtime/native_main.cpp (WII_SSAA env wiring)"
       ],
-      "notes": "Scissor and viewport are honored; there is no MSAA or supersampling. EFB is fixed at 720x576."
+      "notes": "Scissor and viewport are honored. Optional 2x internal supersampling (WII_SSAA=2) renders the EFB at 2x and box-downsamples on XFB/copy; the default stays at console-native 720x576 with no cost."
     },
     {
       "id": "03.021",

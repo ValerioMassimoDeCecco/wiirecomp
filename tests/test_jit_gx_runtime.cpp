@@ -166,8 +166,9 @@ int main() {
     CHECK(st.tevFastMode == GXCommandProcessor::TEV_TEX_MUL_ADD_CONST);
     uint8_t fastOut[4]{}, genOut[4]{};
     const int32_t ras[4] = {255, 255, 255, 255};
-    GXCommandProcessor::EvaluateTEVImpl(st, ras, [&](uint8_t s) { return st.stageTex[s]->rgba[0]; }, fastOut);
-    GXCommandProcessor::EvaluateTEVGeneric(st, ras, [&](uint8_t s) { return st.stageTex[s]->rgba[0]; }, genOut);
+    const int32_t ras1[4] = {255, 255, 255, 255};
+    GXCommandProcessor::EvaluateTEVImpl(st, ras, ras1, [&](uint8_t s) { return st.stageTex[s]->rgba[0]; }, fastOut);
+    GXCommandProcessor::EvaluateTEVGeneric(st, ras, ras1, [&](uint8_t s) { return st.stageTex[s]->rgba[0]; }, genOut);
     CHECK(std::memcmp(fastOut, genOut, 4) == 0);
 
     // 3a. Verify AlphaTest rejection leaves Z and color untouched when px[3]==0 <= 16
@@ -219,8 +220,8 @@ int main() {
     CHECK(st.peFastKind == GXCommandProcessor::PE_ALPHA_ZALW);
     CHECK(st.tevFastMode == GXCommandProcessor::TEV_LERP2_MUL_ADD);
     uint8_t l2Fast[4]{}, l2Gen[4]{};
-    GXCommandProcessor::EvaluateTEVImpl(st, ras, [&](uint8_t s) { return st.stageTex[s]->rgba[0]; }, l2Fast);
-    GXCommandProcessor::EvaluateTEVGeneric(st, ras, [&](uint8_t s) { return st.stageTex[s]->rgba[0]; }, l2Gen);
+    GXCommandProcessor::EvaluateTEVImpl(st, ras, ras1, [&](uint8_t s) { return st.stageTex[s]->rgba[0]; }, l2Fast);
+    GXCommandProcessor::EvaluateTEVGeneric(st, ras, ras1, [&](uint8_t s) { return st.stageTex[s]->rgba[0]; }, l2Gen);
     CHECK(std::memcmp(l2Fast, l2Gen, 4) == 0);
     std::fill(gx->efbColor.begin(), gx->efbColor.end(), 0x11223344u);
     std::fill(gx->efbDepth24.begin(), gx->efbDepth24.end(), 0x00FFFFFFu);
@@ -335,6 +336,52 @@ int main() {
     CHECK(gm1[0x5000 + 0] == 16 && gm1[0x5000 + 2] == 235 && gm1[0x5000 + 1] == 128 && gm1[0x5000 + 3] == 128);
     CHECK(gx->efbColor[0] == (10u | (20u << 8) | (30u << 16) | (40u << 24)));
 
+    // 7b. EFB copy-to-texture formats (02.018): RGB565 / RGB5A3 / RGBA8 tiling + half-scale I8
+    {
+        auto SetEfb = [&](uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            gx->efbColor[(size_t)y * GXCommandProcessor::EFB_MAX_W + x] =
+                (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+        };
+        gx->efbCopySrcX = 0; gx->efbCopySrcY = 0; gx->efbCopySrcW = 4; gx->efbCopySrcH = 4;
+        gx->xfbCopyDstAddr = 0x80006000u; gx->xfbCopyStrideBytes = 32;
+        gx->efbPixelFormat = 1; // RGBA6 EFB
+        for (uint32_t y = 0; y < 4; ++y) for (uint32_t x = 0; x < 4; ++x) SetEfb(x, y, 0, 0, 0, 240);
+        SetEfb(0, 0, 60, 0, 0, 240);
+        SetEfb(1, 0, 0, 60, 0, 60);
+        SetEfb(2, 0, 0, 0, 60, 240);
+        SetEfb(3, 0, 60, 60, 60, 240);
+
+        // RGB565 (target field 8 -> real format 4), 4x4 tile, 2 bytes/pixel big-endian
+        gx->ExecuteEFBCopy(8u << 3);
+        CHECK(gm1[0x6000 + 0] == 0x38 && gm1[0x6000 + 1] == 0x00);
+        CHECK(gm1[0x6000 + 2] == 0x01 && gm1[0x6000 + 3] == 0xE0);
+        CHECK(gm1[0x6000 + 4] == 0x00 && gm1[0x6000 + 5] == 0x07);
+        CHECK(gm1[0x6000 + 6] == 0x39 && gm1[0x6000 + 7] == 0xE7);
+
+        // RGB5A3 (target field 10 -> real 5): opaque 0x9C00 and translucent 0x1030
+        gx->xfbCopyDstAddr = 0x80006400u;
+        gx->ExecuteEFBCopy(10u << 3);
+        CHECK(gm1[0x6400 + 0] == 0x9C && gm1[0x6400 + 1] == 0x00);
+        CHECK(gm1[0x6400 + 2] == 0x10 && gm1[0x6400 + 3] == 0x30);
+
+        // RGBA8 (target field 12 -> real 6): AR plane then GB plane per 4x4 tile
+        gx->xfbCopyDstAddr = 0x80006800u;
+        gx->ExecuteEFBCopy(12u << 3);
+        CHECK(gm1[0x6800 + 0] == 243 && gm1[0x6800 + 1] == 60); // A,R of pixel 0 (6-bit expand)
+        CHECK(gm1[0x6800 + 32] == 0 && gm1[0x6800 + 33] == 0);  // G,B of pixel 0
+
+        // Half-scale I8 box filter (target field 2, intensity + auto_conv bits)
+        gx->efbPixelFormat = 0; // RGB8 EFB: no 6-bit quantization
+        gx->efbCopySrcW = 2; gx->efbCopySrcH = 2;
+        gx->xfbCopyDstAddr = 0x80006C00u; gx->xfbCopyStrideBytes = 32;
+        SetEfb(0, 0, 255, 255, 255, 255);
+        SetEfb(1, 0, 0, 0, 0, 0);
+        SetEfb(0, 1, 255, 255, 255, 255);
+        SetEfb(1, 1, 0, 0, 0, 0);
+        gx->ExecuteEFBCopy((2u << 3) | (1u << 9) | (1u << 15) | (1u << 16));
+        CHECK(gm1[0x6C00] == 125); // avg RGB 127 -> I = (4096 + 220*127) >> 8
+    }
+
     // 8. Test ModEngine ExecutePreHook single & multi hook paths
     ModEngine me;
     me.RegisterPreHook(0x800281A0u, [](PPCContext* c) { c->r[3] = 42u; return true; });
@@ -381,10 +428,10 @@ int main() {
     // Check exponential fog modes (4=exp, 5=exp2, 6=bexp, 7=bexp2) + perspective denominator guard
     const uint8_t srcPx[4] = { 40, 200, 150, 180 };
     uint8_t fogOut[4]{};
-    st.fogFsel = 4; GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00800000u); // k=0.5 -> w = 1 - exp2(-4) = 15/16
+    st.fogFsel = 4; GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00800000u, 0); // k=0.5 -> w = 1 - exp2(-4) = 15/16
     CHECK(fogOut[0] == (uint8_t)std::lround(40.0f / 16.0f + 200.0f * 15.0f / 16.0f));
     CHECK(fogOut[3] == 180u);
-    st.fogFsel = 6; GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00800000u); // k=0.5 -> w = exp2(-4) = 1/16
+    st.fogFsel = 6; GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00800000u, 0); // k=0.5 -> w = exp2(-4) = 1/16
     CHECK(fogOut[0] == (uint8_t)std::lround(40.0f * 15.0f / 16.0f + 200.0f / 16.0f));
 
     // Perspective mode: far=100, near=1, start=10, end=100 -> b_shft=2, b_mag=4236685, A=0.0028058, C=1/9
@@ -393,14 +440,31 @@ int main() {
     gx->HandleBPRegister(0xF0, 2u);
     gx->HandleBPRegister(0xF1, EncodeFogFloat20(1.0f / 9.0f) | (0u << 20) | (2u << 21));
     gx->BuildQueuedState(st);
-    GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0u); // near z=0 -> k=0 -> zero fog
+    GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0u, 0); // near z=0 -> k=0 -> zero fog
     CHECK(fogOut[0] == 40u && fogOut[1] == 200u && fogOut[2] == 150u);
-    GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00FFFFFFu); // far z -> full fog (200, 100, 50)
+    GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00FFFFFFu, 0); // far z -> full fog (200, 100, 50)
     CHECK(fogOut[0] >= 198u && fogOut[1] <= 102u && fogOut[2] <= 52u);
     gx->HandleBPRegister(0xEF, 100u); // denom <= 0 guard must saturate safely without NaN/crash
     gx->BuildQueuedState(st);
-    GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00FFFFFFu);
+    GXCommandProcessor::ApplyFog(fogOut, srcPx, st, 0x00FFFFFFu, 0);
     CHECK(fogOut[0] == 200u && fogOut[1] == 100u && fogOut[2] == 50u);
+
+    // Fog range adjustment LUT (BP 0xE8..0xED): center at x=0, K=1 -> ze scaled by sqrt(offset^2+1)
+    gx->HandleBPRegister(0xEE, EncodeFogFloat20(2.0f));
+    gx->HandleBPRegister(0xF0, 0u);
+    gx->HandleBPRegister(0xF1, EncodeFogFloat20(0.5f) | (1u << 20) | (2u << 21));
+    gx->HandleBPRegister(0xE8, 342u | (1u << 10));
+    for (uint32_t r = 0xE9; r <= 0xED; ++r) gx->HandleBPRegister(r, (64u << 12) | 64u); // K = 1.0
+    gx->BuildQueuedState(st);
+    CHECK(st.fogRangeEnabled && std::abs(st.fogRangeCenter + 1.0f) < 1e-6f);
+    uint8_t fogCenterPx[4], fogEdgePx[4];
+    GXCommandProcessor::ApplyFog(fogCenterPx, srcPx, st, 0x00800000u, 0);   // offset 0 -> ze=1 -> w=0.5
+    GXCommandProcessor::ApplyFog(fogEdgePx, srcPx, st, 0x00800000u, 639);   // offset ~2 -> ze>1 -> full fog
+    CHECK(fogCenterPx[0] == 120u);
+    CHECK(fogEdgePx[0] == 200u);
+    gx->HandleBPRegister(0xE8, 342u); // disable again
+    gx->BuildQueuedState(st);
+    CHECK(!st.fogRangeEnabled);
 
     // 10. Test GX Indirect Texturing (02.015): BP decoding, passthrough parity, warp/shift/wrap/addPrev, bsa bump alpha, render
     gx->ResetState();
@@ -471,7 +535,7 @@ int main() {
     uint8_t dirOut[4]{}, indZeroOut[4]{};
     gx->BuildQueuedState(st);
     CHECK(!st.hasIndirect && st.tevFastMode == GXCommandProcessor::TEV_REPLACE_TEX);
-    GXCommandProcessor::EvaluateTEV(st, ras, uTest, vTest, dirOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uTest, vTest, dirOut);
     CHECK(std::memcmp(dirOut, colorTex[2 * 4 + 1], 4) == 0);
 
     // Enable 1 indirect stage with neutral (128, 128) + ITB_ST (-128 bias -> 0 offset)
@@ -484,7 +548,7 @@ int main() {
     gx->HandleBPRegister(0x10, 0u | (0u << 2) | (3u << 4) | (1u << 9));    // stage0: ind0, ITF_8, ITB_ST, ITM_0
     gx->BuildQueuedState(st);
     CHECK(st.hasIndirect && st.tevFastMode == GXCommandProcessor::TEV_GENERIC && st.singleTexPtr == nullptr);
-    GXCommandProcessor::EvaluateTEV(st, ras, uTest, vTest, indZeroOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uTest, vTest, indZeroOut);
     CHECK(std::memcmp(indZeroOut, dirOut, 4) == 0);
 
     // Turning numIndStages=0 in GENMODE must restore fast path even with IND_CMD0 non-zero
@@ -507,14 +571,14 @@ int main() {
     gx->BuildQueuedState(st);
     uint8_t warpOut[4]{};
     const float uBase0[8] = {0.05f, 0.05f}, vBase0[8] = {0.05f, 0.05f};
-    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uBase0, vBase0, warpOut);
     CHECK(std::memcmp(warpOut, colorTex[1 * 4 + 1], 4) == 0); // (0,0) + (+1,+1) = (1,1)
 
     // RAS1_SS scaleS=1, scaleT=1 halves (0.55, 0.55) -> ind(1,1) (+1, 0) instead of ind(2,2)
     const float uScale[8] = {0.05f, 0.55f}, vScale[8] = {0.05f, 0.55f};
     gx->HandleBPRegister(0x25, 1u | (1u << 4));
     gx->BuildQueuedState(st);
-    GXCommandProcessor::EvaluateTEV(st, ras, uScale, vScale, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uScale, vScale, warpOut);
     CHECK(std::memcmp(warpOut, colorTex[0 * 4 + 1], 4) == 0); // (0,0) + (+1,0) = (1,0)
     gx->HandleBPRegister(0x25, 0u);
 
@@ -522,7 +586,7 @@ int main() {
     gx->HandleBPRegister(0x10, 0u | (0u << 2) | (0u << 4) | (1u << 9));
     gx->HandleBPRegister(0x0F, 0xFDu);
     gx->BuildQueuedState(st);
-    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uBase0, vBase0, warpOut);
     CHECK(std::memcmp(warpOut, colorTex[0 * 4 + 0], 4) == 0);
     gx->HandleBPRegister(0x0F, 0xFFu);
 
@@ -530,14 +594,14 @@ int main() {
     gx->HandleBPRegister(0x10, 0u | (0u << 2) | (3u << 4) | (1u << 9) | (6u << 13) | (6u << 16));
     gx->BuildQueuedState(st);
     const float uThree[8] = {0.8f, 0.05f}, vThree[8] = {0.8f, 0.05f};
-    GXCommandProcessor::EvaluateTEV(st, ras, uThree, vThree, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uThree, vThree, warpOut);
     CHECK(std::memcmp(warpOut, colorTex[1 * 4 + 1], 4) == 0);
 
     // Wrap ITW_16 (5): 4.25 * 4 = 17 texels wraps mod 16 -> 1 texel (with zero offset)
     gx->HandleBPRegister(0x10, 0u | (0u << 2) | (0u << 4) | (0u << 9) | (5u << 13) | (5u << 16));
     gx->BuildQueuedState(st);
     const float uWrap16[8] = {4.25f, 0.0f}, vWrap16[8] = {4.05f, 0.0f};
-    GXCommandProcessor::EvaluateTEV(st, ras, uWrap16, vWrap16, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uWrap16, vWrap16, warpOut);
     CHECK(std::memcmp(warpOut, colorTex[0 * 4 + 1], 4) == 0);
 
     // Chained addPrev (2 stages): stage0 (0,0) + (+1,+1) = (1,1); stage1 ITW_0 + addPrev + (+1,+1) = (2,2)
@@ -548,7 +612,7 @@ int main() {
     gx->HandleBPRegister(0x10, 0u | (0u << 2) | (3u << 4) | (1u << 9));
     gx->HandleBPRegister(0x11, 0u | (0u << 2) | (3u << 4) | (1u << 9) | (6u << 13) | (6u << 16) | (1u << 20));
     gx->BuildQueuedState(st);
-    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uBase0, vBase0, warpOut);
     CHECK(std::memcmp(warpOut, colorTex[2 * 4 + 2], 4) == 0);
 
     // Dynamic ITM_S0 (mtxSel=5): u=0.55 (2.2 texels = 281 S17.7), ind=128 (ITF_8, bias=0), scaleExp=0 -> 281 + (281*128>>8) = 421 -> texel 3
@@ -560,12 +624,12 @@ int main() {
     gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (7u << 7));
     gx->BuildQueuedState(st);
     const float uDyn[8] = {0.55f, 0.55f}, vDyn[8] = {0.55f, 0.55f};
-    GXCommandProcessor::EvaluateTEV(st, ras, uDyn, vDyn, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uDyn, vDyn, warpOut);
     CHECK(std::memcmp(warpOut, colorTex[3 * 4 + 3], 4) == 0);
     // Dynamic ITM_T0 (mtxSel=9): ind(2,2) B=64 -> 281 + (281*64>>8) = 351 -> texel 2
     gx->HandleBPRegister(0x10, 0u | (0u << 2) | (0u << 4) | (9u << 9));
     gx->BuildQueuedState(st);
-    GXCommandProcessor::EvaluateTEV(st, ras, uDyn, vDyn, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uDyn, vDyn, warpOut);
     CHECK(std::memcmp(warpOut, colorTex[2 * 4 + 2], 4) == 0);
 
     // 10d. bsa bump alpha modulation (ITF_3, ITF_4, ITF_5, ITBA_S, GX_ALPHA_BUMP & GX_ALPHA_BUMP_N)
@@ -576,22 +640,22 @@ int main() {
     gx->HandleBPRegister(0xC1, (7u << 13) | (7u << 10) | (7u << 7) | (5u << 4) | (1u << 19)); // RASA
     gx->HandleBPRegister(0x10, 0u | (3u << 2) | (0u << 4) | (1u << 7) | (0u << 9)); // ITF_3, ITBA_S, ITM_OFF
     gx->BuildQueuedState(st);
-    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uBase0, vBase0, warpOut);
     CHECK(warpOut[3] == 160u);
     CHECK(warpOut[0] == (uint8_t)(((colorTex[0][0] * 160 + 128) * 257) >> 16));
     gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (6u << 7)); // rasChan = 6 (GX_ALPHA_BUMP_N)
     gx->BuildQueuedState(st);
-    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uBase0, vBase0, warpOut);
     CHECK(warpOut[3] == 165u);
     // Verify ITF_5 (1) and ITF_4 (2) bump alpha extraction: low 3 bits = 4 -> 128; low 4 bits = 4 -> 64
     gx->HandleBPRegister(0x28, 0u | (0u << 3) | (1u << 6) | (5u << 7));
     gx->HandleBPRegister(0x10, 0u | (1u << 2) | (0u << 4) | (1u << 7) | (0u << 9));
     gx->BuildQueuedState(st);
-    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uBase0, vBase0, warpOut);
     CHECK(warpOut[3] == 128u);
     gx->HandleBPRegister(0x10, 0u | (2u << 2) | (0u << 4) | (1u << 7) | (0u << 9));
     gx->BuildQueuedState(st);
-    GXCommandProcessor::EvaluateTEV(st, ras, uBase0, vBase0, warpOut);
+    GXCommandProcessor::EvaluateTEV(st, ras, ras1, uBase0, vBase0, warpOut);
     CHECK(warpOut[3] == 64u);
 
     // 10e. Full QueueTriangle / FlushRasterBatch indirect textured triangle render
@@ -631,6 +695,78 @@ int main() {
     gx->FlushRasterBatch();
     CHECK(gx->efbColor[1 * GXCommandProcessor::EFB_MAX_W + 1] == PackRGBA8(colorTex[2 * 4 + 2]));
     CHECK(gx->efbColor[10 * GXCommandProcessor::EFB_MAX_W + 10] == PackRGBA8(colorTex[0 * 4 + 0]));
+
+    // 11. Vertex normals, normal matrix and hardware lighting (02.009..02.011)
+    gx->ResetState();
+    gx->vcdLo[0] = (1u << 9) | (1u << 11) | (1u << 13);              // direct pos/nrm/col0
+    gx->vatA[0] = 1u | (4u << 1) | (1u << 10) | (1u << 14);          // pos f32x3, nrm s8x3, col RGB8
+    gx->vtxFmtCache[0].dirty = true;
+    {
+        const auto& L = gx->GetVtxFmtLayout(0);
+        CHECK(L.byteSize == 18 && L.posOff == 0 && L.nrmOff == 12 && L.col0Off == 15);
+    }
+    auto SetXfFloat = [&](uint32_t idx, float v) {
+        uint32_t u; std::memcpy(&u, &v, 4); gx->xfMem[idx] = u;
+    };
+    auto SetIdentityNrm = [&]() {
+        const float rows[9] = {1,0,0, 0,1,0, 0,0,1};
+        for (int i = 0; i < 9; ++i) SetXfFloat(0x400 + i, rows[i]);
+    };
+    SetIdentityNrm();
+    gx->xfColorChan[0] = (1u << 1) | (1u << 2) | (2u << 7); // lighting, light0, ambient reg, diffuse clamp
+    gx->xfColorChan[1] = 1; gx->xfColorChan[2] = 1; gx->xfColorChan[3] = 1;
+    gx->xfAmbColor[0] = 0x00000000u;
+    gx->xfMatColor[0] = 0xFFFFFFFFu;
+    gx->xfMem[0x600 + 3] = 0x204060FFu; // light0 RGBA
+    SetXfFloat(0x600 + 10, 0.0f); SetXfFloat(0x600 + 11, 0.0f); SetXfFloat(0x600 + 12, 1000000.0f);
+    SetXfFloat(0x600 + 13, 0.0f); SetXfFloat(0x600 + 14, 0.0f); SetXfFloat(0x600 + 15, -1.0f);
+    gx->HandleBPRegister(0x40, 7u << 1);   // z test off
+    gx->HandleBPRegister(0x00, 1u << 4);   // 1 TEV stage, 1 color channel
+    auto WriteF32BE = [](uint8_t* p, float v) {
+        uint32_t u; std::memcpy(&u, &v, 4);
+        p[0] = (uint8_t)(u >> 24); p[1] = (uint8_t)(u >> 16); p[2] = (uint8_t)(u >> 8); p[3] = (uint8_t)u;
+    };
+    uint8_t verts[3 * 18]{};
+    const float pos[3][3] = {{0,0,0}, {10,0,0}, {0,10,0}};
+    for (int i = 0; i < 3; ++i) {
+        uint8_t* v = verts + i * 18;
+        WriteF32BE(v + 0, pos[i][0]); WriteF32BE(v + 4, pos[i][1]); WriteF32BE(v + 8, pos[i][2]);
+        v[12] = 64; v[13] = 0; v[14] = 0; // normal (1,0,0), s8/64
+        v[15] = 255; v[16] = 0; v[17] = 0;
+    }
+    std::fill(gx->efbColor.begin(), gx->efbColor.end(), 0u);
+    std::fill(gx->efbDepth24.begin(), gx->efbDepth24.end(), 0x00FFFFFFu);
+    gx->stateDirty = true;
+    gx->EmitDrawPrimitive(0x90, 0, 3, verts);
+    gx->FlushRasterBatch();
+    CHECK(gx->efbColor[1 * GXCommandProcessor::EFB_MAX_W + 1] == 0xFF000000u); // dot(n,light)=0
+    // Normal matrix maps normal x -> z, so diffuse becomes 1 and the light color reaches the EFB
+    const float rows[9] = {0,0,0, 0,0,0, 1,0,0};
+    for (int i = 0; i < 9; ++i) SetXfFloat(0x400 + i, rows[i]);
+    std::fill(gx->efbColor.begin(), gx->efbColor.end(), 0u);
+    gx->stateDirty = true;
+    gx->EmitDrawPrimitive(0x90, 0, 3, verts);
+    gx->FlushRasterBatch();
+    CHECK(gx->efbColor[1 * GXCommandProcessor::EFB_MAX_W + 1] == (31u | (63u << 8) | (95u << 16) | (255u << 24)));
+
+    // 12. Optional internal supersampling (02.020): 2x EFB, box-downsample on XFB copy
+    gx->SetInternalScale(2);
+    CHECK(gx->GetInternalScale() == 2);
+    CHECK(gx->efbW == 2 * GXCommandProcessor::EFB_MAX_W);
+    CHECK(gx->efbH == 2 * GXCommandProcessor::EFB_MAX_H);
+    auto SetSup = [&](uint32_t x, uint32_t y, uint8_t r) {
+        gx->efbColor[(size_t)y * gx->efbW + x] = (uint32_t)r | 0xFF000000u;
+    };
+    SetSup(0, 0, 0); SetSup(1, 0, 100); SetSup(0, 1, 200); SetSup(1, 1, 60);              // avg 90
+    for (uint32_t y = 0; y < 2; ++y) for (uint32_t x = 2; x < 4; ++x) SetSup(x, y, 255);  // avg 255
+    gx->efbCopySrcX = 0; gx->efbCopySrcY = 0; gx->efbCopySrcW = 2; gx->efbCopySrcH = 1;
+    gx->xfbCopyDstAddr = 0x80007000u; gx->xfbCopyStrideBytes = 4;
+    gx->ExecuteEFBCopy(1u << 14);
+    CHECK(gm1[0x7000 + 0] == 16 + ((66 * 90 + 128) >> 8));
+    CHECK(gm1[0x7000 + 2] == 16 + ((66 * 255 + 128) >> 8));
+    gx->SetInternalScale(1);
+    CHECK(gx->GetInternalScale() == 1 && gx->efbW == GXCommandProcessor::EFB_MAX_W);
+    CHECK(gx->efbColor[0] == 0xFF000000u);
 
     std::puts("ALL_JIT_AND_GX_FAST_TESTS_PASSED");
     return 0;

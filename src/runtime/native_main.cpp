@@ -201,6 +201,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     }
     Log("[CONFIG] Caricata configurazione: " + std::to_string(g_Config.windowWidth) + "x" + std::to_string(g_Config.windowHeight) + " ext=" + g_Config.extension);
 
+    // 0b. Supersampling interno opzionale (WII_SSAA=2); default 1 = nativo console
+    if (const char* ssaa = std::getenv("WII_SSAA")) {
+        const uint32_t scale = (uint32_t)std::clamp(std::atoi(ssaa), 1, (int)WiiPort::GXCommandProcessor::MAX_INTERNAL_SCALE);
+        g_Memory.gx.SetInternalScale(scale);
+        if (scale > 1) Log("[GX] Internal supersampling x" + std::to_string(scale));
+    }
+
     // 1. Creazione Finestra Win32 Nativa
     const wchar_t CLASS_NAME[] = L"WiiNativeGameWindow";
 

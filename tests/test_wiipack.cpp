@@ -32,7 +32,9 @@ void Check(bool cond, const char* what, int line) {
 
 int main() {
     std::error_code ec;
-    const auto tmpDir = std::filesystem::temp_directory_path(ec) / "wiipack_test";
+    // Use a working-directory scratch folder: unlike %TEMP%, it is always writable
+    // (some sandboxed Windows environments deny writes outside the project tree).
+    const auto tmpDir = std::filesystem::current_path(ec) / "wiipack_test_tmp";
     std::filesystem::create_directories(tmpDir, ec);
 
     const std::vector<uint8_t> fakeStub = { 'M', 'Z', 0x90, 0x00, 0x03, 0x00, 0x00, 0x00 };
@@ -46,6 +48,7 @@ int main() {
         {
             std::ofstream f(inDol, std::ios::binary | std::ios::trunc);
             f.write(reinterpret_cast<const char*>(dolData.data()), (std::streamsize)dolData.size());
+            f.close(); // Windows: release the handle before the packer reopens the input
         }
 
         std::wstring err;
@@ -65,6 +68,7 @@ int main() {
         {
             std::ofstream f(inWbfs, std::ios::binary | std::ios::trunc);
             f << "WBFS";
+            f.close();
         }
 
         std::wstring err;
