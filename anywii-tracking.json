@@ -462,12 +462,11 @@
       "description": "/dev/sdio, /dev/usb",
       "status": "wip",
       "evidence": [
-        "include/ios_ipc.hpp (DeviceSdio: IOCTL_WRITEHCR/READHCR/RESETCARD/SETCLK/SENDCMD(IOCtl+IOCtlV)/GETSTATUS/GETOCR, ExecuteCommand CMD0/2/3/7/8/9/10/16/18/24/ACMD over sd.img)",
-        "include/ios_ipc.hpp (DeviceUsbBt at /dev/usb/oh1/57e/305; /dev/usb/oh0|ven|hid generic stubs)",
-        "tests/test_system_ios.cpp (SDIO status/HCR/block read-write/CSD/OCR)",
-        "docs/evidence/fifa15-run.log ([BT-HCI] op=0x0C13, [BT-HID] reports)"
+        "include/ios_ipc.hpp (DeviceSdio; DeviceUsbOh0 root/device fds with VirtualUsbKeyboard descriptors and CTRLMSG/INTRMSG; DeviceUsbHid HIDv5 GETVERSION/GETDEVICECHANGE/GETDEVPARAMS/CTRLMSG/INTRMSG; DeviceUsbVen USBv5 empty enumeration)",
+        "tests/test_system_ios.cpp (OH0 device list+RHDESCA+descriptor/interrupt transfers, HIDv5 device-change/params/control/interrupt, VEN empty)",
+        "docs/evidence/fifa15-run.log ([BT-HID] reports)"
       ],
-      "notes": "SDIO front slot is implemented (/dev/sdio on a host sd.img: host-controller registers, SD commands incl. block read/write, CSD/OCR generation, SDHC for >2GB images). USB Bluetooth HID works; other USB classes (/dev/usb/oh0, /ven, /hid) remain generic stubs."
+      "notes": "SDIO front slot is implemented (/dev/sdio on a host sd.img). USB stack: /dev/usb/oh1 BT HID works; /dev/usb/oh0 (USBv0 host with a virtual HID keyboard: device list, insertion hooks, control/interrupt transfers from the host keyboard), /dev/usb/hid (HIDv5 enumeration, GETDEVPARAMS, control/interrupt transfers) and /dev/usb/ven (USBv5 with correct empty enumeration: no vendor devices attached) are implemented. Real host USB devices (instruments, Wii Speak, storage) are not bridged."
     },
     {
       "id": "05.037",
@@ -488,11 +487,11 @@
       "description": "socket (SO), NCD, DNS",
       "status": "wip",
       "evidence": [
-        "include/ios_ipc.hpp (DeviceNetIPTop over runtime-loaded Winsock2: IOCTL 1-31 + ICMPSOCKET/PING, IOCTLV SENDTO/RECVFROM/GETADDRINFO/GETINTERFACEOPT; DeviceNetKd STARTUP/CLEANUP/LOCK sched ioctls)",
-        "tests/test_system_ios.cpp (UDP self-send/recvfrom on loopback, inet conversions, hostbyname/addrinfo, interface link opt, KD startup/user-id)",
+        "include/ios_ipc.hpp (DeviceNetIPTop, DeviceNetKd, DeviceNetNcd with packed WiiNetConfig layout and config.dat persistence)",
+        "tests/test_system_ios.cpp (SO loopback UDP, hostbyname/addrinfo, KD startup/user-id, NCD config round-trip persist+reload, link/MAC, lock/unlock)",
         "docs/evidence/fifa15-run.log (IPC open of /dev/net/kd/request)"
       ],
-      "notes": "SO sockets are implemented over host Winsock (/dev/net/ip/top: socket/bind/connect/accept/listen/shutdown/fcntl, sendto/recvfrom, poll, sockopts, gethostbyname/getaddrinfo, inet conversions, GETINTERFACEOPT) and KD startup/lock ioctls (/dev/net/kd/request). DNS resolution goes through the host resolver. Still missing: NCD config device and WiiConnect24 mail/download (KD returns explicit errors); ICMP ping needs a raw socket."
+      "notes": "SO sockets are implemented over host Winsock (/dev/net/ip/top) and KD startup/lock ioctls (/dev/net/kd/request), including DNS via the host resolver. /dev/net/ncd/manage is implemented (lock/unlock wireless driver, get/set/read/write config persisted to nand/shared2/sys/net/02/config.dat, link status, wireless MAC). Still missing: WiiConnect24 mail/download over KD (explicit errors) and raw ICMP ping may require privileges."
     },
     {
       "id": "05.039",

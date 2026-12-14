@@ -307,11 +307,14 @@ scelta: sarà indicata in un file `LICENSE`.
 * **VI parziale:** il formato TV (VI_DCR) seleziona refresh (PAL 50 Hz / NTSC 60 Hz),
   linee del fascio e altezza XFB (576/480), ma presentazione interlace/progressive e
   letterbox 4:3 nel presenter D3D12 mancano ancora (04.031 `wip`).
-* **Rete e SD con limiti:** i socket SO e l'avvio KD passano a Winsock host e `/dev/sdio`
-  usa un'immagine `sd.img` locale; mancano il device di configurazione NCD, la posta e i
-  download WiiConnect24, e le altre classi USB (`/dev/usb/oh0|ven|hid`) sono stub
-  (05.036, 05.038 `wip`). MotionPlus, accelerometro (inclinazione/shake sintetici da
-  mouse e stick) e accelerometro Nunchuk sono implementati (06.042–06.045 `done`).
+* **Rete e SD con limiti:** i socket SO, l'avvio KD e la configurazione NCD
+  (`/dev/net/ncd/manage`, persistita in `nand/shared2/sys/net/02/config.dat`) passano a
+  Winsock host e `/dev/sdio` usa un'immagine `sd.img` locale; mancano posta e download
+  WiiConnect24. Lo stack USB espone una tastiera HID virtuale su `/dev/usb/oh0` e
+  `/dev/usb/hid` (report dalla tastiera host), mentre `/dev/usb/ven` enumera correttamente
+  zero device: i device USB host reali (strumenti, Wii Speak, storage) non sono
+  collegati (05.036, 05.038 `wip`). MotionPlus, accelerometro (inclinazione/shake
+  sintetici da mouse e stick) e accelerometro Nunchuk sono implementati (06.042–06.045 `done`).
 * **NAND/update partition non supportati:** nessuna installazione di titoli, ARC o canali
   (X003); i salvataggi vanno nella cartella locale `nand/`.
 * **Nessuna suite di regressione per sottosistema:** esistono harness (`tools/test_emu.py`,

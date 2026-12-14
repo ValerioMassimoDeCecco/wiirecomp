@@ -262,6 +262,52 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             g_Audio.StreamSpeakerSamples(samples, count, sampleRate);
         };
     }
+    {
+        // Tastiera HID USB virtuale (/dev/usb/oh0 e /dev/usb/hid): report boot
+        // da tastiera host (messaggi finestra + stato tasti con focus).
+        auto kbdReport = [hwnd]() -> std::array<uint8_t, 8> {
+            std::array<uint8_t, 8> rep{};
+            const bool focus = (GetForegroundWindow() == hwnd);
+            auto down = [&](int vk) -> bool {
+                return g_Input.msgKeys[vk] || (focus && ((GetAsyncKeyState(vk) & 0x8000) != 0));
+            };
+            uint8_t mod = 0;
+            if (down(VK_LCONTROL)) mod |= 0x01;
+            if (down(VK_LSHIFT)) mod |= 0x02;
+            if (down(VK_LMENU)) mod |= 0x04;
+            if (down(VK_LWIN)) mod |= 0x08;
+            if (down(VK_RCONTROL)) mod |= 0x10;
+            if (down(VK_RSHIFT)) mod |= 0x20;
+            if (down(VK_RMENU)) mod |= 0x40;
+            rep[0] = mod;
+            int n = 0;
+            auto addKey = [&](bool pressed, uint8_t code) {
+                if (pressed && n < 6) rep[2 + n++] = code;
+            };
+            for (int vk = 'A'; vk <= 'Z'; ++vk) addKey(down(vk), (uint8_t)(0x04 + (vk - 'A')));
+            for (int i = 0; i < 9; ++i) addKey(down('1' + i), (uint8_t)(0x1E + i));
+            addKey(down('0'), 0x27);
+            addKey(down(VK_RETURN), 0x28);
+            addKey(down(VK_ESCAPE), 0x29);
+            addKey(down(VK_BACK), 0x2A);
+            addKey(down(VK_TAB), 0x2B);
+            addKey(down(VK_SPACE), 0x2C);
+            for (int i = 0; i < 12; ++i) addKey(down(VK_F1 + i), (uint8_t)(0x3A + i));
+            addKey(down(VK_RIGHT), 0x4F);
+            addKey(down(VK_LEFT), 0x50);
+            addKey(down(VK_DOWN), 0x51);
+            addKey(down(VK_UP), 0x52);
+            addKey(down(VK_HOME), 0x4A);
+            addKey(down(VK_PRIOR), 0x4B);
+            addKey(down(VK_NEXT), 0x4E);
+            addKey(down(VK_END), 0x4D);
+            addKey(down(VK_DELETE), 0x4C);
+            addKey(down(VK_INSERT), 0x49);
+            return rep;
+        };
+        if (auto oh0 = g_Memory.ios.GetUsbOh0()) oh0->pollKeyboard = kbdReport;
+        if (auto hid = g_Memory.ios.GetUsbHid()) hid->pollKeyboard = kbdReport;
+    }
     if (auto stm = g_Memory.ios.GetStm()) {
         stm->onPowerOff = []() {
             Log("[STM] Shutdown ricevuto dal titolo su /dev/stm/immediate.");

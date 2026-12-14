@@ -86,6 +86,7 @@ public:
     virtual int32_t Seek(int32_t fd, int32_t offset, int32_t origin) = 0;
     virtual int32_t IOCtl(int32_t fd, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) = 0;
     virtual int32_t IOCtlV(int32_t fd, uint32_t cmd, uint32_t inCount, uint32_t outCount, const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) = 0;
+    virtual void BindHandle(int32_t /*fd*/, const std::string& /*path*/) {}
 
     // Indirizzi guest e memoria dell'ultima richiesta (settati da IOSIPCServer prima della dispatch):
     // servono ai device che devono scrivere puntatori guest nei buffer (es. SO addrinfo/hostent).
@@ -3116,6 +3117,517 @@ public:
     }
 };
 
+// =============================================================================
+// Tastiera HID USB virtuale condivisa dai device /dev/usb/oh0, /dev/usb/hid
+// (HIDv5) e /dev/usb/ven (nessun device vendor: enumerazione vuota, come un
+// sistema con solo una tastiera collegata). Descrittori in formato wire
+// little-endian; le varianti per GETDEVPARAMS hanno i campi a 16 bit BE.
+// =============================================================================
+struct VirtualUsbKeyboard {
+    static constexpr uint16_t VID = 0x057E;
+    static constexpr uint16_t PID = 0x0337;
+    static constexpr uint8_t DEVICE_DESC[18] = {
+        0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x08,
+        0x7E, 0x05, 0x37, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01};
+    static constexpr uint8_t CONFIG_DESC[41] = {
+        0x09, 0x02, 0x29, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32,             // config
+        0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, 0x2B, 0x00,             // HID
+        0x09, 0x04, 0x00, 0x00, 0x02, 0x03, 0x01, 0x01, 0x00,             // interface
+        0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x0A,                         // endpoint IN
+        0x07, 0x05, 0x01, 0x03, 0x08, 0x00, 0x0A};                        // endpoint OUT
+    static constexpr uint8_t HID_DESC[9] = {0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, 0x2B, 0x00};
+    static constexpr uint8_t REPORT_DESC[63] = {
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05, 0x75, 0x01,
+        0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0x95, 0x06,
+        0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0};
+
+    static void CopyBeDesc(uint8_t* dst, const uint8_t* src, size_t len, std::initializer_list<size_t> be16Offsets) {
+        std::memcpy(dst, src, len);
+        for (size_t off : be16Offsets) std::swap(dst[off], dst[off + 1]);
+    }
+
+    // Restituisce i byte trasferiti (>= 0) o -4 (IPC_EINVAL/stall) su richiesta non supportata.
+    static int32_t HandleControl(uint8_t reqType, uint8_t request, uint16_t value, uint16_t index,
+                                 uint8_t* data, uint32_t cap) {
+        const uint8_t dir = (uint8_t)((reqType >> 7) & 1u);
+        const uint8_t type = (uint8_t)((reqType >> 5) & 3u);
+        if (type == 0) { // standard
+            if (request == 6) { // GET_DESCRIPTOR
+                const uint8_t* src = nullptr;
+                size_t slen = 0;
+                switch (value >> 8) {
+                    case 1: src = DEVICE_DESC; slen = sizeof(DEVICE_DESC); break;
+                    case 2: src = CONFIG_DESC; slen = sizeof(CONFIG_DESC); break;
+                    case 0x21: src = HID_DESC; slen = sizeof(HID_DESC); break;
+                    case 0x22: src = REPORT_DESC; slen = sizeof(REPORT_DESC); break;
+                    default: return -4;
+                }
+                uint32_t n = (uint32_t)std::min<size_t>(slen, cap);
+                if (data && n) std::memcpy(data, src, n);
+                return (int32_t)n;
+            }
+            if (request == 9) return 0;  // SET_CONFIGURATION
+            if (request == 11) return (value & 0xFFu) == 0 ? 0 : -4; // SET_INTERFACE (solo alt 0)
+            if (request == 10) {         // GET_INTERFACE
+                if (data && cap >= 1) data[0] = 0;
+                return 1;
+            }
+            if (request == 0) { // GET_STATUS
+                if (data && cap >= 2) { data[0] = 0; data[1] = 0; }
+                return 2;
+            }
+            if (request == 1 || request == 5) return 0; // CLEAR_FEATURE / SET_FEATURE
+            return -4;
+        }
+        if (type == 1) { // class (HID)
+            if (dir == 0) return 0; // SET_PROTOCOL / SET_IDLE / SET_REPORT: accetta e scarta
+            if (request == 0x0A) { if (data && cap >= 1) data[0] = 0; return 1; } // GET_IDLE
+            if (request == 0x0B) { if (data && cap >= 1) data[0] = 1; return 1; } // GET_PROTOCOL (boot)
+            (void)index;
+            return -4;
+        }
+        return -4;
+    }
+};
+
+// =============================================================================
+// /dev/usb/oh0 (USBv0): root hub con una tastiera HID virtuale.
+// Root: GETRHDESCA, GETDEVLIST, RH port status, insertion hook (risposta
+// immediata se il device e' presente). Device fd (/dev/usb/oh0/vvvv/pppp):
+// CTRLMSG/INTRMSG per la tastiera; BLK/ISO non supportati (-4).
+// =============================================================================
+class DeviceUsbOh0 : public IOSDevice {
+public:
+    std::function<std::array<uint8_t, 8>()> pollKeyboard;
+    std::map<int32_t, uint64_t> fdVidPid; // fd -> (vid<<16|pid), 0 = root hub
+
+    void BindHandle(int32_t fd, const std::string& path) override {
+        uint64_t id = 0;
+        if (path.rfind("/dev/usb/oh0/", 0) == 0) {
+            unsigned v = 0, p = 0;
+            if (std::sscanf(path.c_str() + 13, "%x/%x", &v, &p) == 2) id = ((uint64_t)v << 16) | p;
+        }
+        fdVidPid[fd] = id;
+    }
+
+    int32_t Open(const std::string& path, uint32_t) override {
+        if (path == "/dev/usb/oh0") return 0;
+        if (path.rfind("/dev/usb/oh0/", 0) == 0) {
+            unsigned v = 0, p = 0;
+            if (std::sscanf(path.c_str() + 13, "%x/%x", &v, &p) == 2 &&
+                v == VirtualUsbKeyboard::VID && p == VirtualUsbKeyboard::PID)
+                return 0;
+        }
+        return -2; // IPC_ENOENT
+    }
+    int32_t Close(int32_t fd) override { fdVidPid.erase(fd); return 0; }
+    int32_t Read(int32_t, uint8_t*, uint32_t) override { return -1; }
+    int32_t Write(int32_t, const uint8_t*, uint32_t) override { return -1; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return -1; }
+
+    int32_t IOCtl(int32_t fd, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
+        const uint64_t id = VidPidOf(fd);
+        if (id == 0) {
+            if (cmd == 15) { // GETRHDESCA
+                if (!out || outLen != 4) return -4;
+                SysWr32(out, 0x02000302u);
+                return 0;
+            }
+            if (cmd == 31) { // CANCEL_INSERT_HOOK
+                if (!in || inLen != 4) return -4;
+                return 0;
+            }
+            return -4;
+        }
+        if (cmd == 26 || cmd == 5 || cmd == 6 || cmd == 29) return 0; // removal hook (immediato), suspend/resume/reset
+        return -4;
+    }
+
+    int32_t IOCtlV(int32_t fd, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        auto VecPtr = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        auto VecLen = [&](uint32_t i) -> uint32_t { return i < lens.size() ? lens[i] : 0; };
+        const uint64_t id = VidPidOf(fd);
+        if (id == 0) {
+            switch (cmd) {
+                case 12: { // GETDEVLIST
+                    if (inCount < 2 || outCount < 2) return -4;
+                    uint8_t* maxP = VecPtr(0);
+                    uint8_t* clsP = VecPtr(1);
+                    uint8_t* cntP = VecPtr(inCount);
+                    uint8_t* entP = VecPtr(inCount + 1);
+                    if (!maxP || !clsP || !cntP || !entP) return -4;
+                    const uint8_t maxEntries = *maxP;
+                    const uint8_t ifaceClass = *clsP;
+                    if (VecLen(inCount + 1) != (uint32_t)maxEntries * 8u) return -4;
+                    uint8_t count = 0;
+                    if ((ifaceClass == 0 || ifaceClass == 3) && maxEntries > 0) {
+                        SysWr32(entP + 0, 0);
+                        SysWr16(entP + 4, VirtualUsbKeyboard::VID);
+                        SysWr16(entP + 6, VirtualUsbKeyboard::PID);
+                        count = 1;
+                    }
+                    *cntP = count;
+                    return 0;
+                }
+                case 20: { // GETRHPORTSTATUS
+                    if (outCount < 1) return -4;
+                    uint8_t* o = VecPtr(inCount);
+                    if (o && VecLen(inCount) >= 1) o[0] = 0x01; // port connected
+                    if (o && VecLen(inCount) >= 2) o[1] = 0x00;
+                    return 0;
+                }
+                case 25: return 0; // SETRHPORTSTATUS
+                case 27: {         // DEVINSERTHOOK
+                    if (inCount < 2) return -4;
+                    uint16_t vid = SysRd16(VecPtr(0));
+                    uint16_t pid = SysRd16(VecPtr(1));
+                    return (vid == VirtualUsbKeyboard::VID && pid == VirtualUsbKeyboard::PID) ? 0 : -2;
+                }
+                case 30: { // DEVINSERTHOOKID
+                    if (inCount < 3 || outCount < 1) return -4;
+                    uint16_t vid = SysRd16(VecPtr(0));
+                    uint16_t pid = SysRd16(VecPtr(1));
+                    SysWr32(VecPtr(inCount), ((uint32_t)vid << 16) | pid);
+                    return (vid == VirtualUsbKeyboard::VID && pid == VirtualUsbKeyboard::PID) ? 0 : -2;
+                }
+                case 28: return 0; // DEVICECLASSCHANGE (device unico: nessun cambio)
+                default: return -4;
+            }
+        }
+        // Device fd: tastiera HID
+        switch (cmd) {
+            case 0: { // CTRLMSG (v0: 5 vettori in, 1 out)
+                if (inCount < 5 || outCount < 1) return -4;
+                uint8_t reqType = VecPtr(0) ? VecPtr(0)[0] : 0;
+                uint8_t request = VecPtr(1) ? VecPtr(1)[0] : 0;
+                uint16_t value = SysRd16(VecPtr(2));
+                uint16_t index = SysRd16(VecPtr(3));
+                (void)SysRd16(VecPtr(4)); // length dichiarata: prevale la dimensione del vettore out
+                return VirtualUsbKeyboard::HandleControl(reqType, request, value, index,
+                                                         VecPtr(inCount), VecLen(inCount));
+            }
+            case 2: { // INTRMSG
+                if (inCount < 2 || outCount < 1) return -4;
+                uint8_t endpoint = VecPtr(0) ? VecPtr(0)[0] : 0;
+                uint16_t length = SysRd16(VecPtr(1));
+                uint8_t* data = VecPtr(inCount);
+                uint32_t cap = VecLen(inCount);
+                if (endpoint == 0x81) {
+                    auto rep = KeyboardReport();
+                    uint32_t n = std::min<uint32_t>(std::min<uint32_t>(length, 8), cap);
+                    if (data && n) std::memcpy(data, rep.data(), n);
+                    return (int32_t)n;
+                }
+                if (endpoint == 0x01) return (int32_t)std::min<uint32_t>(length, cap); // OUT: scarta
+                return -4;
+            }
+            default: return -4; // BLK/LBLK/ISO non presenti sulla tastiera
+        }
+    }
+
+private:
+    uint64_t VidPidOf(int32_t fd) const {
+        auto it = fdVidPid.find(fd);
+        return it == fdVidPid.end() ? 0 : it->second;
+    }
+    std::array<uint8_t, 8> KeyboardReport() const {
+        if (pollKeyboard) return pollKeyboard();
+        return {};
+    }
+};
+
+// =============================================================================
+// Base comune USBv5 (/dev/usb/hid e /dev/usb/ven dal resource manager).
+// =============================================================================
+class DeviceUsbV5Base : public IOSDevice {
+public:
+    std::function<std::array<uint8_t, 8>()> pollKeyboard;
+
+    int32_t Open(const std::string&, uint32_t) override { return 0; }
+    int32_t Close(int32_t) override { return 0; }
+    int32_t Read(int32_t, uint8_t*, uint32_t) override { return -1; }
+    int32_t Write(int32_t, const uint8_t*, uint32_t) override { return -1; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return -1; }
+
+protected:
+    virtual bool HasKeyboard() const = 0;
+    virtual bool IsHid() const = 0;
+
+    std::array<uint8_t, 8> KeyboardReport() const {
+        if (pollKeyboard) return pollKeyboard();
+        return {};
+    }
+    static bool ValidDeviceId(const uint8_t* p) {
+        return p && p[1] == 0 && SysRd16(p + 2) == 0x21;
+    }
+    int32_t RootIOCtl(uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) {
+        switch (cmd) {
+            case 0: { // GETVERSION
+                if (inLen != 0 || !out || outLen != 0x20) return -4;
+                SysWr32(out, 0x50001u);
+                return 0;
+            }
+            case 1: { // GETDEVICECHANGE
+                if (!out || outLen != 0x180) return -4;
+                std::memset(out, 0, outLen);
+                if (!HasKeyboard()) return 0;
+                out[0] = 0; // reserved = interface number (HID) / 0xE7 (VEN, qui assente)
+                out[1] = 0; // index
+                SysWr16(out + 2, 0x21);
+                SysWr16(out + 4, VirtualUsbKeyboard::VID);
+                SysWr16(out + 6, VirtualUsbKeyboard::PID);
+                SysWr16(out + 8, 0x21);
+                out[10] = 0; // interface number
+                out[11] = 1; // num altsettings
+                return 1;
+            }
+            case 2: // SHUTDOWN
+                return (inLen == 0 && outLen == 0) ? 0 : -4;
+            case 6: return 0; // ATTACHFINISH
+            case 3: case 7: case 16: case 17: { // device ioctls
+                if (!in || inLen != 0x20 || !HasKeyboard() || !ValidDeviceId(in)) return -4;
+                if (cmd == 3) return GetDeviceParams(in, out, outLen);
+                if (cmd == 7) return in[8] == 0 ? 0 : -4; // SETALTERNATE (alt a offset 8)
+                return 0; // SUSPEND_RESUME / CANCELENDPOINT
+            }
+            default:
+                if (out && outLen > 0) std::memset(out, 0, outLen);
+                return 0; // default Dolphin: SUCCESS per HIDv5 e VEN
+        }
+    }
+    int32_t GetDeviceParams(const uint8_t* in, uint8_t* out, uint32_t outLen) {
+        if (!out || (IsHid() ? outLen != 0x60 : outLen != 0xC0)) return -4;
+        if (in[8] != 0) return -4; // alt_setting deve esistere (solo alt 0)
+        std::memset(out, 0, outLen);
+        SysWr32(out + 0, SysRd32(in + 0));
+        SysWr32(out + 4, 1);
+        if (IsHid()) {
+            CopyBeDesc(out + 36, VirtualUsbKeyboard::DEVICE_DESC, 18, {2, 8, 10, 12});
+            CopyBeDesc(out + 56, VirtualUsbKeyboard::CONFIG_DESC, 9, {2});
+            std::memcpy(out + 68, VirtualUsbKeyboard::CONFIG_DESC + 18, 9); // interface: nessun u16
+            CopyBeDesc(out + 80, VirtualUsbKeyboard::CONFIG_DESC + 27, 7, {4}); // endpoint IN
+            CopyBeDesc(out + 88, VirtualUsbKeyboard::CONFIG_DESC + 34, 7, {4}); // endpoint OUT
+        } else {
+            CopyBeDesc(out + 20, VirtualUsbKeyboard::DEVICE_DESC, 18, {2, 8, 10, 12});
+            CopyBeDesc(out + 40, VirtualUsbKeyboard::CONFIG_DESC, 9, {2});
+            std::memcpy(out + 52, VirtualUsbKeyboard::CONFIG_DESC + 18, 9);
+            CopyBeDesc(out + 64, VirtualUsbKeyboard::CONFIG_DESC + 27, 7, {4});
+            CopyBeDesc(out + 72, VirtualUsbKeyboard::CONFIG_DESC + 34, 7, {4});
+        }
+        return 0;
+    }
+    static void CopyBeDesc(uint8_t* dst, const uint8_t* src, size_t len, std::initializer_list<size_t> offs) {
+        VirtualUsbKeyboard::CopyBeDesc(dst, src, len, offs);
+    }
+};
+
+// /dev/usb/hid (HIDv5): la tastiera virtuale e' l'unico device HID.
+class DeviceUsbHid : public DeviceUsbV5Base {
+public:
+    int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
+        return RootIOCtl(cmd, in, inLen, out, outLen);
+    }
+    int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        auto VecPtr = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        if (cmd != 18 && cmd != 19) return -4;
+        if (inCount + outCount != 2) return -4;
+        uint8_t* par = VecPtr(0);
+        if (!HasKeyboard() || !ValidDeviceId(par)) return -4;
+        uint8_t* data = VecPtr(inCount);
+        uint32_t cap = inCount < lens.size() ? lens[inCount] : 0;
+        if (cmd == 18) { // CTRLMSG (v5: param@8..., data = vettore out)
+            return VirtualUsbKeyboard::HandleControl(par[8], par[9], SysRd16(par + 10), SysRd16(par + 12), data, cap);
+        }
+        // INTRMSG: campo a +8 != 0 -> endpoint OUT, altrimenti IN (come HIDv5 Dolphin)
+        if (SysRd32(par + 8) != 0) return (int32_t)cap;
+        auto rep = KeyboardReport();
+        uint32_t n = std::min<uint32_t>(8, cap);
+        if (data && n) std::memcpy(data, rep.data(), n);
+        return (int32_t)n;
+    }
+
+protected:
+    bool HasKeyboard() const override { return true; }
+    bool IsHid() const override { return true; }
+};
+
+// /dev/usb/ven (VEN): nessun device vendor collegato in questo sistema.
+class DeviceUsbVen : public DeviceUsbV5Base {
+public:
+    int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
+        return RootIOCtl(cmd, in, inLen, out, outLen);
+    }
+    int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>&, const std::vector<uint32_t>&) override {
+        (void)cmd; (void)inCount; (void)outCount;
+        return -4; // nessun device: lookup fallisce sempre (come Dolphin senza device)
+    }
+
+protected:
+    bool HasKeyboard() const override { return false; }
+    bool IsHid() const override { return false; }
+};
+
+// =============================================================================
+// /dev/net/ncd/manage: configurazione di rete Wii (config.dat in NAND).
+// =============================================================================
+class DeviceNetNcd : public IOSDevice {
+public:
+#pragma pack(push, 1)
+    struct ProxySettings {
+        uint8_t useProxy = 0;
+        uint8_t useProxyUserAndPass = 0;
+        uint8_t padding1[2]{};
+        uint8_t proxyName[255]{};
+        uint8_t padding2 = 0;
+        uint16_t proxyPort = 0;
+        uint8_t proxyUsername[32]{};
+        uint8_t padding3 = 0;
+        uint8_t proxyPassword[32]{};
+    };
+    struct ConnectionSettings {
+        uint8_t flags = 0;
+        uint8_t padding1[3]{};
+        uint8_t ip[4]{};
+        uint8_t netmask[4]{};
+        uint8_t gateway[4]{};
+        uint8_t dns1[4]{};
+        uint8_t dns2[4]{};
+        uint8_t padding2[2]{};
+        uint16_t mtu = 0;
+        uint8_t padding3[8]{};
+        ProxySettings proxySettings;
+        uint8_t padding4 = 0;
+        ProxySettings proxySettingsCopy;
+        uint8_t padding5[1297]{};
+        uint8_t ssid[32]{};
+        uint8_t padding6 = 0;
+        uint8_t ssidLength = 0;
+        uint8_t padding7[3]{};
+        uint8_t encryption = 0;
+        uint8_t padding8[3]{};
+        uint8_t keyLength = 0;
+        uint8_t unknown = 0;
+        uint8_t padding9 = 0;
+        uint8_t key[64]{};
+        uint8_t padding10[236]{};
+    };
+    struct ConfigData {
+        uint32_t version = 0;
+        uint8_t connType = 0; // 0 none, 1 wifi, 2 wired (enum Dolphin IF_*)
+        uint8_t linkTimeout = 0;
+        uint8_t nwc24Permission = 0;
+        uint8_t padding = 0;
+        ConnectionSettings connection[3];
+    };
+#pragma pack(pop)
+    static constexpr size_t CONFIG_SIZE = sizeof(ConfigData);
+
+    ConfigData config{};
+    uint32_t lockedFd = 0;
+    std::string configPath = "nand/shared2/sys/net/02/config.dat";
+
+    DeviceNetNcd() { LoadConfig(); }
+
+    void ResetDefaults() {
+        config = ConfigData{};
+        config.connType = 2; // IF_WIRED... nota: enum Dolphin IF_NONE=0, IF_WIFI=1, IF_WIRED=2
+        config.connection[0].flags = 1 | 2 | 4 | 32 | 128; // WIRED_IF|DNS_DHCP|IP_DHCP|TEST_OK|SELECTED
+    }
+
+    void LoadConfig() {
+        FILE* f = std::fopen(configPath.c_str(), "rb");
+        if (!f) { ResetDefaults(); return; }
+        size_t got = std::fread(&config, 1, sizeof(config), f);
+        std::fclose(f);
+        if (got < sizeof(config)) ResetDefaults();
+    }
+
+    void PersistConfig() {
+        std::error_code ec;
+        std::filesystem::path p(configPath);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+        FILE* f = std::fopen(configPath.c_str(), "wb");
+        if (!f) return;
+        std::fwrite(&config, 1, sizeof(config), f);
+        std::fclose(f);
+    }
+
+    int32_t Open(const std::string&, uint32_t) override { return 0; }
+    int32_t Close(int32_t) override { return 0; }
+    int32_t Read(int32_t, uint8_t*, uint32_t) override { return -1; }
+    int32_t Write(int32_t, const uint8_t*, uint32_t) override { return -1; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return -1; }
+    int32_t IOCtl(int32_t, uint32_t, const uint8_t*, uint32_t, uint8_t*, uint32_t) override { return -4; }
+
+    int32_t IOCtlV(int32_t fd, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        auto InPtr = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        auto InLen = [&](uint32_t i) -> uint32_t { return i < lens.size() ? lens[i] : 0; };
+        auto OutPtr = [&](uint32_t i) -> uint8_t* { return (inCount + i) < ptrs.size() ? ptrs[inCount + i] : nullptr; };
+        auto OutLen = [&](uint32_t i) -> uint32_t { return (inCount + i) < lens.size() ? lens[inCount + i] : 0; };
+        uint32_t commonResult = 0;
+        uint32_t commonVec = 0;
+        switch (cmd) {
+            case 1: { // LOCKWIRELESSDRIVER
+                if (outCount < 1 || OutLen(0) < 8) return -4;
+                if (lockedFd != 0) commonResult = (uint32_t)-4;
+                else {
+                    lockedFd = (uint32_t)fd;
+                    SysWr32(OutPtr(0) + 4, (uint32_t)fd);
+                }
+                break;
+            }
+            case 2: { // UNLOCKWIRELESSDRIVER
+                if (inCount < 1 || outCount < 1 || InLen(0) < 4 || OutLen(0) < 4) return -4;
+                uint32_t handle = SysRd32(InPtr(0));
+                if (handle == lockedFd) { lockedFd = 0; commonResult = 0; }
+                else commonResult = (uint32_t)-3;
+                break;
+            }
+            case 3: // GETCONFIG
+                if (outCount < 1) return -4;
+                if (OutPtr(0)) std::memcpy(OutPtr(0), &config, std::min<size_t>(OutLen(0), sizeof(config)));
+                commonVec = 1;
+                break;
+            case 4: // SETCONFIG
+                if (inCount < 1) return -4;
+                if (InPtr(0)) std::memcpy(&config, InPtr(0), std::min<size_t>(InLen(0), sizeof(config)));
+                break;
+            case 5: // READCONFIG
+                if (outCount < 1) return -4;
+                LoadConfig();
+                if (OutPtr(0)) std::memcpy(OutPtr(0), &config, std::min<size_t>(OutLen(0), sizeof(config)));
+                commonVec = 1;
+                break;
+            case 6: // WRITECONFIG
+                if (inCount < 1) return -4;
+                if (InPtr(0)) std::memcpy(&config, InPtr(0), std::min<size_t>(InLen(0), sizeof(config)));
+                PersistConfig();
+                break;
+            case 7: // GETLINKSTATUS (sempre collegato, wired)
+                if (outCount < 1) return -4;
+                if (OutPtr(0) && OutLen(0) >= 8) SysWr32(OutPtr(0) + 4, 3); // LINK_WIRED
+                break;
+            case 8: { // GETWIRELESSMACADDRESS
+                if (outCount < 2) return -4;
+                static const uint8_t mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+                if (OutPtr(1)) std::memcpy(OutPtr(1), mac, 6);
+                break;
+            }
+            default: break;
+        }
+        if (outCount > commonVec && OutPtr(commonVec)) {
+            SysWr32(OutPtr(commonVec), commonResult);
+            if (commonVec == 1 && OutLen(commonVec) >= 8) SysWr32(OutPtr(commonVec) + 4, commonResult);
+        }
+        return 0;
+    }
+};
+
 class IOSIPCServer {
 private:
     std::shared_ptr<DeviceDiscInterface> diDevice;
@@ -3128,6 +3640,10 @@ private:
     std::shared_ptr<DeviceSdio> sdioDevice;
     std::shared_ptr<DeviceNetIPTop> netIpTopDevice;
     std::shared_ptr<DeviceNetKd> netKdDevice;
+    std::shared_ptr<DeviceUsbOh0> usbOh0Device;
+    std::shared_ptr<DeviceUsbHid> usbHidDevice;
+    std::shared_ptr<DeviceUsbVen> usbVenDevice;
+    std::shared_ptr<DeviceNetNcd> netNcdDevice;
     std::unordered_map<std::string, std::shared_ptr<IOSDevice>> devices;
     std::shared_ptr<IOSDevice> fallbackStub;
     std::unordered_map<int32_t, std::shared_ptr<IOSDevice>> openHandles;
@@ -3164,6 +3680,10 @@ public:
         netIpTopDevice = std::make_shared<DeviceNetIPTop>();
         netKdDevice   = std::make_shared<DeviceNetKd>();
         netKdDevice->netTop = netIpTopDevice.get();
+        usbOh0Device  = std::make_shared<DeviceUsbOh0>();
+        usbHidDevice  = std::make_shared<DeviceUsbHid>();
+        usbVenDevice  = std::make_shared<DeviceUsbVen>();
+        netNcdDevice  = std::make_shared<DeviceNetNcd>();
 
         devices["/dev/di"]              = diDevice;
         devices["/dev/fs"]              = fsDevice;
@@ -3174,11 +3694,13 @@ public:
         devices["/dev/usb/oh0/57e/305"] = usbBtDevice;
         devices["/dev/stm/immediate"]   = stmDevice;
         devices["/dev/stm/eventhook"]   = stmDevice;
-        devices["/dev/usb/oh0"]         = fallbackStub;
-        devices["/dev/usb/ven"]         = fallbackStub;
-        devices["/dev/usb/hid"]         = fallbackStub;
+        devices["/dev/usb/oh0"]         = usbOh0Device;
+        devices["/dev/usb/ven"]         = usbVenDevice;
+        devices["/dev/usb/hid"]         = usbHidDevice;
         devices["/dev/net/kd/request"]  = netKdDevice;
         devices["/dev/net/ip/top"]      = netIpTopDevice;
+        devices["/dev/net/ncd"]         = netNcdDevice;
+        devices["/dev/net/ncd/manage"]  = netNcdDevice;
         devices["/dev/sdio"]            = sdioDevice;
     }
 
@@ -3186,6 +3708,10 @@ public:
     std::shared_ptr<DeviceStm> GetStm() const { return stmDevice; }
     std::shared_ptr<DeviceNetIPTop> GetNetIpTop() const { return netIpTopDevice; }
     std::shared_ptr<DeviceSdio> GetSdio() const { return sdioDevice; }
+    std::shared_ptr<DeviceUsbOh0> GetUsbOh0() const { return usbOh0Device; }
+    std::shared_ptr<DeviceUsbHid> GetUsbHid() const { return usbHidDevice; }
+    std::shared_ptr<DeviceUsbVen> GetUsbVen() const { return usbVenDevice; }
+    std::shared_ptr<DeviceNetNcd> GetNetNcd() const { return netNcdDevice; }
     bool TriggerPowerEvent() { return stmDevice && stmDevice->TriggerEvent(WiiStmEvent::POWER); }
     bool TriggerResetEvent(bool holdReset = true) { return stmDevice && stmDevice->TriggerEvent(WiiStmEvent::RESET, holdReset); }
     void ReleaseResetButton() { if (stmDevice) stmDevice->resetHeld.store(false, std::memory_order_relaxed); }
@@ -3296,6 +3822,8 @@ public:
                 bool isNandFile = false;
                 if (it != devices.end()) {
                     dev = it->second;
+                } else if (path.rfind("/dev/usb/oh0/", 0) == 0) {
+                    dev = usbOh0Device;
                 } else if (path.rfind("/title/", 0) == 0 || path.rfind("/shared2/", 0) == 0 ||
                            path.rfind("/sys/", 0) == 0 || path.rfind("/tmp/", 0) == 0 ||
                            path.rfind("/meta/", 0) == 0 || path.rfind("/import/", 0) == 0 ||
@@ -3311,6 +3839,7 @@ public:
                 } else {
                     int32_t handle = nextFd++;
                     openHandles[handle] = dev;
+                    dev->BindHandle(handle, path);
                     if (isNandFile) fsDevice->BindHandle(handle, path);
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)handle);
                 }

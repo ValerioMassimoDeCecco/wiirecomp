@@ -5,6 +5,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -323,12 +324,157 @@ void TestVi() {
 
 } // namespace
 
+void TestUsbOh0() {
+    DeviceUsbOh0 oh0;
+    oh0.pollKeyboard = []() -> std::array<uint8_t, 8> { return {0x02, 0, 0x04, 0x05, 0, 0, 0, 0}; };
+
+    // GETDEVLIST (root): in0=max count, in1=interface class, out0=count, out1=entries
+    uint8_t maxB = 4, clsB = 3, cntB = 0;
+    uint8_t entries[32]{};
+    CHECK(oh0.IOCtlV(0, 12, 2, 2, {&maxB, &clsB, &cntB, entries}, {1, 1, 1, 32}) == 0);
+    CHECK(cntB == 1);
+    CHECK(SysRd16(entries + 4) == VirtualUsbKeyboard::VID && SysRd16(entries + 6) == VirtualUsbKeyboard::PID);
+    clsB = 8;
+    cntB = 0xFF;
+    CHECK(oh0.IOCtlV(0, 12, 2, 2, {&maxB, &clsB, &cntB, entries}, {1, 1, 1, 32}) == 0);
+    CHECK(cntB == 0);
+
+    // GETRHDESCA
+    uint8_t rh[4]{};
+    CHECK(oh0.IOCtl(0, 15, nullptr, 0, rh, 4) == 0 && Rd32(rh) == 0x02000302u);
+
+    // Open per-device
+    CHECK(oh0.Open("/dev/usb/oh0/057e/0337", 0) == 0);
+    CHECK(oh0.Open("/dev/usb/oh0/1234/5678", 0) == -2);
+    oh0.BindHandle(7, "/dev/usb/oh0/057e/0337");
+
+    // CTRLMSG GET_DESCRIPTOR device (type 1)
+    uint8_t rt = 0x80, rq = 6;
+    uint8_t valB[2], idxB[2]{}, lenB[2];
+    SysWr16(valB, 0x0100);
+    SysWr16(lenB, 18);
+    uint8_t desc[64]{};
+    int32_t r = oh0.IOCtlV(7, 0, 5, 1, {&rt, &rq, valB, idxB, lenB, desc}, {1, 1, 2, 2, 2, 64});
+    CHECK(r == 18 && desc[0] == 0x12 && desc[1] == 0x01 && desc[8] == 0x7E && desc[9] == 0x05);
+
+    // GET_DESCRIPTOR config (type 2)
+    SysWr16(valB, 0x0200);
+    SysWr16(lenB, 41);
+    std::memset(desc, 0, sizeof(desc));
+    r = oh0.IOCtlV(7, 0, 5, 1, {&rt, &rq, valB, idxB, lenB, desc}, {1, 1, 2, 2, 2, 64});
+    CHECK(r == 41 && desc[0] == 9 && desc[1] == 2);
+
+    // INTRMSG IN (endpoint 0x81): report tastiera dal callback
+    uint8_t ep = 0x81;
+    uint8_t len16[2];
+    SysWr16(len16, 8);
+    uint8_t rep[16]{};
+    r = oh0.IOCtlV(7, 2, 2, 1, {&ep, len16, rep}, {1, 2, 16});
+    CHECK(r == 8 && rep[0] == 0x02 && rep[2] == 0x04 && rep[3] == 0x05);
+    std::printf("ok: USB OH0\n");
+}
+
+void TestUsbHidVen() {
+    DeviceUsbHid hid;
+    hid.pollKeyboard = []() -> std::array<uint8_t, 8> { return {0x02, 0, 0x04, 0x05, 0, 0, 0, 0}; };
+    DeviceUsbVen ven;
+
+    uint8_t out[0x20]{};
+    CHECK(hid.IOCtl(0, 0, nullptr, 0, out, sizeof(out)) == 0 && Rd32(out) == 0x50001u);
+    CHECK(hid.IOCtl(0, 0, nullptr, 0, out, 4) == -4);
+
+    uint8_t buf[0x180]{};
+    CHECK(hid.IOCtl(0, 1, nullptr, 0, buf, sizeof(buf)) == 1); // GETDEVICECHANGE: 1 device
+    CHECK(buf[1] == 0 && SysRd16(buf + 2) == 0x21 && SysRd16(buf + 4) == VirtualUsbKeyboard::VID &&
+          SysRd16(buf + 6) == VirtualUsbKeyboard::PID && buf[10] == 0 && buf[11] == 1);
+    uint8_t vbuf[0x180]{};
+    CHECK(ven.IOCtl(0, 1, nullptr, 0, vbuf, sizeof(vbuf)) == 0); // VEN: nessun device vendor
+
+    // GETDEVPARAMS (HID): descrittori BE agli offset documentati
+    uint8_t pin[0x20]{};
+    pin[1] = 0;
+    SysWr16(pin + 2, 0x21);
+    uint8_t pout[0x60]{};
+    CHECK(hid.IOCtl(0, 3, pin, sizeof(pin), pout, sizeof(pout)) == 0);
+    CHECK(SysRd16(pout + 36 + 8) == VirtualUsbKeyboard::VID);
+    CHECK(pout[56] == 9 && pout[57] == 2);
+    CHECK(pout[68 + 5] == 3);  // interface class HID
+    CHECK(pout[80] == 7 && pout[80 + 2] == 0x81); // endpoint IN
+    CHECK(pout[88] == 7 && pout[88 + 2] == 0x01); // endpoint OUT
+    pin[8] = 1;
+    CHECK(hid.IOCtl(0, 3, pin, sizeof(pin), pout, sizeof(pout)) == -4); // alt inesistente
+    pin[8] = 0;
+    uint8_t vout[0xC0]{};
+    CHECK(ven.IOCtl(0, 3, pin, sizeof(pin), vout, sizeof(vout)) == -4); // VEN: device sconosciuto
+
+    // CTRLMSG GET_DESCRIPTOR report (0x22) via HIDv5
+    uint8_t par[0x20]{};
+    SysWr16(par + 2, 0x21);
+    par[8] = 0x80; par[9] = 6;
+    SysWr16(par + 10, 0x2200);
+    uint8_t rdesc[64]{};
+    int32_t r = hid.IOCtlV(0, 18, 1, 1, {par, rdesc}, {0x20, 64});
+    CHECK(r == 63 && rdesc[0] == 0x05 && rdesc[1] == 0x01);
+
+    // INTRMSG IN via HIDv5 (par+8 == 0)
+    std::memset(par + 8, 0, 4);
+    uint8_t irep[8]{};
+    r = hid.IOCtlV(0, 19, 1, 1, {par, irep}, {0x20, 8});
+    CHECK(r == 8 && irep[0] == 0x02 && irep[2] == 0x04);
+    std::printf("ok: USB HID/VEN\n");
+}
+
+void TestNcd() {
+    const std::string path = "test_ncd_config.dat";
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    DeviceNetNcd ncd;
+    ncd.configPath = path;
+    ncd.LoadConfig();
+    CHECK(ncd.config.connType == 2 && ncd.config.connection[0].flags == 167);
+
+    uint8_t cfg[DeviceNetNcd::CONFIG_SIZE]{};
+    uint8_t res[8]{};
+    CHECK(ncd.IOCtlV(3, 3, 0, 2, {cfg, res}, {(uint32_t)sizeof(cfg), (uint32_t)sizeof(res)}) == 0); // GETCONFIG
+    CHECK(Rd32(res) == 0u && cfg[4] == 2 && cfg[8] == 167);
+
+    uint8_t cfg2[DeviceNetNcd::CONFIG_SIZE];
+    std::memcpy(cfg2, cfg, sizeof(cfg2));
+    cfg2[12] = 192; cfg2[13] = 168; cfg2[14] = 1; cfg2[15] = 50;
+    uint8_t res2[4]{};
+    CHECK(ncd.IOCtlV(3, 4, 1, 1, {cfg2, res2}, {(uint32_t)sizeof(cfg2), 4}) == 0); // SETCONFIG
+    CHECK(ncd.IOCtlV(3, 6, 1, 1, {cfg2, res2}, {(uint32_t)sizeof(cfg2), 4}) == 0); // WRITECONFIG
+
+    DeviceNetNcd ncd2;
+    ncd2.configPath = path;
+    ncd2.LoadConfig();
+    CHECK(ncd2.config.connection[0].ip[0] == 192 && ncd2.config.connection[0].ip[3] == 50);
+
+    uint8_t ls[8]{};
+    CHECK(ncd.IOCtlV(3, 7, 0, 1, {ls}, {8}) == 0 && Rd32(ls) == 0u && Rd32(ls + 4) == 3u); // LINK_WIRED
+
+    uint8_t mres[4]{}, macb[8]{};
+    CHECK(ncd.IOCtlV(3, 8, 0, 2, {mres, macb}, {4, 8}) == 0 && macb[0] == 0x02 && macb[5] == 0x01);
+
+    uint8_t lockout[8]{};
+    CHECK(ncd.IOCtlV(42, 1, 0, 1, {lockout}, {8}) == 0 && Rd32(lockout + 4) == 42u); // LOCK scrive fd
+    uint8_t unlockIn[4]{};
+    Wr32(unlockIn, 42);
+    uint8_t uout[4]{};
+    CHECK(ncd.IOCtlV(42, 2, 1, 1, {unlockIn, uout}, {4, 4}) == 0 && Rd32(uout) == 0u); // UNLOCK
+    std::filesystem::remove(path, ec);
+    std::printf("ok: NCD\n");
+}
+
 int main() {
     TestMotionPlus();
     TestSdio();
     TestNet();
     TestKd();
     TestVi();
+    TestUsbOh0();
+    TestUsbHidVen();
+    TestNcd();
     std::printf("ALL SYSTEM-IOS TESTS PASSED\n");
     return 0;
 }
