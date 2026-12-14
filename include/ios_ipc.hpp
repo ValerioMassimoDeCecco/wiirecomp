@@ -2058,9 +2058,11 @@ class DeviceES : public IOSDevice {
             if (!dirExists) return {};
             std::vector<uint32_t> present;
             for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                std::string fn = e.path().filename().string();
+                if (fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".app") == 0) fn.resize(fn.size() - 4);
                 char* endp = nullptr;
-                unsigned long v = std::strtoul(e.path().filename().string().c_str(), &endp, 16);
-                if (endp && *endp == '\0') present.push_back((uint32_t)v);
+                unsigned long v = std::strtoul(fn.c_str(), &endp, 16);
+                if (endp && *endp == '\0' && fn.size() == 8) present.push_back((uint32_t)v);
             }
             std::vector<uint32_t> kept;
             for (uint32_t id : ids)
@@ -2069,9 +2071,11 @@ class DeviceES : public IOSDevice {
         }
         if (dirExists) {
             for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                std::string fn = e.path().filename().string();
+                if (fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".app") == 0) fn.resize(fn.size() - 4);
                 char* endp = nullptr;
-                unsigned long v = std::strtoul(e.path().filename().string().c_str(), &endp, 16);
-                if (endp && *endp == '\0') ids.push_back((uint32_t)v);
+                unsigned long v = std::strtoul(fn.c_str(), &endp, 16);
+                if (endp && *endp == '\0' && fn.size() == 8) ids.push_back((uint32_t)v);
             }
             std::sort(ids.begin(), ids.end());
         }
@@ -2099,6 +2103,102 @@ class DeviceES : public IOSDevice {
         }
         std::sort(out.begin(), out.end());
         return out;
+    }
+
+    struct ContentHandle {
+        std::string hostPath;
+        uint32_t offset = 0;
+        bool writable = false;
+    };
+    std::map<int32_t, ContentHandle> contentHandles;
+    uint64_t launchedTid = 0;
+
+    // Stato dell'importazione titolo in corso (ADDTITLE*/ADDCONTENT*).
+    bool importActive = false;
+    uint64_t importTid = 0;
+    std::vector<uint8_t> importTmd;
+    bool importContentValid = false;
+    uint32_t importContentId = 0;
+    std::vector<uint8_t> importBuffer;
+
+    static std::string Hex8(uint32_t v) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%08x", v);
+        return buf;
+    }
+
+    std::string ContentHostPath(uint64_t tid, uint32_t cid) const {
+        return nandRoot + TitleDirRel(tid) + "/content/" + Hex8(cid) + ".app";
+    }
+
+    std::string ImportDirRel(uint64_t tid) const {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "/import/%08x/%08x", (uint32_t)(tid >> 32), (uint32_t)tid);
+        return buf;
+    }
+
+    static bool CanDeleteTitle(uint64_t tid) {
+        // IOS non consente di cancellare i titoli di sistema bassi (hi=1, lo<=0x101).
+        return (uint32_t)(tid >> 32) != 1u || (uint32_t)tid > 0x101u;
+    }
+
+    static bool TmdRecordAt(const uint8_t* tmd, size_t sz, uint32_t index,
+                            uint32_t* idOut, uint16_t* typeOut, uint64_t* sizeOut) {
+        if (!tmd || sz < TMD_HEADER_SIZE) return false;
+        if (index >= Rd16(tmd + 0x1DE)) return false;
+        size_t off = (size_t)TMD_HEADER_SIZE + 36ull * index;
+        if (off + 36 > sz) return false;
+        *idOut = Rd32(tmd + off);
+        *typeOut = Rd16(tmd + off + 6);
+        *sizeOut = Rd64(tmd + off + 8);
+        return true;
+    }
+
+    static bool TmdRecordById(const uint8_t* tmd, size_t sz, uint32_t cid,
+                              uint32_t* idOut, uint16_t* typeOut, uint64_t* sizeOut) {
+        if (!tmd || sz < TMD_HEADER_SIZE) return false;
+        uint32_t num = Rd16(tmd + 0x1DE);
+        for (uint32_t i = 0; i < num; ++i) {
+            uint32_t id = 0; uint16_t ty = 0; uint64_t size = 0;
+            if (!TmdRecordAt(tmd, sz, i, &id, &ty, &size)) return false;
+            if (id == cid) { *idOut = id; *typeOut = ty; *sizeOut = size; return true; }
+        }
+        return false;
+    }
+
+    static bool WriteWholeFile(const std::string& hostPath, const uint8_t* data, size_t len) {
+        std::error_code ec;
+        std::filesystem::path p(hostPath);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+        std::ofstream f(hostPath, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        if (len && data) f.write(reinterpret_cast<const char*>(data), (std::streamsize)len);
+        return (bool)f;
+    }
+
+    int32_t ReadContentHandle(ContentHandle& h, uint8_t* dst, uint32_t len) {
+        std::ifstream f(h.hostPath, std::ios::binary);
+        if (!f) return FS_ENOENT;
+        f.seekg(h.offset, std::ios::beg);
+        if (len) f.read(reinterpret_cast<char*>(dst), len);
+        int32_t got = (int32_t)f.gcount();
+        if (got > 0) h.offset += (uint32_t)got;
+        return got;
+    }
+
+    // Apre (in lettura) il contenuto `index` del TMD del titolo; ritorna il cfd o un errore ES/FS.
+    int32_t OpenContentByIndexTid(uint64_t tid, uint32_t index) {
+        std::vector<uint8_t> tmd;
+        if (!FindTmdForTitle(tid, tmd)) return FS_ENOENT;
+        uint32_t cid = 0; uint16_t ctype = 0; uint64_t csize = 0;
+        if (!TmdRecordAt(tmd.data(), tmd.size(), index, &cid, &ctype, &csize)) return ES_EINVAL;
+        std::string path = ContentHostPath(tid, cid);
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) return FS_ENOENT;
+        int32_t fd = 0;
+        while (contentHandles.find(fd) != contentHandles.end()) ++fd;
+        contentHandles[fd] = ContentHandle{path, 0, false};
+        return fd;
     }
 
 public:
@@ -2141,16 +2241,28 @@ public:
         auto TidIn0 = [&]() -> uint64_t { return (in0 && VecLen(0) >= 8) ? Rd64(in0) : discTid; };
 
         switch (cmd) {
-        case 0x07: // IOCTL_ES_GETDEVICEID (0x0B tenuto come alias per vecchie libogc)
-        case 0x0B:
+        case 0x07: // IOCTL_ES_GETDEVICEID
             if (out0 && out0Len >= 4) Wr32(out0, 0x04030201u);
             return 0;
-        case 0x08: // IOCTL_ES_LAUNCH: con vettori di input e' un lancio (stub);
-                   // senza input lo trattiamo come la storica GetTitleId.
-            if (inCount >= 1) return 0;
+        case 0x0B: { // IOCTL_ES_CLOSECONTENT: in0 cfd (la forma senza input resta GetDeviceID storica)
+            if (inCount >= 1 && VecIn(0) && VecLen(0) >= 4) {
+                int32_t cfd = (int32_t)Rd32(VecIn(0));
+                auto it = contentHandles.find(cfd);
+                if (it == contentHandles.end()) return ES_EINVAL;
+                contentHandles.erase(it);
+                return 0;
+            }
+            if (out0 && out0Len >= 4) Wr32(out0, 0x04030201u);
+            return 0;
+        }
+        case 0x08: // IOCTL_ES_LAUNCH: fissa il titolo attivo (contesto per OpenActiveTitleContent)
+            if (inCount >= 1) {
+                launchedTid = (VecIn(0) && VecLen(0) >= 8) ? Rd64(VecIn(0)) : discTid;
+                return 0;
+            }
             [[fallthrough]];
         case 0x20: // IOCTL_ES_GETTITLEID
-            if (out0 && out0Len >= 8) Wr64(out0, discTid);
+            if (out0 && out0Len >= 8) Wr64(out0, launchedTid ? launchedTid : discTid);
             return 0;
         case 0x21: // IOCTL_ES_SETUID: uid dal ticket view, non usato dal nostro modello
             return 0;
@@ -2326,6 +2438,218 @@ public:
             }
             return 0;
         }
+        case 0x24: { // IOCTL_ES_OPENCONTENT: in0 title_id, in1 ticket view (ignorata), in2 indice
+            uint64_t tid = TidIn0();
+            uint32_t index = (inCount >= 3 && VecIn(2) && VecLen(2) >= 4) ? Rd32(VecIn(2)) : 0u;
+            return OpenContentByIndexTid(tid, index);
+        }
+        case 0x09: { // IOCTL_ES_OPEN_ACTIVE_TITLE_CONTENT: in0 indice del titolo attivo
+            uint32_t index = (VecIn(0) && VecLen(0) >= 4) ? Rd32(VecIn(0)) : 0u;
+            uint64_t tid = launchedTid ? launchedTid : discTid;
+            std::vector<uint8_t> tmd;
+            if (!FindTmdForTitle(tid, tmd)) return ES_EINVAL; // nessun titolo attivo
+            return OpenContentByIndexTid(tid, index);
+        }
+        case 0x0A: { // IOCTL_ES_READCONTENT: in0 cfd, out0 buffer -> ritorna i byte letti
+            if (!VecIn(0) || VecLen(0) < 4) return ES_EINVAL;
+            int32_t cfd = (int32_t)Rd32(VecIn(0));
+            auto it = contentHandles.find(cfd);
+            if (it == contentHandles.end()) return ES_EINVAL;
+            if (!out0 || out0Len == 0) return 0;
+            return ReadContentHandle(it->second, out0, out0Len);
+        }
+        case 0x23: { // IOCTL_ES_SEEKCONTENT: in0 cfd, in1 offset, in2 modo (0 set, 1 cur, 2 end)
+            if (!VecIn(0) || VecLen(0) < 4 || inCount < 3 || !VecIn(1) || VecLen(1) < 4 || !VecIn(2) || VecLen(2) < 4)
+                return ES_EINVAL;
+            int32_t cfd = (int32_t)Rd32(VecIn(0));
+            auto it = contentHandles.find(cfd);
+            if (it == contentHandles.end()) return ES_EINVAL;
+            int32_t off = (int32_t)Rd32(VecIn(1));
+            uint32_t mode = Rd32(VecIn(2));
+            if (mode > 2) return ES_EINVAL;
+            std::error_code ec;
+            uint64_t fsz = std::filesystem::file_size(it->second.hostPath, ec);
+            if (ec) fsz = 0;
+            int64_t np = (mode == 0) ? off : (mode == 1) ? ((int64_t)it->second.offset + off) : ((int64_t)fsz + off);
+            if (np < 0) np = 0;
+            it->second.offset = (uint32_t)np;
+            return (int32_t)np;
+        }
+        case 0x01: { // IOCTL_ES_ADDTICKET: in0 ticket; certificati in in1/in2 (ignorati)
+            if (!VecIn(0) || VecLen(0) < TICKET_SIZE) return ES_EINVAL;
+            uint64_t tid = Rd64(VecIn(0) + 0x1DC);
+            std::string path = nandRoot + TitleDirRel(tid) + "/content/title.tik";
+            return WriteWholeFile(path, VecIn(0), VecLen(0)) ? 0 : ES_EINVAL;
+        }
+        case 0x2B: { // IOCTL_ES_ADDTMD: in0 TMD -> contesto di importazione
+            if (!VecIn(0) || VecLen(0) < TMD_HEADER_SIZE || VecLen(0) > TMD_MAX_SIZE) return ES_EINVAL;
+            uint32_t num = Rd16(VecIn(0) + 0x1DE);
+            if ((size_t)VecLen(0) < (size_t)TMD_HEADER_SIZE + 36ull * num) return ES_EINVAL;
+            importTmd.assign(VecIn(0), VecIn(0) + VecLen(0));
+            importTid = Rd64(importTmd.data() + 0x18C);
+            return 0;
+        }
+        case 0x02: { // IOCTL_ES_ADDTITLESTART: in0 TMD, in1 certificati, in2/in3 (ignorati)
+            if (importActive) return ES_EINVAL;
+            std::vector<uint8_t> tmd;
+            if (VecIn(0) && VecLen(0) >= TMD_HEADER_SIZE) tmd.assign(VecIn(0), VecIn(0) + VecLen(0));
+            else tmd = importTmd;
+            if (tmd.size() < TMD_HEADER_SIZE) return ES_EINVAL;
+            uint64_t tid = Rd64(tmd.data() + 0x18C);
+            std::vector<uint8_t> tik;
+            if (!FindTicketForTitle(tid, tik)) return ES_EINVAL; // serve il ticket (ES_NO_TICKET in IOS)
+            std::error_code ec;
+            std::filesystem::remove_all(nandRoot + ImportDirRel(tid), ec); // import stale precedente
+            if (!WriteWholeFile(nandRoot + ImportDirRel(tid) + "/content/title.tmd", tmd.data(), tmd.size()))
+                return ES_EINVAL;
+            importActive = true;
+            importTid = tid;
+            importTmd = tmd;
+            importContentValid = false;
+            importBuffer.clear();
+            return 0;
+        }
+        case 0x03: { // IOCTL_ES_ADDCONTENTSTART: in0 title_id, in1 content_id
+            if (!importActive || importContentValid) return ES_EINVAL;
+            importContentId = (VecIn(1) && VecLen(1) >= 4) ? Rd32(VecIn(1)) : 0u;
+            importBuffer.clear();
+            importContentValid = true;
+            return 0;
+        }
+        case 0x04: { // IOCTL_ES_ADDCONTENTDATA: in0 fd (ignorato), in1 dati
+            if (!importContentValid) return ES_EINVAL;
+            if (VecIn(1) && VecLen(1)) importBuffer.insert(importBuffer.end(), VecIn(1), VecIn(1) + VecLen(1));
+            return 0;
+        }
+        case 0x05: { // IOCTL_ES_ADDCONTENTFINISH: in0 fd (ignorato)
+            // Modello minimo: niente decifratura con title key ne' verifica SHA1;
+            // si controlla solo la dimensione rispetto al record TMD.
+            if (!importActive || !importContentValid) return ES_EINVAL;
+            uint32_t rid = 0; uint16_t rtype = 0; uint64_t rsize = 0;
+            bool haveRec = TmdRecordById(importTmd.data(), importTmd.size(), importContentId, &rid, &rtype, &rsize);
+            importContentValid = false;
+            if (haveRec && rsize != importBuffer.size()) { importBuffer.clear(); return ES_EINVAL; }
+            std::string path = nandRoot + ImportDirRel(importTid) + "/content/" + Hex8(importContentId) + ".app";
+            bool ok = WriteWholeFile(path, importBuffer.data(), importBuffer.size());
+            importBuffer.clear();
+            return ok ? 0 : ES_EINVAL;
+        }
+        case 0x06: { // IOCTL_ES_ADDTITLEFINISH
+            if (!importActive || importContentValid) return ES_EINVAL;
+            uint64_t tid = importTid;
+            // Per i titoli di sistema IOS verifica i contenuti richiesti (non opzionali/condivisi)
+            if ((uint32_t)(tid >> 32) == 1u && (uint32_t)tid <= 0x101u) {
+                uint32_t num = Rd16(importTmd.data() + 0x1DE);
+                for (uint32_t i = 0; i < num; ++i) {
+                    uint32_t cid = 0; uint16_t rtype = 0; uint64_t rsz = 0;
+                    if (!TmdRecordAt(importTmd.data(), importTmd.size(), i, &cid, &rtype, &rsz)) break;
+                    if (rtype & 0x4000) continue; // optional
+                    if (rtype & 0x8000) continue; // shared: assunto presente
+                    std::error_code ec;
+                    std::string p = nandRoot + ImportDirRel(tid) + "/content/" + Hex8(cid) + ".app";
+                    if (!std::filesystem::exists(p, ec)) return ES_EINVAL;
+                }
+            }
+            std::error_code ec;
+            std::string src = nandRoot + ImportDirRel(tid);
+            std::string dst = nandRoot + TitleDirRel(tid);
+            if (!std::filesystem::is_directory(src, ec)) return ES_EINVAL;
+            // Fusione dello staging in /title (preserva il ticket gia' installato da ADDTICKET)
+            for (const auto& e : std::filesystem::recursive_directory_iterator(src, ec)) {
+                std::string rel = std::filesystem::relative(e.path(), src, ec).string();
+                if (ec) return ES_EINVAL;
+                std::filesystem::path target = std::filesystem::path(dst) / rel;
+                if (e.is_directory(ec)) {
+                    std::filesystem::create_directories(target, ec);
+                } else {
+                    std::filesystem::create_directories(target.parent_path(), ec);
+                    std::filesystem::copy_file(e.path(), target, std::filesystem::copy_options::overwrite_existing, ec);
+                }
+                if (ec) return ES_EINVAL;
+            }
+            std::filesystem::remove_all(src, ec);
+            if (ec) return ES_EINVAL;
+            importActive = false;
+            importTid = 0;
+            importTmd.clear();
+            importBuffer.clear();
+            return 0;
+        }
+        case 0x2F: { // IOCTL_ES_ADDTITLECANCEL
+            if (importContentValid) return ES_EINVAL;
+            if (importActive) {
+                std::error_code ec;
+                std::filesystem::remove_all(nandRoot + ImportDirRel(importTid), ec);
+            }
+            importActive = false;
+            importTid = 0;
+            importTmd.clear();
+            importBuffer.clear();
+            return 0;
+        }
+        case 0x17: { // IOCTL_ES_DELETETITLE: in0 title_id
+            if (!VecIn(0) || VecLen(0) < 8) return ES_EINVAL;
+            uint64_t tid = Rd64(VecIn(0));
+            if (!CanDeleteTitle(tid)) return ES_EINVAL;
+            std::string path = nandRoot + TitleDirRel(tid);
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec)) return FS_ENOENT;
+            std::filesystem::remove_all(path, ec);
+            return ec ? ES_EINVAL : 0;
+        }
+        case 0x18: { // IOCTL_ES_DELETETICKET: in0 ticket view
+            if (!VecIn(0) || VecLen(0) < TICKET_VIEW_SIZE) return ES_EINVAL;
+            uint64_t tid = Rd64(VecIn(0) + 16);
+            if (!CanDeleteTitle(tid)) return ES_EINVAL;
+            std::string path = nandRoot + TitleDirRel(tid) + "/content/title.tik";
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec)) return FS_ENOENT;
+            std::vector<uint8_t> tik;
+            if (ReadWholeFile(path, tik) && tik.size() >= TICKET_SIZE) {
+                if (Rd64(tik.data() + 0x1D0) != Rd64(VecIn(0) + 4)) return FS_ENOENT;
+            }
+            std::filesystem::remove(path, ec);
+            return ec ? ES_EINVAL : 0;
+        }
+        case 0x22: { // IOCTL_ES_DELETETITLECONTENT: in0 title_id (rimuove i contenuti .app)
+            if (!VecIn(0) || VecLen(0) < 8) return ES_EINVAL;
+            uint64_t tid = Rd64(VecIn(0));
+            if (!CanDeleteTitle(tid)) return ES_EINVAL;
+            std::string dir = nandRoot + TitleDirRel(tid) + "/content";
+            std::error_code ec;
+            if (!std::filesystem::is_directory(dir, ec)) return FS_ENOENT;
+            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                std::string fn = e.path().filename().string();
+                if (fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".app") == 0)
+                    std::filesystem::remove(e.path(), ec);
+            }
+            return 0;
+        }
+        case 0x3E: { // IOCTL_ES_DELETE_CONTENT: in0 title_id, in1 content_id
+            if (!VecIn(0) || VecLen(0) < 8 || inCount < 2 || !VecIn(1) || VecLen(1) < 4) return ES_EINVAL;
+            uint64_t tid = Rd64(VecIn(0));
+            uint32_t cid = Rd32(VecIn(1));
+            if (!CanDeleteTitle(tid)) return ES_EINVAL;
+            std::vector<uint8_t> tmd;
+            if (!FindTmdForTitle(tid, tmd)) return FS_ENOENT;
+            uint32_t rid = 0; uint16_t rtype = 0; uint64_t rsize = 0;
+            if (!TmdRecordById(tmd.data(), tmd.size(), cid, &rid, &rtype, &rsize)) return ES_EINVAL;
+            std::string path = ContentHostPath(tid, cid);
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec)) return FS_ENOENT;
+            std::filesystem::remove(path, ec);
+            return ec ? ES_EINVAL : 0;
+        }
+        case 0x38: { // IOCTL_ES_DELETESHAREDCONTENT: in0 SHA1 (20 byte) -> file in shared2/
+            if (!VecIn(0) || VecLen(0) < 20) return ES_EINVAL;
+            std::string hex;
+            hex.reserve(40);
+            for (int i = 0; i < 20; ++i) { char b[4]; std::snprintf(b, sizeof(b), "%02x", VecIn(0)[i]); hex += b; }
+            std::error_code ec;
+            std::filesystem::remove(nandRoot + "/shared2/" + hex + ".app", ec);
+            std::filesystem::remove(nandRoot + "/shared2/" + hex, ec);
+            return 0;
+        }
         case 0x16: // IOCTL_ES_GETCONSUMPTION: consumo sempre 0 (buffer gia' azzerati)
             return 0;
         case 0x2E: // IOCTL_ES_GETBOOT2VERSION
@@ -2335,8 +2659,9 @@ public:
             return 0;
         case 0x1C: // IOCTL_ES_DIVERIFY
         case 0x3B: // IOCTL_ES_DIVERIFY_WITH_VIEW
-            // Verifica firme non implementata: accetta se ticket+TMD sono presenti.
-            return inCount >= 2 ? 0 : ES_EINVAL;
+            // In Dolphin l'ioctl DIVERIFY ritorna sempre ES_EINVAL (la verifica vera
+            // avviene solo internamente in Launch/import, qui non implementata).
+            return ES_EINVAL;
         case 0x43: { // IOCTL_ES_GET_TICKET_SIZE_FROM_VIEW
             if (!in0 || VecLen(0) < 24) return ES_EINVAL;
             uint64_t tid = Rd64(in0 + 16);

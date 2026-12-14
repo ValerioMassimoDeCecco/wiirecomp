@@ -883,6 +883,202 @@ void TestEsViewsIoctls() {
     std::printf("ok: ES views/niche ioctls\n");
 }
 
+void TestEsContentIoctls() {
+    DiscImageReader disc;
+    disc.isOpen = true;
+    disc.isWiiDisc = true;
+    disc.gameId = "AAAA01";
+    DeviceES es;
+    es.disc = &disc;
+    es.nandRoot = "test_nand_es3";
+    std::error_code ec;
+    std::filesystem::remove_all("test_nand_es3", ec);
+
+    auto Put64 = [](uint8_t* p, uint64_t v) {
+        Wr32(p, (uint32_t)(v >> 32));
+        Wr32(p + 4, (uint32_t)v);
+    };
+    auto MakeTmd = [&](uint64_t tid, const std::vector<std::pair<uint32_t, uint64_t>>& contents) {
+        std::vector<uint8_t> tmd(0x1E4 + 36 * contents.size(), 0);
+        Put64(tmd.data() + 0x18C, tid);
+        uint32_t num = (uint32_t)contents.size();
+        tmd[0x1DE] = (uint8_t)(num >> 8);
+        tmd[0x1DF] = (uint8_t)num;
+        for (size_t i = 0; i < contents.size(); ++i) {
+            uint8_t* rec = tmd.data() + 0x1E4 + 36 * i;
+            Wr32(rec, contents[i].first);
+            rec[7] = 1; // type: normale (non optional, non shared)
+            Put64(rec + 8, contents[i].second);
+        }
+        return tmd;
+    };
+    auto WriteBytes = [](const std::string& path, const uint8_t* data, size_t len) {
+        std::filesystem::path p(path);
+        std::error_code e2;
+        std::filesystem::create_directories(p.parent_path(), e2);
+        FILE* f = std::fopen(path.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (len) CHECK(std::fwrite(data, 1, len, f) == len);
+        std::fclose(f);
+    };
+    auto WriteText = [&](const std::string& path, const char* txt) {
+        WriteBytes(path, reinterpret_cast<const uint8_t*>(txt), std::strlen(txt));
+    };
+
+    // Titolo AAAA in NAND con due contenuti .app
+    const uint64_t tidA = 0x0001000041414141ULL;
+    auto tmdA = MakeTmd(tidA, {{1, 5}, {2, 3}});
+    es.discTmd = tmdA; // il TMD del titolo attivo (disco) per OpenContent deterministico
+    WriteBytes("test_nand_es3/title/00010000/41414141/content/title.tmd", tmdA.data(), tmdA.size());
+    WriteText("test_nand_es3/title/00010000/41414141/content/00000001.app", "HELLO");
+    WriteText("test_nand_es3/title/00010000/41414141/content/00000002.app", "BYE");
+
+    uint8_t tidAb[8];
+    Put64(tidAb, tidA);
+    uint8_t viewD[0xD8]{};
+    uint8_t idx0[4]{};
+    uint8_t idx1[4];
+    Wr32(idx1, 1);
+    uint8_t idx5[4];
+    Wr32(idx5, 5);
+
+    // OPENCONTENT (title_id, ticket view ignorata, indice) -> cfd come ritorno IPC
+    int32_t cfd = es.IOCtlV(5, 0x24, 3, 0, {tidAb, viewD, idx0}, {8, 0xD8, 4});
+    CHECK(cfd == 0);
+    uint8_t cfdB[4];
+    Wr32(cfdB, (uint32_t)cfd);
+    uint8_t buf[8]{};
+    CHECK(es.IOCtlV(5, 0x0A, 1, 1, {cfdB, buf}, {4, 5}) == 5 && std::memcmp(buf, "HELLO", 5) == 0);
+
+    // SEEKCONTENT set/cur/end
+    uint8_t off1[4];
+    Wr32(off1, 1);
+    uint8_t mode0[4]{};
+    uint8_t mode2[4];
+    Wr32(mode2, 2);
+    uint8_t offM1[4];
+    Wr32(offM1, 0xFFFFFFFFu);
+    CHECK(es.IOCtlV(5, 0x23, 3, 0, {cfdB, off1, mode0}, {4, 4, 4}) == 1);
+    uint8_t buf4[4]{};
+    CHECK(es.IOCtlV(5, 0x0A, 1, 1, {cfdB, buf4}, {4, 4}) == 4 && std::memcmp(buf4, "ELLO", 4) == 0);
+    CHECK(es.IOCtlV(5, 0x23, 3, 0, {cfdB, offM1, mode2}, {4, 4, 4}) == 4);
+    uint8_t buf1[1]{};
+    CHECK(es.IOCtlV(5, 0x0A, 1, 1, {cfdB, buf1}, {4, 1}) == 1 && buf1[0] == 'O');
+
+    // CLOSECONTENT, poi lettura su handle chiuso -> ES_EINVAL
+    CHECK(es.IOCtlV(5, 0x0B, 1, 0, {cfdB}, {4}) == 0);
+    CHECK(es.IOCtlV(5, 0x0A, 1, 1, {cfdB, buf}, {4, 5}) == -1017);
+
+    // Errori: indice fuori range, titolo senza TMD
+    CHECK(es.IOCtlV(5, 0x24, 3, 0, {tidAb, viewD, idx5}, {8, 0xD8, 4}) == -1017);
+    uint8_t tidU[8];
+    Put64(tidU, 0x0001000099999999ULL);
+    CHECK(es.IOCtlV(5, 0x24, 3, 0, {tidU, viewD, idx0}, {8, 0xD8, 4}) == -106);
+
+    // OPEN_ACTIVE_TITLE_CONTENT sul titolo del disco, poi LAUNCH + GETTITLEID
+    int32_t cfd2 = es.IOCtlV(5, 0x09, 1, 0, {idx1}, {4});
+    CHECK(cfd2 == 0);
+    uint8_t cfd2B[4];
+    Wr32(cfd2B, (uint32_t)cfd2);
+    uint8_t buf3[3]{};
+    CHECK(es.IOCtlV(5, 0x0A, 1, 1, {cfd2B, buf3}, {4, 3}) == 3 && std::memcmp(buf3, "BYE", 3) == 0);
+    CHECK(es.IOCtlV(5, 0x0B, 1, 0, {cfd2B}, {4}) == 0);
+    CHECK(es.IOCtlV(5, 0x08, 2, 0, {tidAb, viewD}, {8, 0xD8}) == 0); // LAUNCH
+    uint8_t tb[8]{};
+    CHECK(es.IOCtlV(5, 0x20, 0, 1, {tb}, {8}) == 0);
+    CHECK((((uint64_t)Rd32(tb) << 32) | Rd32(tb + 4)) == tidA);
+
+    // ---- Importazione minima del titolo XXXX ----
+    const uint64_t tidX = 0x0001000058585858ULL;
+    auto tmdX = MakeTmd(tidX, {{7, 4}});
+    std::vector<uint8_t> tikX(0x2A4, 0);
+    Put64(tikX.data() + 0x1D0, 0xAABBCCDDEEFF0011ULL); // ticket_id
+    Put64(tikX.data() + 0x1DC, tidX);                   // title_id
+    uint8_t tidXb[8];
+    Put64(tidXb, tidX);
+    uint8_t certD[4]{};
+    uint8_t viewX[0xD8]{};
+
+    // ADDTICKET -> content/title.tik in NAND
+    CHECK(es.IOCtlV(5, 0x01, 3, 0, {tikX.data(), certD, certD}, {(uint32_t)tikX.size(), 4, 4}) == 0);
+    CHECK(std::filesystem::exists("test_nand_es3/title/00010000/58585858/content/title.tik", ec));
+    // ADDTMD -> contesto
+    CHECK(es.IOCtlV(5, 0x2B, 1, 0, {tmdX.data()}, {(uint32_t)tmdX.size()}) == 0);
+    // ADDTITLESTART -> staging /import con title.tmd
+    CHECK(es.IOCtlV(5, 0x02, 4, 0, {tmdX.data(), certD, viewX, certD}, {(uint32_t)tmdX.size(), 4, 0xD8, 4}) == 0);
+    CHECK(std::filesystem::exists("test_nand_es3/import/00010000/58585858/content/title.tmd", ec));
+    // ADDCONTENTSTART/DATA/FINISH (id=7, "ABCD")
+    uint8_t cid7[4];
+    Wr32(cid7, 7);
+    CHECK(es.IOCtlV(5, 0x03, 2, 0, {tidXb, cid7}, {8, 4}) == 0);
+    uint8_t fdD[4]{};
+    uint8_t data4[4] = {'A', 'B', 'C', 'D'};
+    CHECK(es.IOCtlV(5, 0x04, 2, 0, {fdD, data4}, {4, 4}) == 0);
+    CHECK(es.IOCtlV(5, 0x05, 1, 0, {fdD}, {4}) == 0);
+    {
+        uint8_t rb[4]{};
+        FILE* f = std::fopen("test_nand_es3/import/00010000/58585858/content/00000007.app", "rb");
+        CHECK(f != nullptr);
+        CHECK(std::fread(rb, 1, 4, f) == 4);
+        std::fclose(f);
+        CHECK(std::memcmp(rb, "ABCD", 4) == 0);
+    }
+    // ADDTITLEFINISH: staging fuso in /title (ticket preservato)
+    CHECK(es.IOCtlV(5, 0x06, 0, 0, {}, {}) == 0);
+    CHECK(std::filesystem::exists("test_nand_es3/title/00010000/58585858/content/00000007.app", ec));
+    CHECK(std::filesystem::exists("test_nand_es3/title/00010000/58585858/content/title.tmd", ec));
+    CHECK(std::filesystem::exists("test_nand_es3/title/00010000/58585858/content/title.tik", ec));
+    CHECK(!std::filesystem::exists("test_nand_es3/import/00010000/58585858", ec));
+
+    // Conteggio contenuti dal TMD installato (file .app in NAND)
+    uint8_t cc[4]{};
+    CHECK(es.IOCtlV(5, 0x10, 1, 1, {tidXb, cc}, {8, 4}) == 0 && Rd32(cc) == 1u);
+    uint8_t vc[4]{};
+    CHECK(es.IOCtlV(5, 0x12, 1, 1, {tidXb, vc}, {8, 4}) == 0 && Rd32(vc) == 1u);
+
+    // DELETETICKET con la vista del ticket importato
+    uint8_t viewB[0xD8]{};
+    Put64(viewB + 4, 0xAABBCCDDEEFF0011ULL);
+    Put64(viewB + 16, tidX);
+    CHECK(es.IOCtlV(5, 0x18, 1, 0, {viewB}, {0xD8}) == 0);
+    CHECK(!std::filesystem::exists("test_nand_es3/title/00010000/58585858/content/title.tik", ec));
+
+    // DELETE_CONTENT (title_id, content_id)
+    CHECK(es.IOCtlV(5, 0x3E, 2, 0, {tidXb, cid7}, {8, 4}) == 0);
+    CHECK(!std::filesystem::exists("test_nand_es3/title/00010000/58585858/content/00000007.app", ec));
+
+    // ---- ADDTITLECANCEL ----
+    const uint64_t tidY = 0x0001000059595959ULL;
+    auto tmdY = MakeTmd(tidY, {{9, 2}});
+    std::vector<uint8_t> tikY(0x2A4, 0);
+    Put64(tikY.data() + 0x1DC, tidY);
+    uint8_t tidYb[8];
+    Put64(tidYb, tidY);
+    CHECK(es.IOCtlV(5, 0x01, 1, 0, {tikY.data()}, {(uint32_t)tikY.size()}) == 0);
+    CHECK(es.IOCtlV(5, 0x02, 4, 0, {tmdY.data(), certD, viewX, certD}, {(uint32_t)tmdY.size(), 4, 0xD8, 4}) == 0);
+    uint8_t cid9[4];
+    Wr32(cid9, 9);
+    CHECK(es.IOCtlV(5, 0x03, 2, 0, {tidYb, cid9}, {8, 4}) == 0);
+    CHECK(es.IOCtlV(5, 0x2F, 0, 0, {}, {}) == -1017); // contenuto in corso: cancel rifiutato
+    uint8_t data2[2] = {'Z', 'Z'};
+    CHECK(es.IOCtlV(5, 0x04, 2, 0, {fdD, data2}, {4, 2}) == 0);
+    CHECK(es.IOCtlV(5, 0x05, 1, 0, {fdD}, {4}) == 0);
+    CHECK(es.IOCtlV(5, 0x2F, 0, 0, {}, {}) == 0);
+    CHECK(!std::filesystem::exists("test_nand_es3/import/00010000/59595959", ec));
+
+    // ---- DELETETITLECONTENT / DELETETITLE sul titolo AAAA ----
+    CHECK(es.IOCtlV(5, 0x22, 1, 0, {tidAb}, {8}) == 0);
+    CHECK(!std::filesystem::exists("test_nand_es3/title/00010000/41414141/content/00000001.app", ec));
+    CHECK(std::filesystem::exists("test_nand_es3/title/00010000/41414141/content/title.tmd", ec));
+    CHECK(es.IOCtlV(5, 0x17, 1, 0, {tidAb}, {8}) == 0);
+    CHECK(!std::filesystem::exists("test_nand_es3/title/00010000/41414141", ec));
+    uint8_t tc[4]{};
+    CHECK(es.IOCtlV(5, 0x0E, 0, 1, {tc}, {4}) == 0 && Rd32(tc) == 2u); // restano XXXX e YYYY (ticket)
+
+    std::filesystem::remove_all("test_nand_es3", ec);
+    std::printf("ok: ES content streams + import\n");
+}
+
 int main() {
     TestMotionPlus();
     TestSdio();
@@ -897,6 +1093,7 @@ int main() {
     TestViFieldAddressing();
     TestFsNicheIoctls();
     TestEsViewsIoctls();
+    TestEsContentIoctls();
     std::printf("ALL SYSTEM-IOS TESTS PASSED\n");
     return 0;
 }
