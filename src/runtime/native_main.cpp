@@ -367,6 +367,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             dst.accelX   = st.accelX;
             dst.accelY   = st.accelY;
             dst.accelZ   = st.accelZ;
+            dst.gyroPitch = st.gyroPitch;
+            dst.gyroYaw   = st.gyroYaw;
+            dst.gyroRoll  = st.gyroRoll;
+            dst.nunchukAccelX = st.nunchukAccelX;
+            dst.nunchukAccelY = st.nunchukAccelY;
+            dst.nunchukAccelZ = st.nunchukAccelZ;
             dst.ccLeftX  = st.nunchukStickX;
             dst.ccLeftY  = st.nunchukStickY;
             dst.ccRightX = st.rightStickX;

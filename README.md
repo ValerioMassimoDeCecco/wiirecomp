@@ -164,7 +164,7 @@ wiirecomp/
 │   ├── tracking_to_md.py         # Genera TRACKING.md da anywii-tracking.json
 │   ├── generate_test_dol.py      # Generatore sintetico di file .DOL di test
 │   └── scratch/                  # Script di indagine one-off, fuori dalla toolchain
-├── tests/                        # Test CTest (REL loader, Wiimote feedback, WiiPack, JIT+GX, AX audio)
+├── tests/                        # Test CTest (REL loader, Wiimote feedback, WiiPack, JIT+GX, AX audio, IOS di sistema)
 ├── docs/                         # Specifica, modello di esecuzione, compatibilità, evidence/
 ├── CMakeLists.txt                # Configurazione di build CMake per MSVC / Visual Studio 2022
 ├── config.ini                    # Configurazione grafica e controlli (risoluzione, VSync, fullscreen)
@@ -304,9 +304,14 @@ scelta: sarà indicata in un file `LICENSE`.
 * **Eccezioni e cache parziali:** FPU-unavailable, alignment e la maggior parte delle
   program exception non vengono sollevate; `dcbf`/`dcbst`/`dcbt` sono NOP e la locked cache
   manca (01.007, 01.008 `wip`). Le flag di eccezione FPSCR non sono modellate.
-* **VI a path fisso** 720x576/60 Hz; niente cambio modalità, interlace/progressive o
-  letterbox 4:3 (04.031 `wip`).
-* **MotionPlus assente** (06.045 `todo`); accelerometro statico (06.042 `wip`).
+* **VI parziale:** il formato TV (VI_DCR) seleziona refresh (PAL 50 Hz / NTSC 60 Hz),
+  linee del fascio e altezza XFB (576/480), ma presentazione interlace/progressive e
+  letterbox 4:3 nel presenter D3D12 mancano ancora (04.031 `wip`).
+* **Rete e SD con limiti:** i socket SO e l'avvio KD passano a Winsock host e `/dev/sdio`
+  usa un'immagine `sd.img` locale; mancano il device di configurazione NCD, la posta e i
+  download WiiConnect24, e le altre classi USB (`/dev/usb/oh0|ven|hid`) sono stub
+  (05.036, 05.038 `wip`). MotionPlus, accelerometro (inclinazione/shake sintetici da
+  mouse e stick) e accelerometro Nunchuk sono implementati (06.042–06.045 `done`).
 * **NAND/update partition non supportati:** nessuna installazione di titoli, ARC o canali
   (X003); i salvataggi vanno nella cartella locale `nand/`.
 * **Nessuna suite di regressione per sottosistema:** esistono harness (`tools/test_emu.py`,

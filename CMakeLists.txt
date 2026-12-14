@@ -108,6 +108,11 @@ if(WII_BUILD_TESTS)
     endif()
     add_test(NAME wiimote_feedback COMMAND test_wiimote_feedback)
 
+    add_executable(test_system_ios tests/test_system_ios.cpp)
+    target_include_directories(test_system_ios PRIVATE include)
+    target_link_libraries(test_system_ios PRIVATE bcrypt xinput)
+    add_test(NAME system_ios COMMAND test_system_ios)
+
     add_executable(test_audio_ax tests/test_audio_ax.cpp)
     target_include_directories(test_audio_ax PRIVATE include)
     target_link_libraries(test_audio_ax PRIVATE bcrypt xinput)

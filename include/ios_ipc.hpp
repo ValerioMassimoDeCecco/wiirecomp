@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -84,6 +86,31 @@ public:
     virtual int32_t Seek(int32_t fd, int32_t offset, int32_t origin) = 0;
     virtual int32_t IOCtl(int32_t fd, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) = 0;
     virtual int32_t IOCtlV(int32_t fd, uint32_t cmd, uint32_t inCount, uint32_t outCount, const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) = 0;
+
+    // Indirizzi guest e memoria dell'ultima richiesta (settati da IOSIPCServer prima della dispatch):
+    // servono ai device che devono scrivere puntatori guest nei buffer (es. SO addrinfo/hostent).
+    std::vector<uint32_t> ioctlvGuestAddrs;
+    uint32_t ioctlInGuestAddr = 0;
+    uint32_t ioctlOutGuestAddr = 0;
+    uint8_t* guestMem1 = nullptr;
+    size_t guestMem1Size = 0;
+    uint8_t* guestMem2 = nullptr;
+    size_t guestMem2Size = 0;
+
+    uint8_t* TranslateGuest(uint32_t addr, size_t len) const {
+        if (addr == 0) return nullptr;
+        uint8_t top1 = (addr >> 24) & 0xF8;
+        if (top1 == 0x00 || top1 == 0x80 || top1 == 0xC0 || top1 == 0xE0) {
+            uint32_t off = guestMem1Size ? (addr & (uint32_t)(guestMem1Size - 1)) : addr;
+            return (guestMem1 && off + len <= guestMem1Size) ? (guestMem1 + off) : nullptr;
+        }
+        uint8_t top2 = (addr >> 24) & 0xFC;
+        if (top2 == 0x10 || top2 == 0x90 || top2 == 0xD0) {
+            uint32_t off = guestMem2Size ? (addr & (uint32_t)(guestMem2Size - 1)) : addr;
+            return (guestMem2 && off + len <= guestMem2Size) ? (guestMem2 + off) : nullptr;
+        }
+        return nullptr;
+    }
 };
 
 /// Driver reale per /dev/di collegato a DiscImageReader (WBFS / ISO Wii).
@@ -404,6 +431,12 @@ struct WiiBtPadInput {
     float accelX = 0.0f;
     float accelY = 0.0f;
     float accelZ = 1.0f;
+    float gyroPitch = 0.0f; // MotionPlus, deg/s
+    float gyroYaw = 0.0f;
+    float gyroRoll = 0.0f;
+    float nunchukAccelX = 0.0f;
+    float nunchukAccelY = 0.0f;
+    float nunchukAccelZ = 1.0f;
     float ccLeftX = 0.0f;
     float ccLeftY = 0.0f;
     float ccRightX = 0.0f;
@@ -452,7 +485,13 @@ public:
         extCryptoEnabled = false;
         extCryptoReady = false;
         extKeyMask = 0;
+        mpMode = 0;
+        mpPtToggle = false;
     }
+    // MotionPlus: 0 = assente/disattivato, 4 = attivo, 5 = passthrough Nunchuk, 7 = passthrough Classic
+    uint8_t mpMode = 0;
+    bool mpInit55 = false;
+    bool mpPtToggle = false;
     bool extCryptoEnabled = false;
     bool extCryptoReady = false;
     uint8_t extKey[16]{};
@@ -821,8 +860,85 @@ public:
     std::vector<uint8_t> BuildStatusReport(const WiiBtPadInput& pad) {
         uint16_t b = WiimoteWireButtons(pad.buttons);
         uint8_t leds = (uint8_t)(playerLeds.load(std::memory_order_relaxed) & 0x0Fu);
-        uint8_t flags = (uint8_t)((HasExtension() ? 0x02u : 0x00u) | (leds << 4));
+        uint8_t flags = (uint8_t)(((HasExtension() || mpMode != 0) ? 0x02u : 0x00u) | (leds << 4));
         return { 0xA1, 0x20, (uint8_t)(b & 0xFF), (uint8_t)(b >> 8), flags, 0x00, 0x00, 0xFF };
+    }
+
+    // --- Wii MotionPlus (registri 0xA60000, report 6 byte, passthrough) ---
+    uint8_t ReadMpRegister(uint32_t off) const {
+        if (off >= 0xFAu) {
+            static const uint8_t mpId[6] = { 0x00, 0x00, 0xA6, 0x20, 0x00, 0x05 };
+            return mpId[off - 0xFAu];
+        }
+        if (off >= 0x20u && off < 0x40u) {
+            static const uint8_t cal[32] = {
+                0x78,0xD9,0x78,0x38,0x77,0x9D,0x2F,0x0C,0xCF,0xF0,0x31,0xAD,0xC8,0x0B,0x5E,0x39,
+                0x6F,0x81,0x7B,0x89,0x78,0x51,0x33,0x60,0xC9,0xF5,0x37,0xC1,0x2D,0xE9,0x15,0x8D
+            };
+            return cal[off - 0x20u];
+        }
+        if (off == 0xF0u) return 0x55;
+        if (off == 0xF7u) return 0x0E;
+        if (off >= 0x10u && off < 0x20u) return (off < 0x15u) ? 0x00 : 0xFF;
+        if (off >= 0x40u && off < 0x50u) return 0xFF;
+        if (off >= 0xD0u) return 0xFF;
+        return 0x00;
+    }
+
+    void PackMp6(const WiiBtPadInput& pad, uint8_t out[6]) const {
+        auto axis = [](float deg, bool& slow) -> uint16_t {
+            deg = std::clamp(deg, -1200.0f, 1200.0f);
+            slow = std::fabs(deg) <= 60.0f;
+            const float scale = slow ? 13.768f : (13.768f * 440.0f / 2000.0f);
+            return (uint16_t)std::clamp(8063 + (int)std::lround(deg * scale), 0, 16383);
+        };
+        bool sY = false, sR = false, sP = false;
+        const uint16_t yaw = axis(pad.gyroYaw, sY);
+        const uint16_t roll = axis(pad.gyroRoll, sR);
+        const uint16_t pitch = axis(pad.gyroPitch, sP);
+        out[0] = (uint8_t)(yaw & 0xFFu);
+        out[1] = (uint8_t)(roll & 0xFFu);
+        out[2] = (uint8_t)(pitch & 0xFFu);
+        out[3] = (uint8_t)(((yaw >> 8) << 2) | (sY ? 2u : 0u) | (sP ? 1u : 0u));
+        out[4] = (uint8_t)(((roll >> 8) << 2) | (sR ? 2u : 0u) | (HasExtension() ? 1u : 0u));
+        out[5] = (uint8_t)(((pitch >> 8) << 2) | 0x02u);
+    }
+
+    void PackNunchukPt6(const WiiBtPadInput& pad, uint8_t out[6]) const {
+        const int sx = std::clamp<int>(128 + (int)(pad.nunchukX * 95.0f), 30, 226);
+        const int sy = std::clamp<int>(128 + (int)(pad.nunchukY * 95.0f), 30, 226);
+        const int ax = std::clamp(512 + (int)std::lround(pad.nunchukAccelX * 200.0f), 0, 1023);
+        const int ay = std::clamp(512 + (int)std::lround(pad.nunchukAccelY * 200.0f), 0, 1023);
+        const int az = std::clamp(512 + (int)std::lround(pad.nunchukAccelZ * 200.0f), 0, 1023);
+        out[0] = (uint8_t)sx;
+        out[1] = (uint8_t)sy;
+        out[2] = (uint8_t)(ax >> 2);
+        out[3] = (uint8_t)(ay >> 2);
+        out[4] = (uint8_t)(((az >> 3) & 0xFE) | (HasExtension() ? 1 : 0));
+        out[5] = (uint8_t)((((az >> 1) & 0x03) << 6) | (((ay >> 1) & 1) << 5) | (((ax >> 1) & 1) << 4) |
+                           (pad.nunchukC ? 0u : 0x08u) | (pad.nunchukZ ? 0u : 0x04u));
+    }
+
+    void PackClassicPt6(const WiiBtPadInput& pad, uint8_t out[6]) const {
+        const int lx = std::clamp<int>(32 + (int)std::lround(pad.ccLeftX * 24.0f), 0, 63);
+        const int ly = std::clamp<int>(32 + (int)std::lround(pad.ccLeftY * 24.0f), 0, 63);
+        const int rx = std::clamp<int>(16 + (int)std::lround(pad.ccRightX * 12.0f), 0, 31);
+        const int ry = std::clamp<int>(16 + (int)std::lround(pad.ccRightY * 12.0f), 0, 31);
+        const int lt = std::clamp<int>((int)std::lround(pad.ccTrigL * 31.0f), 0, 31);
+        const int rt = std::clamp<int>((int)std::lround(pad.ccTrigR * 31.0f), 0, 31);
+        const uint16_t btn = pad.ccButtons;
+        auto released = [&](uint16_t bit) -> uint32_t { return (btn & bit) ? 0u : 1u; }; // active-low su filo
+        out[0] = (uint8_t)(((rx >> 3) & 0x03u) << 6 | ((lx >> 1) & 0x1Fu) << 1 | released(WiiClassicBtn::UP));
+        out[1] = (uint8_t)(((rx >> 1) & 0x03u) << 6 | ((ly >> 1) & 0x1Fu) << 1 | released(WiiClassicBtn::DOWN));
+        out[2] = (uint8_t)(((rx & 1u) << 7) | ((lt >> 3) & 0x03u) << 5 | (ry & 0x1Fu));
+        out[3] = (uint8_t)(((lt & 0x07u) << 5) | (rt & 0x1Fu));
+        out[4] = (uint8_t)((released(WiiClassicBtn::RIGHT) << 7) | (released(WiiClassicBtn::DOWN) << 6) |
+                           (released(WiiClassicBtn::L) << 5) | (released(WiiClassicBtn::MINUS) << 4) |
+                           (released(WiiClassicBtn::HOME) << 3) | (released(WiiClassicBtn::PLUS) << 2) |
+                           (released(WiiClassicBtn::R) << 1) | (HasExtension() ? 1u : 0u));
+        out[5] = (uint8_t)((released(WiiClassicBtn::ZL) << 7) | (released(WiiClassicBtn::B) << 6) |
+                           (released(WiiClassicBtn::Y) << 5) | (released(WiiClassicBtn::A) << 4) |
+                           (released(WiiClassicBtn::X) << 3) | (released(WiiClassicBtn::ZR) << 2));
     }
 
     void HandleHciCmd(const uint8_t* data, uint32_t len) {
@@ -1201,11 +1317,25 @@ public:
                 snprintf(wlog, sizeof(wlog), "[BT-HID] W flags=0x%02X addr=0x%06X len=%u d=%02X %02X %02X %02X %02X %02X",
                     (len >= 11 ? data[10] : 0), waddr, wlen, w0, w1, w2, w3, w4, w5);
                 PushLog(wlog);
-                if (waddr == 0xA400F0u && wlen >= 1) {
+                if (waddr == 0xA600F0u && wlen >= 1) {
+                    if (w0 == 0x55) mpInit55 = true;
+                } else if (waddr == 0xA600FEu && wlen >= 1) {
+                    if (w0 == 4 || w0 == 5 || w0 == 7) {
+                        mpMode = w0;
+                        mpPtToggle = false;
+                        PushAclL2cap(intrDcid, BuildStatusReport(pad));
+                    }
+                } else if (waddr == 0xA400F0u && wlen >= 1) {
                     if (w0 == 0x55) {
                         extCryptoEnabled = false;
                         extCryptoReady = false;
                         extKeyMask = 0;
+                        if (mpMode != 0) {
+                            mpMode = 0;
+                            mpPtToggle = false;
+                            PushAclL2cap(intrDcid, BuildStatusReport(pad));
+                            PushAclL2cap(intrDcid, BuildStatusReport(pad));
+                        }
                     } else if (w0 == 0xAA) {
                         extCryptoEnabled = true;
                         extCryptoReady = false;
@@ -1255,8 +1385,9 @@ public:
                     pkt[1] = 0x21;
                     pkt[2] = (uint8_t)(pad.buttons & 0xFF);
                     pkt[3] = (uint8_t)(pad.buttons >> 8);
-                    // MotionPlus / non-existent 0xA60000 register space returns HID read error 0x07
-                    if (isReg && (curAddr & 0xFF0000u) == 0xA60000u) {
+                    // 0xA60000 letto mentre MotionPlus e' attivato: errore HID 0x07 (come hardware).
+                    // Da disattivato, lo spazio e' leggibile (ID/calibration in ReadMpRegister).
+                    if (isReg && (curAddr & 0xFF0000u) == 0xA60000u && mpMode != 0) {
                         pkt[4] = (uint8_t)((((chunk - 1) << 4) & 0xF0) | 0x07);
                         pkt[5] = (uint8_t)((curAddr >> 8) & 0xFF);
                         pkt[6] = (uint8_t)(curAddr & 0xFF);
@@ -1279,12 +1410,20 @@ public:
                         } else if ((a & 0xFF0000u) == 0xA20000u) {
                             uint32_t off = a & 0xFFu;
                             if (off >= 0x01u && off <= 0x0Au) val = spkRegs[off - 0x01u];
+                        } else if ((a & 0xFF0000u) == 0xA60000u) {
+                            val = ReadMpRegister(a & 0xFFu);
                         } else if ((a & 0xFF0000u) == 0xA40000u) {
                             uint32_t off = a & 0xFFu;
-                            if (off >= 0xFA && off <= 0xFF) {
+                            if (mpMode != 0 && off < 6u) {
+                                uint8_t mpb[6];
+                                PackMp6(pad, mpb);
+                                val = mpb[off];
+                            } else if (off >= 0xFA && off <= 0xFF) {
                                 static const uint8_t nunchukId[6] = { 0x00, 0x00, 0xA4, 0x20, 0x00, 0x00 };
                                 static const uint8_t classicId[6] = { 0x00, 0x00, 0xA4, 0x20, 0x01, 0x01 };
-                                val = (extType == WII_EXT_CLASSIC) ? classicId[off - 0xFA]
+                                static const uint8_t mpActiveId[6] = { 0x00, 0x00, 0xA4, 0x20, 0x04, 0x05 };
+                                val = (mpMode != 0) ? mpActiveId[off - 0xFA]
+                                    : (extType == WII_EXT_CLASSIC) ? classicId[off - 0xFA]
                                     : (extType == WII_EXT_NUNCHUK) ? nunchukId[off - 0xFA] : 0xFF;
                             } else if (off >= 0x20 && off < 0x40) {
                                 static const uint8_t nCal[16] = {
@@ -1359,7 +1498,18 @@ public:
             for (size_t i = 6; i < 12; ++i) pkt[idx + i] = 0xFF;
         };
         auto WriteExt6 = [&](size_t idx) {
-            if (extType == WII_EXT_CLASSIC) {
+            if (mpMode == 4) {
+                uint8_t mp[6];
+                PackMp6(pad, mp);
+                for (int i = 0; i < 6; ++i) pkt[idx + i] = mp[i];
+            } else if (mpMode == 5 || mpMode == 7) {
+                uint8_t mpd[6];
+                if (!mpPtToggle) PackMp6(pad, mpd);
+                else if (mpMode == 5) PackNunchukPt6(pad, mpd);
+                else PackClassicPt6(pad, mpd);
+                mpPtToggle = !mpPtToggle;
+                for (int i = 0; i < 6; ++i) pkt[idx + i] = mpd[i];
+            } else if (extType == WII_EXT_CLASSIC) {
                 const uint8_t lx = (uint8_t)std::clamp<int>(32 + (int)std::lround(pad.ccLeftX * 24.0f), 0, 63);
                 const uint8_t ly = (uint8_t)std::clamp<int>(32 + (int)std::lround(pad.ccLeftY * 24.0f), 0, 63);
                 const uint8_t rx = (uint8_t)std::clamp<int>(16 + (int)std::lround(pad.ccRightX * 12.0f), 0, 31);
@@ -1376,7 +1526,9 @@ public:
             } else if (extType == WII_EXT_NUNCHUK) {
                 pkt[idx + 0] = (uint8_t)std::clamp<int>(128 + (int)(pad.nunchukX * 95.0f), 30, 226);
                 pkt[idx + 1] = (uint8_t)std::clamp<int>(128 + (int)(pad.nunchukY * 95.0f), 30, 226);
-                pkt[idx + 2] = 0x80; pkt[idx + 3] = 0x80; pkt[idx + 4] = 0xB3;
+                pkt[idx + 2] = (uint8_t)std::clamp<int>(128 + (int)std::lround(pad.nunchukAccelX * 51.0f), 0, 255);
+                pkt[idx + 3] = (uint8_t)std::clamp<int>(128 + (int)std::lround(pad.nunchukAccelY * 51.0f), 0, 255);
+                pkt[idx + 4] = (uint8_t)std::clamp<int>(128 + (int)std::lround(pad.nunchukAccelZ * 51.0f), 0, 255);
                 uint8_t btn = 0x03; // active-low C(bit1) Z(bit0)
                 if (pad.nunchukZ) btn &= ~0x01u;
                 if (pad.nunchukC) btn &= ~0x02u;
@@ -1899,6 +2051,1065 @@ private:
     }
 };
 
+// =============================================================================
+// Winsock2 caricato a runtime via LoadLibrary: evita i conflitti di header
+// tra winsock.h (v1, incluso da windows.h) e winsock2.h in questa TU.
+// =============================================================================
+struct WinsockApi {
+    using SockT = uintptr_t;
+    static constexpr SockT INVALID = ~(SockT)0;
+    struct SockAddrIn {
+        uint16_t sin_family = 0;
+        uint16_t sin_port = 0;
+        uint32_t sin_addr = 0;
+        uint8_t sin_zero[8]{};
+    };
+    struct PollFd {
+        SockT fd = 0;
+        int16_t events = 0;
+        int16_t revents = 0;
+    };
+    struct AddrInfo {
+        int32_t ai_flags = 0;
+        int32_t ai_family = 0;
+        int32_t ai_socktype = 0;
+        int32_t ai_protocol = 0;
+        size_t ai_addrlen = 0;
+        char* ai_canonname = nullptr;
+        SockAddrIn* ai_addr = nullptr;
+        AddrInfo* ai_next = nullptr;
+    };
+    struct HostEnt {
+        char* h_name = nullptr;
+        char** h_aliases = nullptr;
+        int16_t h_addrtype = 0;
+        int16_t h_length = 0;
+        char** h_addr_list = nullptr;
+    };
+
+    bool ready = false;
+    int (*pWSAStartup)(uint16_t, void*) = nullptr;
+    SockT (*pSocket)(int, int, int) = nullptr;
+    int (*pCloseSocket)(SockT) = nullptr;
+    int (*pBind)(SockT, const void*, int) = nullptr;
+    int (*pListen)(SockT, int) = nullptr;
+    SockT (*pAccept)(SockT, void*, int*) = nullptr;
+    int (*pConnect)(SockT, const void*, int) = nullptr;
+    int (*pShutdown)(SockT, int) = nullptr;
+    int (*pSendTo)(SockT, const char*, int, int, const void*, int) = nullptr;
+    int (*pRecvFrom)(SockT, char*, int, int, void*, int*) = nullptr;
+    int (*pSetSockOpt)(SockT, int, int, const char*, int) = nullptr;
+    int (*pGetSockOpt)(SockT, int, int, char*, int*) = nullptr;
+    int (*pGetSockName)(SockT, void*, int*) = nullptr;
+    int (*pGetPeerName)(SockT, void*, int*) = nullptr;
+    int (*pIoctlSocket)(SockT, uint32_t, uint32_t*) = nullptr;
+    int (*pWSAGetLastError)() = nullptr;
+    int (*pWSAPoll)(PollFd*, uint32_t, int) = nullptr;
+    int (*pGetAddrInfo)(const char*, const char*, const AddrInfo*, AddrInfo**) = nullptr;
+    void (*pFreeAddrInfo)(AddrInfo*) = nullptr;
+    HostEnt* (*pGetHostByName)(const char*) = nullptr;
+
+    WinsockApi() {
+        HMODULE h = LoadLibraryA("ws2_32.dll");
+        if (!h) return;
+        auto get = [&](const char* name) -> void* { return (void*)GetProcAddress(h, name); };
+        pWSAStartup = (decltype(pWSAStartup))get("WSAStartup");
+        pSocket = (decltype(pSocket))get("socket");
+        pCloseSocket = (decltype(pCloseSocket))get("closesocket");
+        pBind = (decltype(pBind))get("bind");
+        pListen = (decltype(pListen))get("listen");
+        pAccept = (decltype(pAccept))get("accept");
+        pConnect = (decltype(pConnect))get("connect");
+        pShutdown = (decltype(pShutdown))get("shutdown");
+        pSendTo = (decltype(pSendTo))get("sendto");
+        pRecvFrom = (decltype(pRecvFrom))get("recvfrom");
+        pSetSockOpt = (decltype(pSetSockOpt))get("setsockopt");
+        pGetSockOpt = (decltype(pGetSockOpt))get("getsockopt");
+        pGetSockName = (decltype(pGetSockName))get("getsockname");
+        pGetPeerName = (decltype(pGetPeerName))get("getpeername");
+        pIoctlSocket = (decltype(pIoctlSocket))get("ioctlsocket");
+        pWSAGetLastError = (decltype(pWSAGetLastError))get("WSAGetLastError");
+        pWSAPoll = (decltype(pWSAPoll))get("WSAPoll");
+        pGetAddrInfo = (decltype(pGetAddrInfo))get("getaddrinfo");
+        pFreeAddrInfo = (decltype(pFreeAddrInfo))get("freeaddrinfo");
+        pGetHostByName = (decltype(pGetHostByName))get("gethostbyname");
+        if (!pWSAStartup || !pSocket || !pCloseSocket) return;
+        static uint8_t wsaBuf[1024];
+        ready = (pWSAStartup(0x0202, wsaBuf) == 0);
+    }
+
+    static const WinsockApi& Get() {
+        static WinsockApi api;
+        return api;
+    }
+};
+
+inline uint32_t SysRd32(const uint8_t* p) {
+    if (!p) return 0;
+    uint32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return WII_BYTESWAP32(v);
+}
+inline void SysWr32(uint8_t* p, uint32_t v) {
+    if (!p) return;
+    uint32_t b = WII_BYTESWAP32(v);
+    std::memcpy(p, &b, 4);
+}
+inline uint16_t SysRd16(const uint8_t* p) {
+    if (!p) return 0;
+    uint16_t v = 0;
+    std::memcpy(&v, p, 2);
+    return WII_BYTESWAP16(v);
+}
+inline void SysWr16(uint8_t* p, uint16_t v) {
+    if (!p) return;
+    uint16_t b = WII_BYTESWAP16(v);
+    std::memcpy(p, &b, 2);
+}
+inline int64_t SysRd64(const uint8_t* p) {
+    if (!p) return 0;
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    return (int64_t)WII_BYTESWAP64(v);
+}
+
+// =============================================================================
+// /dev/sdio: slot SD frontale. Protocollo = registri host controller + comandi
+// SD (CMD0/2/3/7/8/9/10/16/17/18/24/25, ACMD) su immagine host `sd.img`.
+// Layout comandi/risposte e CSD generati come in Dolphin SDIOSlot0.
+// =============================================================================
+class DeviceSdio : public IOSDevice {
+public:
+    enum : uint32_t {
+        CARD_NOT_EXIST = 0,
+        CARD_INSERTED = 0x1,
+        CARD_LOCKED = 0x4,
+        CARD_INITIALIZED = 0x10000,
+        CARD_SDHC = 0x100000,
+    };
+    std::string imagePath = "sd.img";
+    bool allowWrites = true;
+    FILE* card = nullptr;
+    bool inserted = false;
+    bool protocolV2 = false;
+    uint32_t blockLen = 0;
+    uint32_t busWidth = 0;
+    uint32_t regs[0x80]{};
+
+    ~DeviceSdio() override { if (card) std::fclose(card); }
+
+    uint64_t CardSize() const {
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(imagePath, ec);
+        return ec ? 0 : (uint64_t)sz;
+    }
+
+    void OpenInternal() {
+        if (card) return;
+        card = std::fopen(imagePath.c_str(), "r+b");
+        if (!card) {
+            card = std::fopen(imagePath.c_str(), "w+b");
+            if (card) {
+                constexpr uint64_t kSize = 128ull * 1024 * 1024;
+                std::fseek(card, (long)(kSize - 1), SEEK_SET);
+                uint8_t z = 0;
+                std::fwrite(&z, 1, 1, card);
+                std::fseek(card, 0, SEEK_SET);
+            }
+        }
+        inserted = card != nullptr;
+    }
+
+    uint32_t ComputeStatus() const {
+        if (!inserted || !card) return CARD_NOT_EXIST;
+        uint32_t st = CARD_INSERTED;
+        if (CardSize() <= 0x80000000ull) st |= CARD_INITIALIZED;
+        else st |= CARD_SDHC | CARD_INITIALIZED;
+        if (!allowWrites) st |= CARD_LOCKED;
+        return st;
+    }
+
+    uint32_t GetOCR() const {
+        uint32_t ocr = 0x00FF8000u;
+        const uint32_t st = ComputeStatus();
+        if (st & CARD_INITIALIZED) ocr |= 0x80000000u;
+        if (st & CARD_SDHC) ocr |= 0x40000000u;
+        return ocr;
+    }
+
+    int32_t Open(const std::string&, uint32_t) override {
+        OpenInternal();
+        std::memset(regs, 0, sizeof(regs));
+        return 0;
+    }
+    int32_t Close(int32_t) override {
+        if (card) { std::fclose(card); card = nullptr; }
+        blockLen = 0;
+        busWidth = 0;
+        return 0;
+    }
+    int32_t Read(int32_t, uint8_t*, uint32_t) override { return -1; }
+    int32_t Write(int32_t, const uint8_t*, uint32_t) override { return -1; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return -1; }
+
+    int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
+        if (out && outLen > 0) std::memset(out, 0, outLen);
+        switch (cmd) {
+            case 0x01: { // WRITEHCR
+                uint32_t reg = SysRd32(in);
+                uint32_t val = SysRd32(in ? in + 16 : nullptr);
+                if (reg >= 0x80u) return 0;
+                if (reg == 0x2C && (val & 1u)) regs[reg] = val | 2u;
+                else if (reg == 0x2F && val) regs[reg] = 0;
+                else regs[reg] = val;
+                return 0;
+            }
+            case 0x02: { // READHCR
+                uint32_t reg = SysRd32(in);
+                if (reg < 0x80u) SysWr32(out, regs[reg]);
+                return 0;
+            }
+            case 0x04: SysWr32(out, ComputeStatus()); return 0; // RESETCARD
+            case 0x06: return 0;                                // SETCLK
+            case 0x07: {                                        // SENDCMD
+                int32_t r = ExecuteCommand(in, inLen, nullptr, 0, out, outLen);
+                // Come Dolphin: reply immediata con l'evento (1/2); gli errori
+                // di comando viaggiano nella response word, non nel ret IPC.
+                return (r == 1 || r == 2) ? r : 0;
+            }
+            case 0x0B: SysWr32(out, ComputeStatus()); return 0; // GETSTATUS
+            case 0x0C: SysWr32(out, GetOCR()); return 0;        // GETOCR
+            default: return 0;
+        }
+    }
+
+    int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        if (cmd != 0x07) return 0;
+        if (inCount < 1 || outCount < 1 || ptrs.size() < inCount + outCount) return 0;
+        uint8_t* out = ptrs[inCount];
+        uint32_t outLen = lens[inCount];
+        if (out && outLen > 0) std::memset(out, 0, outLen);
+        uint8_t* rw = (inCount > 1) ? ptrs[1] : nullptr;
+        uint32_t rwLen = (inCount > 1) ? lens[1] : 0;
+        return ExecuteCommand(ptrs[0], lens[0], rw, rwLen, out, outLen);
+    }
+
+private:
+    std::array<uint32_t, 4> GetCsdV1() const {
+        uint64_t size = CardSize();
+        uint32_t readBlLen = 9;
+        uint32_t cSizeMult = 0;
+        while (size > 4096) {
+            size >>= 1;
+            if (++cSizeMult > 7 + 2 + readBlLen && ++readBlLen > 15) {
+                size = 4096;
+                cSizeMult = 7 + 2 + readBlLen;
+            }
+        }
+        cSizeMult -= 2 + readBlLen;
+        --size;
+        const uint32_t cSize = (uint32_t)size;
+        return {{0x000007F0u,
+                 0x035B5080u | (readBlLen << 8) | (cSize >> 10),
+                 0x003FFC7Fu | (cSize << 22) | (cSizeMult << 7),
+                 0x80040040u | (readBlLen << 18)}};
+    }
+
+    std::array<uint32_t, 4> GetCsdV2() const {
+        const uint64_t size = CardSize();
+        const uint32_t cSize = (uint32_t)(size / (512 * 1024) - 1);
+        return {{0x00400E00u, 0x5A5F5900u, 0x0000007Fu | (cSize << 8), 0x800A4000u}};
+    }
+
+    uint64_t AddressFromRequest(uint32_t arg) const {
+        uint64_t a = arg;
+        if (ComputeStatus() & CARD_SDHC) a *= 512;
+        return a;
+    }
+
+    // Restituisce 0 = OK, -10 = locked (come Dolphin RET_LOCKED), 1/2 = evento insert/remove.
+    int32_t ExecuteCommand(const uint8_t* in, uint32_t inLen, uint8_t* rw, uint32_t rwLen, uint8_t* out, uint32_t outLen) {
+        if (!in || inLen < 36) return -1;
+        const uint32_t command = SysRd32(in + 0);
+        const uint32_t arg = SysRd32(in + 12);
+        const uint32_t blocks = SysRd32(in + 16);
+        const uint32_t bsize = SysRd32(in + 20);
+        const uint32_t addrField = SysRd32(in + 24);
+
+        auto resp = [&](uint32_t v, int word) {
+            if (out && outLen >= (uint32_t)(word + 1) * 4u) SysWr32(out + word * 4, v);
+        };
+
+        switch (command) {
+            case 0x00: resp(0x00, 0); break;                                   // GO_IDLE_STATE
+            case 0x03: resp(0x9F62, 0); break;                                 // SEND_RELATIVE_ADDR
+            case 0x07: resp((arg >> 16) ? 0x700 : 0x900, 0); break;            // SELECT_CARD
+            case 0x08: protocolV2 = true; resp(arg, 0); break;                 // SEND_IF_COND
+            case 0x09: {                                                       // SEND_CSD
+                auto csd = protocolV2 ? GetCsdV2() : GetCsdV1();
+                resp(csd[0], 3); resp(csd[1], 2); resp(csd[2], 1); resp(csd[3], 0);
+                break;
+            }
+            case 0x02: case 0x0A:                                              // (ALL_)SEND_CID
+                resp(0x00D0444Fu, 3); resp(0x4C504849u, 2); resp(0x4E430403u, 1); resp(0xAC68006Bu, 0);
+                break;
+            case 0x10: blockLen = arg; resp(0x900, 0); break;                  // SET_BLOCKLEN
+            case 0x37: resp(0x920, 0); break;                                  // APP_CMD_NEXT
+            case 0x06: busWidth = arg & 3u; resp(0x920, 0); break;             // ACMD_SETBUSWIDTH
+            case 0x29: resp(GetOCR(), 0); break;                               // ACMD_SENDOPCOND
+            case 0x12: {                                                       // READ_MULTIPLE_BLOCK
+                const uint32_t size = bsize * blocks;
+                uint8_t* dst = rw;
+                if (!dst && addrField) dst = TranslateGuest(addrField, size);
+                (void)rwLen;
+                if (!card || !dst) return -1;
+                if (std::fseek(card, (long)AddressFromRequest(arg), SEEK_SET) != 0) return -1;
+                if (std::fread(dst, 1, size, card) != size) return -1;
+                resp(0x900, 0);
+                break;
+            }
+            case 0x19: {                                                       // WRITE_MULTIPLE_BLOCK
+                if (!allowWrites) { resp(0x900, 0); return -10; }
+                const uint32_t size = bsize * blocks;
+                const uint8_t* src = rw;
+                if (!src && addrField) src = TranslateGuest(addrField, size);
+                if (!card || !src) return -1;
+                if (std::fseek(card, (long)AddressFromRequest(arg), SEEK_SET) != 0) return -1;
+                if (std::fwrite(src, 1, size, card) != size) return -1;
+                std::fflush(card);
+                resp(0x900, 0);
+                break;
+            }
+            case 0x40: return inserted ? 1 : 2;                                // EVENT_REGISTER
+            case 0x41: return 0;                                               // EVENT_UNREGISTER
+            default: break;
+        }
+        return 0;
+    }
+};
+
+// =============================================================================
+// /dev/net/ip/top: stack socket IOS (SO) su Winsock host. Operazioni sincrone
+// con attese limitate (1 s, connect 5 s) al posto delle op async di Dolphin.
+// =============================================================================
+class DeviceNetIPTop : public IOSDevice {
+public:
+    enum : int32_t {
+        SO_E2BIG = 1, SO_EACCES = 2, SO_EADDRINUSE = 3, SO_EADDRNOTAVAIL = 4, SO_EAFNOSUPPORT = 5,
+        SO_EAGAIN = 6, SO_EALREADY = 7, SO_EBADF = 8, SO_ECONNABORTED = 13, SO_ECONNREFUSED = 14,
+        SO_ECONNRESET = 15, SO_EFAULT = 21, SO_EHOSTUNREACH = 23, SO_EINPROGRESS = 26, SO_EINVAL = 28,
+        SO_EISCONN = 30, SO_EMFILE = 33, SO_ENAMETOOLONG = 37, SO_ENETDOWN = 38, SO_ENETUNREACH = 40,
+        SO_ENOBUFS = 42, SO_ENOMEM = 49, SO_ENOTCONN = 56, SO_ENOTSOCK = 59, SO_ETIMEDOUT = 76,
+    };
+    static constexpr int MAX_FD = 24;
+
+    struct Sock {
+        WinsockApi::SockT host = WinsockApi::INVALID;
+        bool nonBlock = false;
+        int type = 0;
+        bool valid = false;
+    };
+    Sock socks[MAX_FD]{};
+    int32_t lastError = 0;
+
+    DeviceNetIPTop() { (void)WinsockApi::Get(); }
+
+    void CleanSockets() {
+        auto& api = WinsockApi::Get();
+        if (api.ready)
+            for (auto& s : socks)
+                if (s.valid) api.pCloseSocket(s.host);
+        for (auto& s : socks) s = Sock{};
+        lastError = 0;
+    }
+
+    int32_t Open(const std::string&, uint32_t) override { return 0; }
+    int32_t Close(int32_t) override { return 0; }
+    int32_t Read(int32_t, uint8_t*, uint32_t) override { return -1; }
+    int32_t Write(int32_t, const uint8_t*, uint32_t) override { return -1; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return -1; }
+
+    int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
+        auto& api = WinsockApi::Get();
+        if (!api.ready) return -SO_ENOBUFS;
+        auto Rd = [&](size_t off) -> uint32_t { return (in && inLen >= off + 4) ? SysRd32(in + off) : 0; };
+        switch (cmd) {
+            case 31: return 0; // IOCTL_SO_INITINTERFACE
+            case 15: return NewSocket((int)Rd(0), (int)Rd(4), (int)Rd(8)); // SOCKET
+            case 48: { // ICMPSOCKET
+                WinsockApi::SockT s = api.pSocket(2, 3, 1);
+                if (s == WinsockApi::INVALID) return MapHostError(api.pWSAGetLastError(), false);
+                SetNonBlockHost(s);
+                return AllocFd(s, 3);
+            }
+            case 3: case 51: return CloseSocket((int32_t)Rd(0)); // CLOSE / ICMPCLOSE
+            case 14: { // SHUTDOWN
+                int32_t fd = (int32_t)Rd(0);
+                uint32_t how = Rd(4);
+                if (how > 2) return -SO_EINVAL;
+                Sock* s = GetSock(fd);
+                if (!s) return -SO_EBADF;
+                if (s->type == 2) return 0; // UDP: no-op su hardware
+                return MapRet(api.pShutdown(s->host, (int)how), false);
+            }
+            case 10: { // LISTEN
+                Sock* s = GetSock((int32_t)Rd(0));
+                if (!s) return -SO_EBADF;
+                return MapRet(api.pListen(s->host, (int)Rd(4)), false);
+            }
+            case 2: { // BIND
+                Sock* s = GetSock((int32_t)Rd(0));
+                if (!s) return -SO_EBADF;
+                WinsockApi::SockAddrIn a;
+                if (!ParseWiiAddr(in ? in + 8 : nullptr, a)) return -SO_EFAULT;
+                return MapRet(api.pBind(s->host, &a, (int)sizeof(a)), false);
+            }
+            case 4: { // CONNECT
+                Sock* s = GetSock((int32_t)Rd(0));
+                if (!s) return -SO_EBADF;
+                WinsockApi::SockAddrIn a;
+                if (!ParseWiiAddr(in ? in + 8 : nullptr, a)) return -SO_EFAULT;
+                return ConnectSock(*s, a);
+            }
+            case 1: { // ACCEPT
+                Sock* s = GetSock((int32_t)Rd(0));
+                if (!s) return -SO_EBADF;
+                WinsockApi::SockAddrIn peer{};
+                int plen = (int)sizeof(peer);
+                WinsockApi::SockT ns = api.pAccept(s->host, outLen > 0 ? (void*)&peer : nullptr, outLen > 0 ? &plen : nullptr);
+                if (ns == WinsockApi::INVALID && api.pWSAGetLastError() == 10035 && !s->nonBlock) {
+                    if (PollOne(s->host, 0x0100, 1000)) {
+                        plen = (int)sizeof(peer);
+                        ns = api.pAccept(s->host, outLen > 0 ? (void*)&peer : nullptr, outLen > 0 ? &plen : nullptr);
+                    }
+                }
+                if (ns == WinsockApi::INVALID) return MapHostError(api.pWSAGetLastError(), false);
+                SetNonBlockHost(ns);
+                int32_t nfd = AllocFd(ns, s->type);
+                if (nfd < 0) { api.pCloseSocket(ns); return -SO_EMFILE; }
+                if (out && outLen >= 8) WriteWiiAddr(out, peer, 8);
+                lastError = nfd;
+                return nfd;
+            }
+            case 5: { // FCNTL
+                Sock* s = GetSock((int32_t)Rd(0));
+                if (!s) return -SO_EBADF;
+                uint32_t fcmd = Rd(4);
+                if (fcmd == 3) return s->nonBlock ? 4 : 0;      // F_GETFL
+                if (fcmd == 4) { s->nonBlock = (Rd(8) & 4u) != 0; return 0; } // F_SETFL
+                return 0;
+            }
+            case 6: case 7: { // GETPEERNAME / GETSOCKNAME
+                Sock* s = GetSock((int32_t)Rd(0));
+                if (!s) return -SO_EBADF;
+                WinsockApi::SockAddrIn sa{};
+                int slen = (int)sizeof(sa);
+                int r = (cmd == 6) ? api.pGetPeerName(s->host, &sa, &slen) : api.pGetSockName(s->host, &sa, &slen);
+                if (r != 0) return MapHostError(api.pWSAGetLastError(), false);
+                if (out && outLen > 0) out[0] = (uint8_t)std::min<uint32_t>(outLen, 16);
+                if (out && outLen > 1) out[1] = (cmd == 6) ? 2 : (uint8_t)(sa.sin_family & 0xFFu);
+                if (out && outLen > 2) {
+                    uint32_t n = std::min<uint32_t>(14, outLen - 2);
+                    std::memcpy(out + 2, (const uint8_t*)&sa + 2, n);
+                }
+                return 0;
+            }
+            case 8: { // GETSOCKOPT (struttura in outBuf, come Dolphin)
+                if (!out || outLen < 16) return -SO_EFAULT;
+                int32_t fd = (int32_t)SysRd32(out + 0);
+                uint32_t level = SysRd32(out + 4);
+                uint32_t opt = SysRd32(out + 8);
+                Sock* s = GetSock(fd);
+                if (!s) return -SO_EBADF;
+                if (opt == 0x1009) { // SO_ERROR
+                    SysWr32(out + 12, 4);
+                    if (outLen >= 20) SysWr32(out + 16, (uint32_t)lastError);
+                    return 0;
+                }
+                uint8_t val[20]{};
+                int vlen = 4;
+                int r = api.pGetSockOpt(s->host, MapLevel(level), MapOpt(opt), (char*)val, &vlen);
+                SysWr32(out + 12, (uint32_t)(r == 0 ? vlen : 4));
+                if (r == 0 && outLen >= 16) {
+                    uint32_t n = std::min<uint32_t>((uint32_t)vlen, std::min<uint32_t>(20, outLen - 16));
+                    std::memcpy(out + 16, val, n);
+                }
+                return r == 0 ? 0 : MapHostError(api.pWSAGetLastError(), false);
+            }
+            case 9: { // SETSOCKOPT
+                int32_t fd = (int32_t)Rd(0);
+                uint32_t level = Rd(4);
+                uint32_t opt = Rd(8);
+                uint32_t olen = Rd(12);
+                Sock* s = GetSock(fd);
+                if (!s) return -SO_EBADF;
+                if (level == 6 && (opt == 0x2005 || opt == 0x2001)) return 0; // TCP timeout/nodelay: no-op
+                uint8_t val[20]{};
+                if (in && inLen > 16) std::memcpy(val, in + 16, std::min<size_t>(olen, 20));
+                int r = api.pSetSockOpt(s->host, MapLevel(level), MapOpt(opt), (const char*)val, (int)std::min<uint32_t>(olen, 20));
+                return r == 0 ? 0 : MapHostError(api.pWSAGetLastError(), false);
+            }
+            case 11: return PollIoctl(in, inLen, out, outLen);
+            case 16: { // GETHOSTID
+                lastError = 0;
+                return (int32_t)HostIPv4U32();
+            }
+            case 17: return GetHostByName(in, inLen, out, outLen);
+            case 20: return lastError; // GETLASTERROR
+            case 21: { // INETATON
+                std::string name = GuestString(in, inLen);
+                uint32_t ip = 0;
+                if (ParseDotted(name, ip)) { if (out && outLen >= 4) std::memcpy(out, &ip, 4); return 1; }
+                auto* he = api.pGetHostByName ? api.pGetHostByName(name.c_str()) : nullptr;
+                if (he && he->h_addr_list && he->h_addr_list[0]) {
+                    if (out && outLen >= 4) std::memcpy(out, he->h_addr_list[0], 4);
+                    return 1;
+                }
+                return 0;
+            }
+            case 22: { // INETPTON
+                uint32_t ip = 0;
+                if (!ParseDotted(GuestString(in, inLen), ip)) return 0;
+                if (out && outLen >= 8) std::memcpy(out + 4, &ip, 4);
+                return 1;
+            }
+            case 23: { // INETNTOP
+                if (!in || inLen < 12 || !out) return 0;
+                char buf[16];
+                std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", in[8], in[9], in[10], in[11]);
+                uint32_t n = (uint32_t)std::strlen(buf);
+                uint32_t copy = std::min(n + 1, outLen);
+                std::memcpy(out, buf, copy);
+                return 0;
+            }
+            default:
+                if (out && outLen > 0) std::memset(out, 0, outLen);
+                return 0;
+        }
+    }
+
+    int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        auto& api = WinsockApi::Get();
+        if (!api.ready) return -SO_ENOBUFS;
+        auto VecPtr = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        auto VecLen = [&](uint32_t i) -> uint32_t { return i < lens.size() ? lens[i] : 0; };
+        switch (cmd) {
+            case 12: { // RECVFROM
+                if (inCount < 1 || outCount < 1) return -SO_EFAULT;
+                uint8_t* par = VecPtr(0);
+                int32_t fd = (int32_t)SysRd32(par);
+                uint32_t flags = SysRd32(par ? par + 4 : nullptr);
+                Sock* s = GetSock(fd);
+                if (!s) return -SO_EBADF;
+                uint8_t* data = VecPtr(inCount);
+                uint32_t dlen = VecLen(inCount);
+                if (!data) return -SO_EFAULT;
+                if (flags & 0x02u) { // MSG_PEEK (SO_MSG_PEEK): Dolphin usa FIONREAD su Windows
+                    uint32_t avail = 0;
+                    api.pIoctlSocket(s->host, 0x4004667Fu, &avail);
+                    lastError = 0;
+                    return (int32_t)avail;
+                }
+                WinsockApi::SockAddrIn from{};
+                int flen = (int)sizeof(from);
+                bool hasAddr = outCount > 1 && VecLen(inCount + 1) > 0;
+                int r = api.pRecvFrom(s->host, (char*)data, (int)dlen, (int)(flags & 0x03u),
+                                      hasAddr ? (void*)&from : nullptr, hasAddr ? &flen : nullptr);
+                if (r < 0 && api.pWSAGetLastError() == 10035 && !s->nonBlock && !(flags & 0x04u)) {
+                    if (PollOne(s->host, 0x0100, 1000)) {
+                        flen = (int)sizeof(from);
+                        r = api.pRecvFrom(s->host, (char*)data, (int)dlen, (int)(flags & 0x03u),
+                                          hasAddr ? (void*)&from : nullptr, hasAddr ? &flen : nullptr);
+                    }
+                }
+                if (r >= 0) {
+                    lastError = r;
+                    if (hasAddr) {
+                        uint8_t* ab = VecPtr(inCount + 1);
+                        if (ab) WriteWiiAddr(ab, from, 8);
+                    }
+                    return r;
+                }
+                return MapHostError(api.pWSAGetLastError(), true);
+            }
+            case 13: { // SENDTO
+                if (inCount < 2) return -SO_EFAULT;
+                uint8_t* data = VecPtr(0);
+                uint8_t* par = VecPtr(1);
+                int32_t fd = (int32_t)SysRd32(par);
+                uint32_t flags = SysRd32(par ? par + 4 : nullptr);
+                uint32_t hasDest = SysRd32(par ? par + 8 : nullptr);
+                Sock* s = GetSock(fd);
+                if (!s) return -SO_EBADF;
+                WinsockApi::SockAddrIn to{};
+                const void* dest = nullptr;
+                if (hasDest) { ParseWiiAddr(par + 12, to); dest = &to; }
+                int r = api.pSendTo(s->host, (const char*)data, (int)VecLen(0), (int)(flags & 0x01u),
+                                    dest, hasDest ? (int)sizeof(to) : 0);
+                if (r < 0 && api.pWSAGetLastError() == 10035 && !s->nonBlock && !(flags & 0x04u)) {
+                    if (PollOne(s->host, 0x0010, 1000))
+                        r = api.pSendTo(s->host, (const char*)data, (int)VecLen(0), (int)(flags & 0x01u),
+                                        dest, hasDest ? (int)sizeof(to) : 0);
+                }
+                if (r >= 0) { lastError = r; return r; }
+                return MapHostError(api.pWSAGetLastError(), true);
+            }
+            case 24: return GetAddrInfo(inCount, outCount, ptrs, lens);
+            case 28: return GetInterfaceOpt(inCount, outCount, ptrs, lens);
+            case 27: CleanSockets(); return 0; // SO_CLEANUP
+            case 26: case 29: return 0;        // STARTUP / SETINTERFACEOPT
+            case 49: return IcmpPing(inCount, ptrs, lens);
+            default: return 0;
+        }
+    }
+
+private:
+    Sock* GetSock(int32_t fd) {
+        if (fd < 0 || fd >= MAX_FD || !socks[fd].valid) return nullptr;
+        return &socks[fd];
+    }
+    int32_t AllocFd(WinsockApi::SockT host, int type) {
+        for (int i = 0; i < MAX_FD; ++i) {
+            if (!socks[i].valid) {
+                socks[i] = {host, false, type, true};
+                return i;
+            }
+        }
+        return -SO_EMFILE;
+    }
+    void SetNonBlockHost(WinsockApi::SockT s) {
+        auto& api = WinsockApi::Get();
+        uint32_t mode = 1;
+        api.pIoctlSocket(s, 0x8004667Eu, &mode);
+    }
+    int32_t NewSocket(int af, int type, int prot) {
+        auto& api = WinsockApi::Get();
+        (void)af; (void)prot;
+        WinsockApi::SockT s = api.pSocket(2, type, prot);
+        if (s == WinsockApi::INVALID) return MapHostError(api.pWSAGetLastError(), false);
+        SetNonBlockHost(s);
+        return AllocFd(s, type);
+    }
+    int32_t CloseSocket(int32_t fd) {
+        auto& api = WinsockApi::Get();
+        Sock* s = GetSock(fd);
+        if (!s) return -SO_EBADF;
+        int r = api.pCloseSocket(s->host);
+        *s = Sock{};
+        return MapRet(r, false);
+    }
+    int32_t ConnectSock(Sock& s, const WinsockApi::SockAddrIn& a) {
+        auto& api = WinsockApi::Get();
+        int r = api.pConnect(s.host, &a, (int)sizeof(a));
+        if (r == 0) { lastError = 0; return 0; }
+        int err = api.pWSAGetLastError();
+        if (err == 10035 && !s.nonBlock) {
+            if (!PollOne(s.host, 0x0010, 5000)) return -SO_ETIMEDOUT;
+            int soErr = 0;
+            int elen = (int)sizeof(soErr);
+            if (api.pGetSockOpt(s.host, 0xFFFF, 0x1009, (char*)&soErr, &elen) != 0)
+                return MapHostError(api.pWSAGetLastError(), false);
+            if (soErr == 0) { lastError = 0; return 0; }
+            lastError = MapHostError(soErr, false);
+            return lastError;
+        }
+        return MapHostError(err, false);
+    }
+    bool PollOne(WinsockApi::SockT s, int16_t nativeEvents, int timeoutMs) {
+        auto& api = WinsockApi::Get();
+        WinsockApi::PollFd pfd{s, nativeEvents, 0};
+        return api.pWSAPoll(&pfd, 1, timeoutMs) > 0 && pfd.revents != 0;
+    }
+    int32_t MapHostError(int wsaErr, bool isRw) {
+        int32_t w = -1;
+        switch (wsaErr) {
+            case 10040: w = -SO_E2BIG; break;
+            case 10038: w = -SO_EBADF; break;
+            case 10048: w = -SO_EADDRINUSE; break;
+            case 10054: w = -SO_ECONNRESET; break;
+            case 10056: w = -SO_EISCONN; break;
+            case 10057: w = -SO_ENOTCONN; break;
+            case 10036: w = -SO_EINPROGRESS; break;
+            case 10037: w = -SO_EALREADY; break;
+            case 10013: w = -SO_EACCES; break;
+            case 10061: w = -SO_ECONNREFUSED; break;
+            case 10051: w = -SO_ENETUNREACH; break;
+            case 10065: w = -SO_EHOSTUNREACH; break;
+            case 10055: w = -SO_ENOMEM; break;
+            case 10052: w = -39; break;
+            case 10035: w = isRw ? -SO_EAGAIN : -SO_EINPROGRESS; break;
+            case 10022: w = -SO_EINVAL; break;
+            case 10014: w = -SO_EFAULT; break;
+            case 10053: w = -SO_ECONNABORTED; break;
+            case 10060: w = -SO_ETIMEDOUT; break;
+            case 10050: w = -SO_ENETDOWN; break;
+            default: w = -1; break;
+        }
+        lastError = w;
+        return w;
+    }
+    int32_t MapRet(int r, bool isRw) {
+        if (r >= 0) { lastError = r; return r; }
+        return MapHostError(WinsockApi::Get().pWSAGetLastError(), isRw);
+    }
+    static int MapLevel(uint32_t level) { return level == 0xFFFFu ? 0xFFFF : (int)level; }
+    static int MapOpt(uint32_t opt) {
+        switch (opt) {
+            case 0x0004: case 0x0080: case 0x0100: case 0x1001: case 0x1002:
+            case 0x1003: case 0x1004: case 0x1008: case 0x1009:
+                return (int)opt;
+            default: return (int)opt;
+        }
+    }
+    static bool ParseWiiAddr(const uint8_t* p, WinsockApi::SockAddrIn& out) {
+        if (!p) return false;
+        out.sin_family = p[1];
+        std::memcpy(&out.sin_port, p + 2, 2);
+        std::memcpy(&out.sin_addr, p + 4, 4);
+        std::memset(out.sin_zero, 0, 8);
+        return true;
+    }
+    static void WriteWiiAddr(uint8_t* p, const WinsockApi::SockAddrIn& in, uint16_t len) {
+        if (!p) return;
+        p[0] = (uint8_t)std::min<uint32_t>(len, 8);
+        p[1] = (uint8_t)(in.sin_family & 0xFFu);
+        std::memcpy(p + 2, &in.sin_port, 2);
+        std::memcpy(p + 4, &in.sin_addr, 4);
+    }
+    static std::string GuestString(const uint8_t* p, uint32_t len) {
+        if (!p) return "";
+        uint32_t n = 0;
+        while (n < len && p[n] != 0) ++n;
+        return std::string((const char*)p, n);
+    }
+    static bool ParseDotted(const std::string& s, uint32_t& ipNetOrderVal) {
+        uint8_t oct[4]{};
+        int part = 0;
+        uint32_t cur = 0;
+        bool anyDigit = false;
+        for (size_t i = 0; i <= s.size(); ++i) {
+            char c = i < s.size() ? s[i] : '.';
+            if (c >= '0' && c <= '9') { cur = cur * 10 + (uint32_t)(c - '0'); anyDigit = true; if (cur > 255) return false; }
+            else if (c == '.' && anyDigit && part < 3) { oct[part++] = (uint8_t)cur; cur = 0; anyDigit = false; }
+            else return false;
+        }
+        if (part != 3 || !anyDigit) return false;
+        oct[3] = (uint8_t)cur;
+        std::memcpy(&ipNetOrderVal, oct, 4);
+        return true;
+    }
+    static uint32_t HostIPv4U32() {
+        static uint32_t cached = (10u << 24) | (1u << 16) | (1u << 8) | 30u;
+        static bool tried = false;
+        if (tried) return cached;
+        tried = true;
+        auto& api = WinsockApi::Get();
+        if (!api.ready) return cached;
+        WinsockApi::SockT s = api.pSocket(2, 2, 0);
+        if (s == WinsockApi::INVALID) return cached;
+        WinsockApi::SockAddrIn a{};
+        a.sin_family = 2;
+        a.sin_port = 0x3500; // 53 in network order
+        uint8_t ipb[4] = {8, 8, 8, 8};
+        std::memcpy(&a.sin_addr, ipb, 4);
+        if (api.pConnect(s, &a, (int)sizeof(a)) == 0 || api.pWSAGetLastError() == 10035) {
+            WinsockApi::SockAddrIn me{};
+            int ml = (int)sizeof(me);
+            if (api.pGetSockName(s, &me, &ml) == 0) {
+                uint8_t mb[4];
+                std::memcpy(mb, &me.sin_addr, 4);
+                cached = ((uint32_t)mb[0] << 24) | ((uint32_t)mb[1] << 16) | ((uint32_t)mb[2] << 8) | mb[3];
+            }
+        }
+        api.pCloseSocket(s);
+        return cached;
+    }
+    static int32_t ConvertEvents(int32_t events, bool toNative) {
+        static const struct { int native; int32_t wii; } map[] = {
+            {0x0100, 0x0001}, {0x0200, 0x0002}, {0x0400, 0x0004}, {0x0010, 0x0008},
+            {0x0020, 0x0010}, {0x0001, 0x0020}, {0x0002, 0x0040}, {0x0004, 0x0080},
+        };
+        int32_t out = 0;
+        for (auto& m : map) {
+            if (toNative) { if (events & m.wii) out |= m.native; }
+            else { if (events & m.native) out |= m.wii; }
+        }
+        return out;
+    }
+    int32_t PollIoctl(const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) {
+        auto& api = WinsockApi::Get();
+        if (!in || inLen < 8 || !out) return -SO_EINVAL;
+        int64_t timeout = SysRd64(in);
+        uint32_t nfds = outLen / 12;
+        if (nfds == 0 || nfds > MAX_FD) return -SO_EINVAL;
+        WinsockApi::PollFd pfds[MAX_FD]{};
+        int32_t hostIdx[MAX_FD];
+        for (uint32_t i = 0; i < MAX_FD; ++i) hostIdx[i] = -1;
+        uint32_t nHost = 0;
+        for (uint32_t i = 0; i < nfds; ++i) {
+            uint8_t* e = out + i * 12;
+            int32_t fd = (int32_t)SysRd32(e);
+            int32_t ev = (int32_t)SysRd16(e + 4);
+            Sock* s = GetSock(fd);
+            if (!s) { SysWr16(e + 6, 0x0080); continue; }
+            pfds[nHost] = {s->host, (int16_t)ConvertEvents(ev, true), 0};
+            hostIdx[i] = (int32_t)nHost;
+            ++nHost;
+        }
+        int waitMs = (timeout < 0) ? 100 : (int)std::min<int64_t>(timeout, 1000);
+        int r = (nHost > 0) ? api.pWSAPoll(pfds, nHost, waitMs) : 0;
+        int32_t ready = 0;
+        for (uint32_t i = 0; i < nfds; ++i) {
+            if (hostIdx[i] < 0) continue;
+            int32_t rev = ConvertEvents(pfds[hostIdx[i]].revents, false);
+            SysWr16(out + i * 12 + 6, (uint16_t)rev);
+            if (rev) ++ready;
+        }
+        lastError = (r < 0) ? MapHostError(api.pWSAGetLastError(), false) : ready;
+        return (r < 0) ? lastError : ready;
+    }
+    int32_t GetHostByName(const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) {
+        auto& api = WinsockApi::Get();
+        if (!api.pGetHostByName || outLen != 0x460 || !out) return -1;
+        std::string name = GuestString(in, inLen);
+        auto* he = api.pGetHostByName(name.c_str());
+        if (!he || !he->h_name) return -1;
+        const uint32_t guest = ioctlOutGuestAddr;
+        uint32_t nameLen = (uint32_t)std::strlen(he->h_name) + 1;
+        if (nameLen > 0x110 - 0x10) return -1;
+        std::memset(out, 0, outLen);
+        std::memcpy(out + 0x10, he->h_name, nameLen);
+        SysWr32(out + 0, guest + 0x10);
+        int num = 0;
+        if (he->h_addr_list)
+            while (he->h_addr_list[num] && num < 71) {
+                std::memcpy(out + 0x110 + num * 4, he->h_addr_list[num], 4);
+                ++num;
+            }
+        for (int i = 0; i < num; ++i) SysWr32(out + 0x340 + i * 4, guest + 0x110 + i * 4);
+        SysWr32(out + 0x340 + num * 4, guest + 4); // aliases: come Dolphin
+        SysWr32(out + 12, guest + 0x340);
+        SysWr16(out + 8, 2);
+        SysWr16(out + 10, 4);
+        lastError = 0;
+        return 0;
+    }
+    int32_t GetAddrInfo(uint32_t inCount, uint32_t outCount, const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) {
+        auto& api = WinsockApi::Get();
+        if (!api.pGetAddrInfo || outCount < 1) return -305;
+        auto VecPtr = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        auto VecLen = [&](uint32_t i) -> uint32_t { return i < lens.size() ? lens[i] : 0; };
+        WinsockApi::AddrInfo hints{};
+        const WinsockApi::AddrInfo* hp = nullptr;
+        if (inCount > 2 && VecPtr(2) && VecLen(2) >= 20) {
+            uint8_t* h = VecPtr(2);
+            hints.ai_flags = (int32_t)SysRd32(h + 0);
+            hints.ai_family = (int32_t)SysRd32(h + 4);
+            hints.ai_socktype = (int32_t)SysRd32(h + 8);
+            hints.ai_protocol = (int32_t)SysRd32(h + 12);
+            hints.ai_addrlen = SysRd32(h + 16);
+            hp = &hints;
+        }
+        std::string node, service;
+        const char* nodeP = nullptr;
+        const char* svcP = nullptr;
+        if (inCount > 0 && VecPtr(0) && VecLen(0) > 0) { node = GuestString(VecPtr(0), VecLen(0)); nodeP = node.c_str(); }
+        if (inCount > 1 && VecPtr(1) && VecLen(1) > 0) { service = GuestString(VecPtr(1), VecLen(1)); svcP = service.c_str(); }
+        WinsockApi::AddrInfo* res = nullptr;
+        if (api.pGetAddrInfo(nodeP, svcP, hp, &res) != 0) return -305;
+        uint8_t* out = VecPtr(inCount);
+        uint32_t outLen = VecLen(inCount);
+        const uint32_t guest = (inCount < ioctlvGuestAddrs.size()) ? ioctlvGuestAddrs[inCount] : 0;
+        uint32_t addrGuest = guest + 0x460;
+        uint32_t entryOff = 0;
+        for (auto* it = res; it; it = it->ai_next) {
+            if (entryOff + 0x20 > outLen) break;
+            uint8_t* e = out + entryOff;
+            SysWr32(e + 0x00, (uint32_t)it->ai_flags);
+            SysWr32(e + 0x04, (uint32_t)it->ai_family);
+            SysWr32(e + 0x08, (uint32_t)it->ai_socktype);
+            SysWr32(e + 0x0C, (uint32_t)it->ai_protocol);
+            SysWr32(e + 0x10, (uint32_t)it->ai_addrlen);
+            SysWr32(e + 0x14, 0);
+            if (it->ai_addr) {
+                SysWr32(e + 0x18, addrGuest);
+                if (addrGuest - guest + 0x1C <= outLen) {
+                    uint8_t* sp = out + (addrGuest - guest);
+                    sp[0] = (uint8_t)(it->ai_addrlen & 0xFFu);
+                    sp[1] = (uint8_t)(it->ai_addr->sin_family & 0xFFu);
+                    std::memcpy(sp + 2, (const uint8_t*)it->ai_addr + 2, 14);
+                }
+                addrGuest += 0x1C;
+            } else {
+                SysWr32(e + 0x18, 0);
+            }
+            SysWr32(e + 0x1C, it->ai_next ? guest + entryOff + 0x20 : 0);
+            entryOff += 0x20;
+        }
+        api.pFreeAddrInfo(res);
+        lastError = 0;
+        return 0;
+    }
+    int32_t GetInterfaceOpt(uint32_t inCount, uint32_t outCount, const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) {
+        if (inCount < 1 || outCount < 1 || ptrs.size() < inCount + outCount) return -51;
+        auto VecPtr = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        uint8_t* in0 = VecPtr(0);
+        uint32_t param = SysRd32(in0);
+        uint32_t param2 = SysRd32(in0 ? in0 + 4 : nullptr);
+        if (param != 0xFFFEu) return -51;
+        uint8_t* out0 = VecPtr(inCount);
+        uint8_t* out1 = (outCount > 1) ? VecPtr(inCount + 1) : nullptr;
+        auto W0 = [&](uint32_t v) { if (out0) SysWr32(out0, v); };
+        switch (param2) {
+            case 0xB003: { // DNS primario/secondario (fallback pubblici; host DNS non interrogato)
+                W0((8u << 24) | (8u << 16) | (8u << 8) | 8u);
+                if (out0 && lens[inCount] >= 8) SysWr32(out0 + 4, (8u << 24) | (8u << 16) | (4u << 8) | 4u);
+                break;
+            }
+            case 0x1003: W0(0); break; // errore interfaccia
+            case 0x1004: { // MAC address (sintetico locale)
+                static const uint8_t mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+                if (out0) std::memcpy(out0, mac, 6);
+                break;
+            }
+            case 0x1005: W0(1); break;      // link state
+            case 0x3001: W0(0x10); break;
+            case 0x4002: W0(1); break;      // numero tabelle IP
+            case 0x4003: { // tabella IP: indirizzo, maschera, broadcast
+                if (out1) SysWr32(out1, 0xC);
+                const uint32_t ip = HostIPv4U32();
+                W0(ip);
+                if (out0 && lens[inCount] >= 12) {
+                    SysWr32(out0 + 4, (255u << 24) | (255u << 16) | (255u << 8));
+                    SysWr32(out0 + 8, (ip & 0xFFFFFF00u) | 0xFFu);
+                }
+                break;
+            }
+            case 0x4005: W0(0x20); break;   // dimensione routing table header
+            case 0x4006: { // routing table: una voce default
+                uint32_t off = 0;
+                if (out0 && lens[inCount] >= 8) off = SysRd32(out0 + 4);
+                const uint32_t lim = (outCount > 1) ? SysRd32(VecPtr(inCount + 1)) : 0;
+                (void)lim;
+                if (out0) {
+                    if (off + 24 <= lens[inCount]) {
+                        SysWr32(out0 + off + 0, 0);
+                        SysWr32(out0 + off + 4, (255u << 24) | (255u << 16) | (255u << 8));
+                        SysWr32(out0 + off + 8, (10u << 24) | (1u << 8) | 1u);
+                        SysWr32(out0 + off + 12, 1);
+                        SysWr32(out0 + off + 16, 0);
+                        SysWr32(out0 + off + 20, 0);
+                    }
+                    if (out1) SysWr32(out1, 24);
+                }
+                break;
+            }
+            case 0x6003: case 0x600A: case 0x600C: W0(0x80); break;
+            case 0xB002: W0(2); break;
+            default: break;
+        }
+        return 0;
+    }
+    int32_t IcmpPing(uint32_t inCount, const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) {
+        auto& api = WinsockApi::Get();
+        if (inCount < 1 || ptrs.empty() || !ptrs[0]) return -1;
+        uint8_t* par = ptrs[0];
+        int32_t fd = (int32_t)SysRd32(par);
+        Sock* s = GetSock(fd);
+        if (!s) return -1;
+        uint64_t timeoutMs = (uint64_t)SysRd64(par + 8);
+        if (timeoutMs > 5000) timeoutMs = 5000;
+        uint8_t pkt[32]{};
+        pkt[0] = 8; pkt[1] = 0;
+        uint16_t id = SysRd16(par + 18);
+        pkt[4] = (uint8_t)(id >> 8); pkt[5] = (uint8_t)id;
+        if (inCount > 1 && lens.size() > 1 && ptrs.size() > 1 && ptrs[1] && lens[1] == sizeof(pkt))
+            std::memcpy(pkt, ptrs[1], sizeof(pkt));
+        uint16_t sum = 0;
+        for (int i = 0; i < 32; i += 2) sum += (uint16_t)(((uint16_t)pkt[i] << 8) | pkt[i + 1]);
+        while (sum >> 16) sum = (uint16_t)((sum & 0xFFFF) + (sum >> 16));
+        uint16_t cks = (uint16_t)~sum;
+        pkt[2] = (uint8_t)(cks >> 8); pkt[3] = (uint8_t)cks;
+        WinsockApi::SockAddrIn to{};
+        to.sin_family = 2;
+        if (lens[0] >= 24) std::memcpy(&to.sin_addr, par + 20, 4);
+        if (api.pSendTo(s->host, (const char*)pkt, (int)sizeof(pkt), 0, &to, (int)sizeof(to)) <= 0) return 0;
+        if (!PollOne(s->host, 0x0100, (int)timeoutMs)) return 0;
+        uint8_t reply[64];
+        WinsockApi::SockAddrIn from{};
+        int flen = (int)sizeof(from);
+        api.pRecvFrom(s->host, (char*)reply, (int)sizeof(reply), 0, &from, &flen);
+        return 0;
+    }
+};
+
+// =============================================================================
+// /dev/net/kd/request: inizializzazione socket KD (WiiConnect24). Solo le
+// ioctl di startup/lockup sono necessarie ai giochi/rete; mail e download
+// WC24 non sono implementati (errori espliciti).
+// =============================================================================
+class DeviceNetKd : public IOSDevice {
+public:
+    DeviceNetIPTop* netTop = nullptr;
+
+    int32_t Open(const std::string&, uint32_t) override { return 0; }
+    int32_t Close(int32_t) override { return 0; }
+    int32_t Read(int32_t, uint8_t*, uint32_t) override { return -1; }
+    int32_t Write(int32_t, const uint8_t*, uint32_t) override { return -1; }
+    int32_t Seek(int32_t, int32_t, int32_t) override { return -1; }
+
+    int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
+        (void)in; (void)inLen;
+        auto Wr32 = [&](uint32_t v, size_t off) { if (out && outLen >= off + 4) SysWr32(out + off, v); };
+        switch (cmd) {
+            case 0x01: case 0x02: case 0x03: Wr32(0, 0); return 0; // suspend/resume scheduler
+            case 0x04: // KD_GET_TIME_TRIGGERS
+                if (!out || outLen < 12) return -4;
+                Wr32(0, 0); Wr32(0, 4); Wr32(0, 8);
+                return 0;
+            case 0x05: return 0; // SET_SCHEDULE_SPAN
+            case 0x06: Wr32(0, 0); Wr32(0, 4); return 0; // STARTUP_SOCKET
+            case 0x07: if (netTop) netTop->CleanSockets(); return 0; // CLEANUP_SOCKET
+            case 0x08: case 0x09: return 0; // LOCK/UNLOCK_SOCKET
+            case 0x0A: case 0x0B: case 0x0C: case 0x0E: return -1; // CHECK/SEND/RECEIVE mail, DOWNLOAD: non implementati
+            case 0x0D: return 0; // SAVE_MAIL_NOW (NI in Dolphin)
+            case 0x0F: { // REQUEST_GENERATED_USER_ID (Output: 32 byte)
+                Wr32(0, 0);
+                if (out && outLen >= 12) {
+                    uint64_t uid = 0x0000000100000001ull; // sintetico, nessun NWC24 config persistente
+                    uint32_t b[2] = {(uint32_t)(uid >> 32), (uint32_t)uid};
+                    SysWr32(out + 4, b[0]);
+                    SysWr32(out + 8, b[1]);
+                }
+                Wr32(1, 12); // creation stage = Generated
+                return 0;
+            }
+            case 0x10: return -1; // REGISTER_USER_ID: richiede i server Nintendo
+            case 0x1E: // GET_SCHEDULER_STAT
+                if (!out || outLen < 16) return -4;
+                std::memset(out, 0, std::min<uint32_t>(outLen, 256));
+                return 0;
+            case 0x1F: case 0x20: case 0x21: case 0x22: return 0;
+            case 0x28: // REQUEST_SHUTDOWN
+                if (!in || inLen < 8 || !out || outLen < 4) return -4;
+                if (netTop) netTop->CleanSockets();
+                return 0;
+            default:
+                if (out && outLen > 0) std::memset(out, 0, outLen);
+                return 0;
+        }
+    }
+
+    int32_t IOCtlV(int32_t, uint32_t, uint32_t inCount, uint32_t outCount,
+                   const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
+        for (uint32_t i = inCount; i < inCount + outCount && i < ptrs.size() && i < lens.size(); ++i)
+            if (ptrs[i] && lens[i] > 0) std::memset(ptrs[i], 0, lens[i]);
+        return 0;
+    }
+};
+
 class IOSIPCServer {
 private:
     std::shared_ptr<DeviceDiscInterface> diDevice;
@@ -1908,6 +3119,9 @@ private:
     std::shared_ptr<DeviceES> esDevice;
     std::shared_ptr<DeviceUsbBt> usbBtDevice;
     std::shared_ptr<DeviceStm> stmDevice;
+    std::shared_ptr<DeviceSdio> sdioDevice;
+    std::shared_ptr<DeviceNetIPTop> netIpTopDevice;
+    std::shared_ptr<DeviceNetKd> netKdDevice;
     std::unordered_map<std::string, std::shared_ptr<IOSDevice>> devices;
     std::shared_ptr<IOSDevice> fallbackStub;
     std::unordered_map<int32_t, std::shared_ptr<IOSDevice>> openHandles;
@@ -1940,6 +3154,10 @@ public:
         esDevice      = std::make_shared<DeviceES>();
         usbBtDevice   = std::make_shared<DeviceUsbBt>();
         stmDevice     = std::make_shared<DeviceStm>();
+        sdioDevice    = std::make_shared<DeviceSdio>();
+        netIpTopDevice = std::make_shared<DeviceNetIPTop>();
+        netKdDevice   = std::make_shared<DeviceNetKd>();
+        netKdDevice->netTop = netIpTopDevice.get();
 
         devices["/dev/di"]              = diDevice;
         devices["/dev/fs"]              = fsDevice;
@@ -1953,12 +3171,15 @@ public:
         devices["/dev/usb/oh0"]         = fallbackStub;
         devices["/dev/usb/ven"]         = fallbackStub;
         devices["/dev/usb/hid"]         = fallbackStub;
-        devices["/dev/net/kd/request"]  = fallbackStub;
-        devices["/dev/net/ip/top"]      = fallbackStub;
+        devices["/dev/net/kd/request"]  = netKdDevice;
+        devices["/dev/net/ip/top"]      = netIpTopDevice;
+        devices["/dev/sdio"]            = sdioDevice;
     }
 
     std::shared_ptr<DeviceUsbBt> GetUsbBt() const { return usbBtDevice; }
     std::shared_ptr<DeviceStm> GetStm() const { return stmDevice; }
+    std::shared_ptr<DeviceNetIPTop> GetNetIpTop() const { return netIpTopDevice; }
+    std::shared_ptr<DeviceSdio> GetSdio() const { return sdioDevice; }
     bool TriggerPowerEvent() { return stmDevice && stmDevice->TriggerEvent(WiiStmEvent::POWER); }
     bool TriggerResetEvent(bool holdReset = true) { return stmDevice && stmDevice->TriggerEvent(WiiStmEvent::RESET, holdReset); }
     void ReleaseResetButton() { if (stmDevice) stmDevice->resetHeld.store(false, std::memory_order_relaxed); }
@@ -2164,6 +3385,10 @@ public:
                             return true;
                         }
                     }
+                    it->second->ioctlInGuestAddr = inPtr;
+                    it->second->ioctlOutGuestAddr = outPtr;
+                    it->second->guestMem1 = mem1; it->second->guestMem1Size = m1Sz;
+                    it->second->guestMem2 = mem2; it->second->guestMem2Size = m2Sz;
                     int32_t result = it->second->IOCtl(fd, ioctlCode, inBuf, inLen, outBuf, outLen);
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)result);
                 } else {
@@ -2234,6 +3459,9 @@ public:
                             return true;
                         }
                     }
+                    it->second->ioctlvGuestAddrs = addrs;
+                    it->second->guestMem1 = mem1; it->second->guestMem1Size = m1Sz;
+                    it->second->guestMem2 = mem2; it->second->guestMem2Size = m2Sz;
                     int32_t result = it->second->IOCtlV(fd, ioctlCode, inCnt, outCnt, ptrs, lens);
                     req->ret = (int32_t)WII_BYTESWAP32((uint32_t)result);
                 } else {

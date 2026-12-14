@@ -126,6 +126,10 @@ public:
     bool arDmaDir = false;
     // AIDFR (bit 6 di AI_CONTROL): 0 = 48 kHz, 1 = 32 kHz
     uint32_t AiSampleRate() const { return (aiCtrl & 0x40u) ? 32000u : 48000u; }
+    // VI: formato da VI_DCR (FMT bit 8-9: 0 NTSC, 1 PAL, 2 MPAL, 3 Debug)
+    uint16_t viDisplayControl = 0;
+    uint32_t viRefreshHz = 60;
+    uint32_t viBeamLines = 525;
     uint32_t aiSampleCnt = 0;
     uint32_t aiItTarget = 0;
     SiPadInput siPadInput[4]{};
@@ -277,6 +281,9 @@ public:
         cpBpReadyTb = 0;
         aiCtrl = 0;
         aiVol = 0;
+        viDisplayControl = 0;
+        viRefreshHz = 60;
+        viBeamLines = 525;
         axLastMainVolume = 0x8000;
         axLastAuxVolumes[0] = axLastAuxVolumes[1] = axLastAuxVolumes[2] = 0x8000;
         axCompressorPos = 0;
@@ -898,7 +905,7 @@ public:
             static uint32_t s_beamSubtick = 0;
             if (++s_beamSubtick >= 8) {
                 s_beamSubtick = 0;
-                beamPos = 1u + (beamPos % 525u);
+                beamPos = 1u + (beamPos % viBeamLines);
             } else if (beamPos == 0) {
                 beamPos = 1u;
             }
@@ -908,6 +915,7 @@ public:
             return 1u;
         }
         if (addr == 0xCC002002) return mmioStore[0x2002 >> 1] ? (mmioStore[0x2002 >> 1] & 0xFFFFu) : 0x00000001u;
+        if (addr == 0xCC00206E) return 0x0001u; // VI_DTV_STATUS: component cable collegato
         // DSP Control/Status & Mailbox: modella handshake reale CPU->DSP (0xCC005000) e DSP->CPU (0xCC005004/6)
         if (addr == 0xCC005000 || addr == 0xCC005002) return 0x0000;
         if (addr == 0xCC00500A) return disc.isOpen ? (dspCsr & ~0x0601u) : ((dspCsr & ~0x0601u) | 0x0020u);
@@ -1955,6 +1963,17 @@ public:
             return;
         }
 
+        // 2a. VI Display Control (0xCC002002): FMT -> refresh/altezza XFB, NIN -> interlace
+        if (addr == 0xCC002002) {
+            viDisplayControl = (uint16_t)val;
+            mmioStore[0x2002 >> 1] = viDisplayControl;
+            const uint32_t fmt = (viDisplayControl >> 8) & 0x3u;
+            viRefreshHz = (fmt == 1u) ? 50u : 60u;
+            viBeamLines = (fmt == 1u) ? 625u : 525u;
+            xfbHeight = (fmt == 1u) ? 576u : 480u;
+            return;
+        }
+
         // 2b. VI Horizontal Scaling Width (aggiorna larghezza XFB se valida)
         if (addr == 0xCC002048) {
             mmioStore[0x2048 >> 1] = (uint16_t)val;
@@ -2446,7 +2465,7 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
     if (!disc.isOpen || deliveringIrq || !(ctx->msr & 0x8000u)) return;
 
     uint64_t nowTb = GetTimeBaseTicks();
-    if (nowTb - lastViTbTicks >= 1012500ULL) {
+    if (nowTb - lastViTbTicks >= (60750000ULL / (viRefreshHz ? viRefreshHz : 60u))) {
         lastViTbTicks = nowTb;
         piIntSr |= 0x00000100u; // VI Retrace Interrupt
         mmioStore[0x2030 >> 1] |= 0x8000u; // VI_DI0.INT asserted

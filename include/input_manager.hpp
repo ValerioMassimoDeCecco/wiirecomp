@@ -56,6 +56,16 @@ struct VirtualWiimoteState {
     float accelY = 0.0f;
     float accelZ = 1.0f; // +1G (0x99) verticale in piano a riposo (asse Z Wiimote)
 
+    // Giroscopio MotionPlus (deg/s, sintetizzato da mouse/stick destro)
+    float gyroPitch = 0.0f;
+    float gyroYaw = 0.0f;
+    float gyroRoll = 0.0f;
+
+    // Accelerometro Nunchuk (G, derivato dall'inclinazione dello stick)
+    float nunchukAccelX = 0.0f;
+    float nunchukAccelY = 0.0f;
+    float nunchukAccelZ = 1.0f;
+
     // Feedback Wiimote (maschera LED giocatore 1-4 e motore rumble)
     uint8_t playerLeds = 0;
     bool    rumble = false;
@@ -127,6 +137,15 @@ public:
         s.rightStickX = s.rightStickY = 0.0f;
         s.triggerL = s.triggerR = 0.0f;
         s.ccBtnB = s.btnX = s.btnY = s.btnL = s.btnR = s.btnZL = s.btnZR = false;
+        s.gyroPitch = s.gyroYaw = s.gyroRoll = 0.0f;
+    }
+
+    // Accelerometro da inclinazione: asse longitudinale dal vettore (x,y) in [-1,1]^2
+    static void TiltAccel(float x, float y, float& ax, float& ay, float& az) {
+        ax = std::clamp(x * 0.6f, -1.0f, 1.0f);
+        ay = std::clamp(y * 0.6f, -1.0f, 1.0f);
+        const float rest = 1.0f - ax * ax - ay * ay;
+        az = (rest > 0.001f) ? std::sqrt(rest) : 0.03f;
     }
 
     static float NormThumb(SHORT v) {
@@ -192,6 +211,13 @@ public:
                     s.irX += rx * 0.02f;
                     s.irY -= ry * 0.02f;
                 }
+
+                // Giroscopio sintetico dallo stick destro + accelerometro da inclinazione
+                s.gyroRoll = s.rightStickX * 300.0f;
+                s.gyroPitch = s.rightStickY * 300.0f;
+                s.gyroYaw = -s.rightStickX * 200.0f;
+                TiltAccel(s.rightStickX, s.rightStickY, s.accelX, s.accelY, s.accelZ);
+                TiltAccel(s.nunchukStickX, s.nunchukStickY, s.nunchukAccelX, s.nunchukAccelY, s.nunchukAccelZ);
             } else {
                 xinputChecked[slot] = true;
                 xinputConnected[slot] = false;
@@ -238,6 +264,8 @@ public:
 
         // 3. Mouse di Windows per il puntamento di precisione IR (solo se mosso/cliccato) + Click A/B
         static LONG prevMouseX = LONG_MIN, prevMouseY = LONG_MIN;
+        static float prevMxF = 0.5f, prevMyF = 0.5f;
+        static float shakeX = 0.0f, shakeY = 0.0f;
         POINT mousePos;
         bool mouseInside = false;
         if (hwnd && GetCursorPos(&mousePos) && ScreenToClient(hwnd, &mousePos)) {
@@ -258,6 +286,19 @@ public:
                         prevMouseY = mousePos.y;
                         st.irX = mx;
                         st.irY = my;
+                        // Velocita' del mouse -> gyro MotionPlus sintetico + impulso di shake
+                        const float dx = mx - prevMxF;
+                        const float dy = my - prevMyF;
+                        st.gyroYaw = std::clamp(-dx * 1200.0f, -900.0f, 900.0f);
+                        st.gyroPitch = std::clamp(dy * 1200.0f, -900.0f, 900.0f);
+                        st.gyroRoll = std::clamp(-dx * 600.0f, -600.0f, 600.0f);
+                        const float speed = std::sqrt(dx * dx + dy * dy);
+                        if (speed > 0.06f) {
+                            shakeX = std::clamp(dx * 6.0f, -1.5f, 1.5f);
+                            shakeY = std::clamp(-dy * 6.0f, -1.5f, 1.5f);
+                        }
+                        prevMxF = mx;
+                        prevMyF = my;
                     }
                 } else {
                     prevMouseX = mousePos.x;
@@ -270,6 +311,19 @@ public:
         if (msgMouseM || (hasFocus && mouseInside && (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0)) st.btnPlus = true;
         if (hasFocus && mouseInside && (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0) st.btnZ = true;
         if (hasFocus && mouseInside && (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0) st.btnC = true;
+
+        // Accelerometro slot 0: inclinazione dalla posizione IR (mouse/stick destro) +
+        // impulso di shake decadente; il gyro da mouse (se presente) ha precedenza sullo stick.
+        {
+            float ax, ay, az;
+            TiltAccel((0.5f - st.irX) * 1.4f, (st.irY - 0.5f) * 1.4f, ax, ay, az);
+            shakeX *= 0.75f;
+            shakeY *= 0.75f;
+            st.accelX = std::clamp(ax + shakeX, -2.0f, 2.0f);
+            st.accelY = std::clamp(ay + shakeY, -2.0f, 2.0f);
+            st.accelZ = std::max(0.0f, az - std::fabs(shakeX) * 0.2f);
+            TiltAccel(st.nunchukStickX, st.nunchukStickY, st.nunchukAccelX, st.nunchukAccelY, st.nunchukAccelZ);
+        }
 
         // Clamp del puntatore su schermo [0.0f, 1.0f] e stick
         if (st.nunchukStickX < -1.0f) st.nunchukStickX = -1.0f;

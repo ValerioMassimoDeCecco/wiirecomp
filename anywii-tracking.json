@@ -21,9 +21,9 @@
   },
   "summary": {
     "total": 60,
-    "done": 44,
-    "wip": 14,
-    "todo": 2
+    "done": 48,
+    "wip": 11,
+    "todo": 1
   },
   "items": [
     {
@@ -404,9 +404,10 @@
       "evidence": [
         "include/wii_runtime.hpp (VI retrace every ~16.7 ms, TFBL/BFBL XFB address, VI width register)",
         "include/config_manager.hpp (aspectRatio default 16:9)",
-        "include/ios_ipc.hpp (SYSCONF IPL.AR=16:9, IPL.PGS=480p, IPL.E60=60Hz)"
+        "include/ios_ipc.hpp (SYSCONF IPL.AR=16:9, IPL.PGS=480p, IPL.E60=60Hz)",
+        "include/wii_runtime.hpp (VI_DCR handler: viRefreshHz/viBeamLines/xfbHeight from FMT, VI_DTV_STATUS readback, retrace period 60750000/viRefreshHz)"
       ],
-      "notes": "Only a fixed 720x576/60 Hz path is emulated. Mode switching, interlace/progressive selection and true 4:3 letterboxing are missing."
+      "notes": "VI_DCR format selection is honored: PAL (FMT=1) switches retrace to 50 Hz, beam to 625 lines and XFB height to 576; NTSC/MPAL stay at 60 Hz/480. Register storage/readback for timing, latch, filter and FB width registers already went through the MMIO store. Interlace/progressive presentation and true 4:3 letterboxing in the D3D12 presenter are still missing."
     },
     {
       "id": "04.032",
@@ -449,10 +450,10 @@
       "description": "/dev/es, /dev/fs, /dev/di, /dev/stm",
       "status": "wip",
       "evidence": [
-        "include/ios_ipc.hpp (DeviceES, DeviceFileSystem, DeviceDiscInterface; /dev/stm fallback stub)",
+        "include/ios_ipc.hpp (DeviceES, DeviceFileSystem, DeviceDiscInterface, DeviceStm: HandleEventHook/TriggerEvent/FlushPendingEvent, IOCTL_HOTRESET/SHUTDOWN/IDLEMODE/VI_DIMMING/LEDMODE)",
         "docs/evidence/fifa15-run.log (IPC opens /dev/es, /dev/fs, /dev/stm)"
       ],
-      "notes": "/dev/es, /dev/fs and /dev/di are functional. /dev/stm immediate/eventhook return zeroed stub data."
+      "notes": "/dev/es, /dev/fs and /dev/di are functional. /dev/stm immediate/eventhook are implemented (async eventhook with latched RESET/POWER events, hot-reset/shutdown/idle ioctls, VI dimming and LED mode). Remaining gaps are niche ES/FS ioctls."
     },
     {
       "id": "05.036",
@@ -461,10 +462,12 @@
       "description": "/dev/sdio, /dev/usb",
       "status": "wip",
       "evidence": [
+        "include/ios_ipc.hpp (DeviceSdio: IOCTL_WRITEHCR/READHCR/RESETCARD/SETCLK/SENDCMD(IOCtl+IOCtlV)/GETSTATUS/GETOCR, ExecuteCommand CMD0/2/3/7/8/9/10/16/18/24/ACMD over sd.img)",
         "include/ios_ipc.hpp (DeviceUsbBt at /dev/usb/oh1/57e/305; /dev/usb/oh0|ven|hid generic stubs)",
+        "tests/test_system_ios.cpp (SDIO status/HCR/block read-write/CSD/OCR)",
         "docs/evidence/fifa15-run.log ([BT-HCI] op=0x0C13, [BT-HID] reports)"
       ],
-      "notes": "USB Bluetooth HID for Wiimote/Nunchuk works. SDIO is absent and other USB classes are stubs."
+      "notes": "SDIO front slot is implemented (/dev/sdio on a host sd.img: host-controller registers, SD commands incl. block read/write, CSD/OCR generation, SDHC for >2GB images). USB Bluetooth HID works; other USB classes (/dev/usb/oh0, /ven, /hid) remain generic stubs."
     },
     {
       "id": "05.037",
@@ -485,10 +488,11 @@
       "description": "socket (SO), NCD, DNS",
       "status": "wip",
       "evidence": [
-        "include/ios_ipc.hpp (/dev/net/kd/request and /dev/net/ip/top registered as DeviceGenericStub)",
+        "include/ios_ipc.hpp (DeviceNetIPTop over runtime-loaded Winsock2: IOCTL 1-31 + ICMPSOCKET/PING, IOCTLV SENDTO/RECVFROM/GETADDRINFO/GETINTERFACEOPT; DeviceNetKd STARTUP/CLEANUP/LOCK sched ioctls)",
+        "tests/test_system_ios.cpp (UDP self-send/recvfrom on loopback, inet conversions, hostbyname/addrinfo, interface link opt, KD startup/user-id)",
         "docs/evidence/fifa15-run.log (IPC open of /dev/net/kd/request)"
       ],
-      "notes": "No SO sockets, NCD, DNS or netconf. Network-dependent games will fail at startup or hang."
+      "notes": "SO sockets are implemented over host Winsock (/dev/net/ip/top: socket/bind/connect/accept/listen/shutdown/fcntl, sendto/recvfrom, poll, sockopts, gethostbyname/getaddrinfo, inet conversions, GETINTERFACEOPT) and KD startup/lock ioctls (/dev/net/kd/request). DNS resolution goes through the host resolver. Still missing: NCD config device and WiiConnect24 mail/download (KD returns explicit errors); ICMP ping needs a raw socket."
     },
     {
       "id": "05.039",
@@ -533,24 +537,26 @@
       "category": "Input",
       "name": "Accelerometro",
       "description": "KPAD e WPAD, scuotimento e inclinazione",
-      "status": "wip",
+      "status": "done",
       "evidence": [
-        "include/input_manager.hpp (VirtualWiimoteState accelX/Y/Z defaults 0/0/1)",
-        "include/ios_ipc.hpp (BuildStatusReport and accelerometer report/calibration bytes)"
+        "include/input_manager.hpp (VirtualWiimoteState accel from IR tilt + shake decay, gyro from mouse velocity/right stick)",
+        "include/ios_ipc.hpp (WriteAccel report bytes, accelerometer calibration read at 0x16)",
+        "tests/test_system_ios.cpp (Nunchuk accel bytes; accel synthesis is in InputManager::Poll)"
       ],
-      "notes": "Accelerometer data is static/host-injected. No shake/tilt gesture input or MotionPlus gyro."
+      "notes": "Accelerometer is synthesized from host input: IR/mouse position gives tilt, fast mouse motion injects a decaying shake impulse, right stick adds tilt/gyro rates. Values reach the guest through the standard accel report bytes and calibration."
     },
     {
       "id": "06.043",
       "category": "Input",
       "name": "Nunchuk",
       "description": "stick e accelerometro",
-      "status": "wip",
+      "status": "done",
       "evidence": [
-        "include/input_manager.hpp (nunchukStickX/Y, btnC/btnZ)",
-        "include/ios_ipc.hpp (Nunchuk extension ID/calibration and reports)"
+        "include/input_manager.hpp (nunchukStickX/Y, btnC/btnZ, nunchukAccelX/Y/Z from stick tilt)",
+        "include/ios_ipc.hpp (Nunchuk extension ID/calibration, WriteExt6 accel bytes, PackNunchukPt6 passthrough)",
+        "tests/test_system_ios.cpp (Nunchuk accel report bytes 154/102/164 for (0.5,-0.5,0.707)g)"
       ],
-      "notes": "Stick and C/Z work. The Nunchuk accelerometer is not exposed to the host and extension hot-plug is fixed."
+      "notes": "Stick, C/Z buttons and the Nunchuk accelerometer all reach the guest: accel is synthesized from stick inclination (rest 0x80/0x80/0xB3) and exposed in extension reports and MotionPlus passthrough packing. Extension type is selected at startup from config (no hot-plug events)."
     },
     {
       "id": "06.044",
@@ -570,9 +576,14 @@
       "category": "Input",
       "name": "Wii MotionPlus",
       "description": "giroscopio",
-      "status": "todo",
-      "evidence": [],
-      "notes": "MotionPlus register space (0xA60000) is explicitly answered with a HID read error. No gyro support."
+      "status": "done",
+      "evidence": [
+        "include/ios_ipc.hpp (DeviceUsbBt MotionPlus: A60000 register reads ID 00 00 A6 20 00 05 + calibration when inactive, HID error 0x07 when active, activation writes 04/05/07 to A600FE, deactivation via 0x55 to A400F0, PackMp6 gyro packing, PackNunchukPt6/PackClassicPt6 passthrough)",
+        "include/input_manager.hpp (gyroPitch/Yaw/Roll synthesized from mouse velocity and right stick)",
+        "src/runtime/native_main.cpp (gyro/nunchukAccel sync into btPadInput[0])",
+        "tests/test_system_ios.cpp (MP ID/calibration/activation/error, gyro report packing, passthrough alternation)"
+      ],
+      "notes": "Full MotionPlus: detection, activation (mode 4), Nunchuk passthrough (5) and Classic passthrough (7) with interleaved report packing, deactivation restores the plugged extension. Gyro rates are synthesized from host mouse/stick input (no physical IMU)."
     },
     {
       "id": "06.046",
@@ -711,12 +722,13 @@
       "category": "Input",
       "name": "Stack Bluetooth virtuale (HCI/L2CAP/HID)",
       "description": "emulazione del dongle USB Broadcom e del Wiimote/Nunchuk",
-      "status": "wip",
+      "status": "done",
       "evidence": [
         "include/ios_ipc.hpp (DeviceUsbBt: HandleHciCmd/HandleAclOut/BuildStatusReport/PushPeriodicInputReport/WriteExt6/DecodeSpeakerData)",
-        "tests/test_wiimote_feedback.cpp (LED, rumble, status, Classic Controller and Wiimote speaker HID tests)"
+        "tests/test_wiimote_feedback.cpp (LED, rumble, status, Classic Controller and Wiimote speaker HID tests)",
+        "include/ios_ipc.hpp (DeviceUsbBt MotionPlus A60000/A400F0/A600FE handling, PackMp6/PackNunchukPt6/PackClassicPt6)"
       ],
-      "notes": "HCI/L2CAP/HID, Nunchuk, Classic Controller, speaker output and extension encryption work. MotionPlus (0xA60000) is missing."
+      "notes": "HCI/L2CAP/HID, Nunchuk, Classic Controller, speaker output, extension encryption and MotionPlus (activation + passthrough) all work. See 06.045 for the MotionPlus details."
     },
     {
       "id": "X006",
