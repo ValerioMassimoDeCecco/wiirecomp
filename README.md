@@ -311,17 +311,19 @@ scelta: sarà indicata in un file `LICENSE`.
   alternate per campo). L'indirizzamento vero dei campi TFBL/BFBL manca (04.031 `wip`).
 * **Rete e SD con limiti:** i socket SO, l'avvio KD e la configurazione NCD
   (`/dev/net/ncd/manage`, persistita in `nand/shared2/sys/net/02/config.dat`) passano a
-  Winsock host e `/dev/sdio` usa un'immagine `sd.img` locale; mancano posta e download
-  WiiConnect24. Lo stack USB espone una tastiera HID virtuale su `/dev/usb/oh0` e
+  Winsock host e `/dev/sdio` usa un'immagine `sd.img` locale; per la posta e i download
+  WiiConnect24 sono implementati la macchina a stati dell'account e i percorsi di
+  errore WC24 (i server sono spenti dal 2013). Lo stack USB espone una tastiera HID virtuale su `/dev/usb/oh0` e
   `/dev/usb/hid` (report dalla tastiera host), mentre `/dev/usb/ven` enumera correttamente
   zero device: i device USB host reali (strumenti, Wii Speak, storage) non sono
   collegati (05.036, 05.038 `wip`). MotionPlus, accelerometro (inclinazione/shake
   sintetici da mouse e stick) e accelerometro Nunchuk sono implementati (06.042–06.045 `done`).
 * **NAND/update partition non supportati:** nessuna installazione di titoli o canali
-  (X003); i salvataggi vanno nella cartella locale `nand/`. I parser per archivi
-  ARC/U8, texture TPL e directory BRRES esistono lato host (`u8_archive.hpp`,
-  `tpl_parser.hpp`), ma i contenuti interni BRRES (modelli/animazioni/layout) non
-  sono decodificati (04.032, 04.033 `wip`).
+  (X003); i salvataggi vanno nella cartella locale `nand/`. I parser lato host coprono
+  archivi ARC/U8, texture TPL, directory BRRES e i contenuti TEX0/MDL0 (header,
+  proprietà, sezioni, materiali, oggetti) e BRLYT (sezioni e albero di pane);
+  restano fuori i corpi materiali BRLYT completi e i chunk di animazione
+  CHR0/PAT0/SRT0/SHP0/VIS0/CLR0/SCN0 (04.032, 04.033 `wip`).
 * **Nessuna suite di regressione per sottosistema:** esistono harness (`tools/test_emu.py`,
   `test_ctest` su REL/Wiimote/WiiPack/JIT-GX) ma non una suite homebrew completa (07.050 `wip`).
 

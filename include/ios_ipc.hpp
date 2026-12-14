@@ -3113,6 +3113,7 @@ private:
 class DeviceNetKd : public IOSDevice {
 public:
     DeviceNetIPTop* netTop = nullptr;
+    int wc24Stage = 0; // 0 nessuno, 1 ID generato, 2 registrato (sintetico, come il path default-ID di Dolphin)
 
     int32_t Open(const std::string&, uint32_t) override { return 0; }
     int32_t Close(int32_t) override { return 0; }
@@ -3133,20 +3134,33 @@ public:
             case 0x06: Wr32(0, 0); Wr32(0, 4); return 0; // STARTUP_SOCKET
             case 0x07: if (netTop) netTop->CleanSockets(); return 0; // CLEANUP_SOCKET
             case 0x08: case 0x09: return 0; // LOCK/UNLOCK_SOCKET
-            case 0x0A: case 0x0B: case 0x0C: case 0x0E: return -1; // CHECK/SEND/RECEIVE mail, DOWNLOAD: non implementati
+            case 0x0A: Wr32((uint32_t)-14, 0); return 0; // CHECK_MAIL_NOW: nessun handle mailbox -> WC24_ERR_BROKEN
+            case 0x0B: Wr32((uint32_t)-32, 0); return 0; // SEND_MAIL_NOW: POST ai server WC24 (spenti) -> WC24_ERR_SERVER
+            case 0x0C: return 0; // RECEIVE_MAIL_NOW: nessun case in Dolphin (SUCCESS senza write)
+            case 0x0E: Wr32((uint32_t)-14, 0); return 0; // DOWNLOAD_NOW_EX: nessuna DL list -> WC24_ERR_BROKEN
             case 0x0D: return 0; // SAVE_MAIL_NOW (NI in Dolphin)
             case 0x0F: { // REQUEST_GENERATED_USER_ID (Output: 32 byte)
-                Wr32(0, 0);
+                int32_t ret = 0;
+                if (wc24Stage == 2) ret = -36;      // WC24_ERR_ID_REGISTERED
+                else if (wc24Stage == 1) ret = -35; // WC24_ERR_ID_GENERATED
+                else wc24Stage = 1;
+                Wr32((uint32_t)ret, 0);
                 if (out && outLen >= 12) {
                     uint64_t uid = 0x0000000100000001ull; // sintetico, nessun NWC24 config persistente
                     uint32_t b[2] = {(uint32_t)(uid >> 32), (uint32_t)uid};
                     SysWr32(out + 4, b[0]);
                     SysWr32(out + 8, b[1]);
                 }
-                Wr32(1, 12); // creation stage = Generated
+                Wr32((uint32_t)wc24Stage, 12);
                 return 0;
             }
-            case 0x10: return -1; // REGISTER_USER_ID: richiede i server Nintendo
+            case 0x10: { // REGISTER_USER_ID: path default-ID (OK offline), poi ID_REGISTERED
+                Wr32(0, 4);
+                if (wc24Stage == 2) { Wr32((uint32_t)-36, 0); return 0; }
+                wc24Stage = 2;
+                Wr32(0, 0);
+                return 0;
+            }
             case 0x1E: // GET_SCHEDULER_STAT
                 if (!out || outLen < 16) return -4;
                 std::memset(out, 0, std::min<uint32_t>(outLen, 256));

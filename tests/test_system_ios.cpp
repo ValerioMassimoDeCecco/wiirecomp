@@ -310,6 +310,31 @@ void TestKd() {
     CHECK(kd.IOCtl(0, 0x04, nullptr, 0, out, 12) == 0);           // GET_TIME_TRIGGERS
     uint8_t smallBuf[4]{};
     CHECK(kd.IOCtl(0, 0x04, nullptr, 0, smallBuf, 4) == -4);
+
+    // GENERATED di nuovo: WC24_ERR_ID_GENERATED (-35), stage resta 1
+    std::memset(out, 0, sizeof(out));
+    CHECK(kd.IOCtl(0, 0x0F, nullptr, 0, out, sizeof(out)) == 0);
+    CHECK(Rd32(out) == (uint32_t)-35 && Rd32(out + 12) == 1u);
+    // REGISTER: OK (path default-ID) con out+4 azzerato, stage 2
+    std::memset(out, 0, sizeof(out));
+    CHECK(kd.IOCtl(0, 0x10, nullptr, 0, out, sizeof(out)) == 0);
+    CHECK(Rd32(out) == 0u && Rd32(out + 4) == 0u);
+    // REGISTER di nuovo: WC24_ERR_ID_REGISTERED (-36)
+    CHECK(kd.IOCtl(0, 0x10, nullptr, 0, out, sizeof(out)) == 0);
+    CHECK(Rd32(out) == (uint32_t)-36);
+    // GENERATED dopo registrazione: -36, stage 2
+    CHECK(kd.IOCtl(0, 0x0F, nullptr, 0, out, sizeof(out)) == 0);
+    CHECK(Rd32(out) == (uint32_t)-36 && Rd32(out + 12) == 2u);
+    // CHECK_MAIL: WC24_ERR_BROKEN (-14) nel buffer, IPC SUCCESS
+    std::memset(out, 0, sizeof(out));
+    CHECK(kd.IOCtl(0, 0x0A, nullptr, 0, out, sizeof(out)) == 0 && Rd32(out) == (uint32_t)-14);
+    // SEND_MAIL: WC24_ERR_SERVER (-32)
+    CHECK(kd.IOCtl(0, 0x0B, nullptr, 0, out, sizeof(out)) == 0 && Rd32(out) == (uint32_t)-32);
+    // DOWNLOAD_NOW_EX: WC24_ERR_BROKEN (-14) senza DL list
+    CHECK(kd.IOCtl(0, 0x0E, nullptr, 0, out, sizeof(out)) == 0 && Rd32(out) == (uint32_t)-14);
+    // RECEIVE_MAIL: SUCCESS senza write (sentinel intatto, come Dolphin)
+    out[0] = 0xAA;
+    CHECK(kd.IOCtl(0, 0x0C, nullptr, 0, out, sizeof(out)) == 0 && out[0] == 0xAA);
     std::printf("ok: KD\n");
 }
 

@@ -15,6 +15,7 @@
 #include "rso_loader.hpp"
 #include "u8_archive.hpp"
 #include "tpl_parser.hpp"
+#include "brres_parser.hpp"
 
 using namespace WiiPort;
 
@@ -216,41 +217,291 @@ void TestTplBrres() {
     CHECK(t1.format == 9 && t1.width == 16 && t1.imageSize == 320 && t1.dataOffset == data1);
     std::printf("ok: TPL\n");
 
-    // --- BRRES minimale: FLEN + MDAT(TEX0) ---
-    std::vector<uint8_t> r(0x20, 0);
+    // --- BRRES reale: header 0x10, ROOT/cartelle, FLEN, MDAT(TEX0), MDL0 ---
+    std::vector<uint8_t> r;
+    auto growTo = [&](size_t n) { if (r.size() < n) r.resize(n, 0); };
+    auto align32To = [&]() { while (r.size() % 32) r.push_back(0); };
+    auto putStr = [&](const char* s) -> uint32_t {
+        uint32_t lenOff = (uint32_t)r.size();
+        r.resize(r.size() + 4, 0);
+        Put32(r, lenOff, (uint32_t)std::strlen(s));
+        uint32_t chars = (uint32_t)r.size();
+        r.insert(r.end(), s, s + std::strlen(s) + 1);
+        Align4(r);
+        return chars;
+    };
+    auto putF32 = [&](std::vector<uint8_t>& buf, size_t off, float f) {
+        uint32_t bits;
+        std::memcpy(&bits, &f, 4);
+        Put32(buf, off, bits);
+    };
+    growTo(0x10);
+    const uint32_t rootOff = 0x10;
+    const uint32_t masterOff = rootOff + 8;
+    const uint32_t texGroupOff = masterOff + 8 + 16 + 2 * 16;
+    const uint32_t mdlGroupOff = texGroupOff + 8 + 16 + 16;
+    growTo(mdlGroupOff + 8 + 16 + 16);
+    uint32_t folderTexStr = putStr("Textures(NW4R)");
+    uint32_t folderMdlStr = putStr("3DModels(NW4R)");
+    uint32_t texNameStr = putStr("test.tex");
+    uint32_t mdlNameStr = putStr("test.mdl");
+    align32To();
+    const uint32_t flenOff = (uint32_t)r.size();
+    const uint32_t mdatOff = flenOff + 32;
+    const uint32_t texOff = mdatOff + 16;
+    const uint32_t mdlOff = mdatOff + ((2128 + 31) & ~31u);
+    // ROOT + gruppi
+    std::memcpy(&r[rootOff], "root", 4);
+    Put32(r, rootOff + 4, flenOff - rootOff);
+    Put32(r, masterOff + 0, 24 + 2 * 16);
+    Put32(r, masterOff + 4, 2);
+    Put16(r, masterOff + 8, 0xFFFF);
+    Put32(r, masterOff + 0x18 + 8, folderTexStr - masterOff);
+    Put32(r, masterOff + 0x18 + 12, texGroupOff - masterOff);
+    Put32(r, masterOff + 0x28 + 8, folderMdlStr - masterOff);
+    Put32(r, masterOff + 0x28 + 12, mdlGroupOff - masterOff);
+    Put32(r, texGroupOff + 0, 24 + 16);
+    Put32(r, texGroupOff + 4, 1);
+    Put16(r, texGroupOff + 8, 0xFFFF);
+    Put32(r, texGroupOff + 0x18 + 8, texNameStr - texGroupOff);
+    Put32(r, texGroupOff + 0x18 + 12, texOff - texGroupOff);
+    Put32(r, mdlGroupOff + 0, 24 + 16);
+    Put32(r, mdlGroupOff + 4, 1);
+    Put16(r, mdlGroupOff + 8, 0xFFFF);
+    Put32(r, mdlGroupOff + 0x18 + 8, mdlNameStr - mdlGroupOff);
+    Put32(r, mdlGroupOff + 0x18 + 12, mdlOff - mdlGroupOff);
+    // FLEN
+    growTo(flenOff + 32);
+    std::memcpy(&r[flenOff], "FLEN", 4);
+    Put32(r, flenOff + 4, 32);
+    Put32(r, flenOff + 12, (uint32_t)(-(int32_t)flenOff));
+    std::memcpy(&r[flenOff + 16], "synthetic.brres", 16);
+    // MDAT + TEX0 (v3)
+    growTo(texOff + 0x40 + 2048);
+    std::memcpy(&r[mdatOff], "MDAT", 4);
+    Put32(r, mdatOff + 4, 2128);
+    Put32(r, mdatOff + 8, 0);
+    Put32(r, mdatOff + 12, (uint32_t)(-(int32_t)mdatOff));
+    std::memcpy(&r[texOff], "TEX0", 4);
+    Put32(r, texOff + 4, 2112);
+    Put32(r, texOff + 8, 3);
+    Put32(r, texOff + 12, (uint32_t)(-(int32_t)texOff));
+    Put32(r, texOff + 0x10, 0x40);
+    Put32(r, texOff + 0x14, texNameStr - texOff);
+    Put32(r, texOff + 0x18, 0);
+    Put16(r, texOff + 0x1C, 32);
+    Put16(r, texOff + 0x1E, 16);
+    Put32(r, texOff + 0x20, 6);
+    Put32(r, texOff + 0x24, 1);
+    for (int i = 0; i < 2048; ++i) r[texOff + 0x40 + i] = (uint8_t)(i & 0xFF);
+    // MDL0 v11 minimo (chunk separato, poi inserito)
+    std::vector<uint8_t> m(0x880, 0);
+    std::memcpy(&m[0], "MDL0", 4);
+    Put32(m, 4, 0x880);
+    Put32(m, 8, 11);
+    Put32(m, 12, (uint32_t)(-(int32_t)mdlOff));
+    Put32(m, 0x10 + 1 * 4, 0x90);   // bones group
+    Put32(m, 0x10 + 2 * 4, 0x1A0);  // positions group
+    Put32(m, 0x10 + 8 * 4, 0x280);  // materials group
+    Put32(m, 0x10 + 10 * 4, 0x780); // objects group
+    Put32(m, 0x48, 0xF8);           // stringOffset (nome modello pooled a 0xF4)
+    Put32(m, 0xF4, 7);
+    std::memcpy(&m[0xF8], "testmdl", 7);
+    // props @0x4C
+    Put32(m, 0x4C, 0x40);
+    Put32(m, 0x50, (uint32_t)-0x4C);
+    Put32(m, 0x60, 3); Put32(m, 0x64, 1); Put32(m, 0x6C, 1);
+    m[0x72] = 1; // enableExtents
+    Put32(m, 0x70, 0x40); // boneTableOffset relativo a props
+    putF32(m, 0x74, -1.0f); putF32(m, 0x78, -1.0f); putF32(m, 0x7C, -1.0f);
+    putF32(m, 0x80, 1.0f); putF32(m, 0x84, 1.0f); putF32(m, 0x88, 1.0f);
+    // bone group @0x90
+    Put32(m, 0x90, 40); Put32(m, 0x94, 1); Put16(m, 0x98, 0xFFFF);
+    Put32(m, 0xC8, 5); std::memcpy(&m[0xCC], "bone0", 6);
+    Put32(m, 0x90 + 0x18 + 8, 0xCC - 0x90);
+    Put32(m, 0x90 + 0x18 + 12, 0xD0 - 0x90);
+    // bone data @0xD0
+    Put32(m, 0xD0, 0xD0); Put32(m, 0xD4, (uint32_t)-0xD0);
+    putF32(m, 0xD0 + 0x20, 1.0f); putF32(m, 0xD0 + 0x24, 1.0f); putF32(m, 0xD0 + 0x28, 1.0f);
+    putF32(m, 0xD0 + 0x38, 1.0f); putF32(m, 0xD0 + 0x3C, 2.0f); putF32(m, 0xD0 + 0x40, 3.0f);
+    putF32(m, 0xD0 + 0x44, -1.0f); putF32(m, 0xD0 + 0x48, -1.0f); putF32(m, 0xD0 + 0x4C, -1.0f);
+    putF32(m, 0xD0 + 0x50, 1.0f); putF32(m, 0xD0 + 0x54, 1.0f); putF32(m, 0xD0 + 0x58, 1.0f);
+    // positions group @0x1A0, vertex array @0x200
+    Put32(m, 0x1A0, 40); Put32(m, 0x1A4, 1); Put16(m, 0x1A8, 0xFFFF);
+    Put32(m, 0x1C8, 4); std::memcpy(&m[0x1CC], "pos0", 5);
+    Put32(m, 0x1A0 + 0x18 + 8, 0x1CC - 0x1A0);
+    Put32(m, 0x1A0 + 0x18 + 12, 0x200 - 0x1A0);
+    Put32(m, 0x200, 0x64); Put32(m, 0x204, (uint32_t)-0x200);
+    Put32(m, 0x208, 0x40); Put32(m, 0x200 + 0x14, 1); Put32(m, 0x200 + 0x18, 4);
+    m[0x200 + 0x1C] = 0; m[0x200 + 0x1D] = 12; Put16(m, 0x200 + 0x1E, 3);
+    // materials group @0x280, material @0x300 con 1 layer
+    Put32(m, 0x280, 40); Put32(m, 0x284, 1); Put16(m, 0x288, 0xFFFF);
+    Put32(m, 0x2B8, 4); std::memcpy(&m[0x2BC], "mat0", 5);
+    Put32(m, 0x280 + 0x18 + 8, 0x2BC - 0x280);
+    Put32(m, 0x280 + 0x18 + 12, 0x300 - 0x280);
+    Put32(m, 0x300, 0x44C); Put32(m, 0x304, (uint32_t)-0x300);
+    Put32(m, 0x300 + 0x18, 2);
+    Put32(m, 0x300 + 0x2C, 1);
+    Put32(m, 0x300 + 0x30, 0x418);
+    Put32(m, 0x300 + 0x418 + 0x18, 1);
+    Put32(m, 0x300 + 0x418 + 0x1C, 1);
+    Put32(m, 0x300 + 0x418 + 0x20, 5);
+    Put32(m, 0x300 + 0x418 + 0x24, 1);
+    // objects group @0x780, object @0x800
+    Put32(m, 0x780, 40); Put32(m, 0x784, 1); Put16(m, 0x788, 0xFFFF);
+    Put32(m, 0x7B8, 4); std::memcpy(&m[0x7BC], "obj0", 5);
+    Put32(m, 0x780 + 0x18 + 8, 0x7BC - 0x780);
+    Put32(m, 0x780 + 0x18 + 12, 0x800 - 0x780);
+    Put32(m, 0x800, 0x68); Put32(m, 0x804, (uint32_t)-0x800);
+    Put32(m, 0x800 + 0x18, 0xE0); Put32(m, 0x800 + 0x20, 0x48);
+    Put32(m, 0x800 + 0x24, 36); Put32(m, 0x800 + 0x28, 0xB8);
+    Put32(m, 0x800 + 0x40, 3); Put32(m, 0x800 + 0x44, 1);
+    Put16(m, 0x800 + 0x48, 0); Put16(m, 0x800 + 0x4A, 0);
+    growTo(mdlOff);
+    r.insert(r.end(), m.begin(), m.end());
     std::memcpy(&r[0], "BRES", 4);
     Put16(r, 4, 0xFEFF);
-    Put16(r, 6, 0x0100);
-    Put32(r, 12, 0x20);
-    auto addChunk = [&](const char* magic, const std::vector<uint8_t>& payload) {
-        uint32_t size = 12 + (uint32_t)payload.size();
-        size_t off = r.size();
-        r.resize(r.size() + 12, 0);
-        std::memcpy(&r[off], magic, 4);
-        Put32(r, off + 4, size);
-        r.insert(r.end(), payload.begin(), payload.end());
-        Align4(r);
-    };
-    addChunk("FLEN", {'t', 'e', 's', 't', 0, 0, 0, 0});
-    {
-        std::vector<uint8_t> tex(16, 0xAB);
-        std::vector<uint8_t> mdatPayload;
-        mdatPayload.resize(12, 0);
-        std::memcpy(&mdatPayload[0], "TEX0", 4);
-        Put32(mdatPayload, 4, 12 + 16);
-        mdatPayload.insert(mdatPayload.end(), tex.begin(), tex.end());
-        addChunk("MDAT", mdatPayload);
-    }
+    Put16(r, 6, 0);
     Put32(r, 8, (uint32_t)r.size());
+    Put16(r, 12, (uint16_t)rootOff);
+    Put16(r, 14, 3);
 
     BrresFile brres;
     CHECK(brres.Open(r.data(), r.size()));
-    CHECK(brres.chunks.size() == 2 && brres.chunks[0].magic == "FLEN" && brres.chunks[1].magic == "MDAT");
-    CHECK(brres.FindChunk("MDAT") != nullptr && brres.FindChunk("LYT0") == nullptr);
+    CHECK(brres.FindChunk("MDAT") != nullptr && brres.FindChunk("FLEN") != nullptr);
+    CHECK(brres.resources.size() == 2);
+    const BrresResource* texRes = brres.FindResource("test.tex");
+    const BrresResource* mdlRes = brres.FindResource("test.mdl");
+    CHECK(texRes && texRes->folder == "Textures(NW4R)" && texRes->magic == "TEX0" && texRes->version == 3);
+    CHECK(mdlRes && mdlRes->folder == "3DModels(NW4R)" && mdlRes->magic == "MDL0" && mdlRes->version == 11);
     std::vector<BrresChunk> subs;
     CHECK(brres.ListMdatSubChunks(r.data(), r.size(), subs));
-    CHECK(subs.size() == 1 && subs[0].magic == "TEX0" && subs[0].size == 28);
-    std::printf("ok: BRRES\n");
+    CHECK(subs.size() == 1 && subs[0].magic == "TEX0" && subs[0].size == 2112);
+
+    Tex0File tex0;
+    CHECK(texRes && tex0.ParseAt(r.data(), r.size(), texRes->offset));
+    CHECK(tex0.info.name == "test.tex" && tex0.info.width == 32 && tex0.info.height == 16);
+    CHECK(tex0.info.format == 6 && tex0.info.numMipmaps == 1 && tex0.info.dataSize == 2048);
+
+    Mdl0File mdl0;
+    CHECK(mdlRes && mdl0.ParseAt(r.data(), r.size(), mdlRes->offset));
+    CHECK(mdl0.name == "testmdl");
+    CHECK(mdl0.numVertices == 3 && mdl0.numFaces == 1 && mdl0.numNodes == 1);
+    CHECK(mdl0.extentsMin[0] == -1.0f && mdl0.extentsMax[0] == 1.0f);
+    CHECK(mdl0.bones.size() == 1 && mdl0.bones[0].name == "bone0");
+    CHECK(mdl0.bones[0].translation[0] == 1.0f && mdl0.bones[0].translation[2] == 3.0f);
+    CHECK(mdl0.bones[0].scale[0] == 1.0f && mdl0.bones[0].bboxMin[1] == -1.0f);
+    CHECK(mdl0.positions.size() == 1 && mdl0.positions[0].count == 3 && mdl0.positions[0].format == 4);
+    CHECK(mdl0.positions[0].stride == 12 && mdl0.positions[0].name == "pos0");
+    CHECK(mdl0.materials.size() == 1 && mdl0.materials[0].layers.size() == 1);
+    CHECK(mdl0.materials[0].layers[0].wrapS == 1 && mdl0.materials[0].layers[0].minFilter == 5);
+    CHECK(mdl0.objects.size() == 1 && mdl0.objects[0].vertexCount == 3 && mdl0.objects[0].faceCount == 1);
+    CHECK(mdl0.objects[0].boneIndex == 0 && mdl0.objects[0].name == "obj0");
+    std::printf("ok: BRRES/TEX0/MDL0\n");
+}
+
+void TestBrlyt() {
+    std::vector<uint8_t> b;
+    auto sec = [&](const char* magic, const std::vector<uint8_t>& body) {
+        uint32_t off = (uint32_t)b.size();
+        b.resize(b.size() + 8, 0);
+        std::memcpy(&b[off], magic, 4);
+        Put32(b, off + 4, 8 + (uint32_t)body.size());
+        b.insert(b.end(), body.begin(), body.end());
+        return off;
+    };
+    auto f32bytes = [](float f) {
+        std::vector<uint8_t> v(4);
+        uint32_t bits;
+        std::memcpy(&bits, &f, 4);
+        v[0] = (uint8_t)(bits >> 24); v[1] = (uint8_t)(bits >> 16); v[2] = (uint8_t)(bits >> 8); v[3] = (uint8_t)bits;
+        return v;
+    };
+    auto appendF32 = [&](std::vector<uint8_t>& v, float f) {
+        auto fb = f32bytes(f);
+        v.insert(v.end(), fb.begin(), fb.end());
+    };
+    b.resize(0x10, 0);
+    // lyt1: centered + 640x480
+    {
+        std::vector<uint8_t> body(12, 0);
+        body[0] = 0;
+        body.resize(4, 0);
+        appendF32(body, 640.0f);
+        appendF32(body, 480.0f);
+        sec("lyt1", body);
+    }
+    // txl1: 1 texture "tex.tpl"
+    {
+        std::vector<uint8_t> body(12, 0); // num+pad+entry(ofs,pad); ofs=8 rel a section+12 -> string a body+20-8... calcolato sotto
+        Put16(body, 0, 1);
+        // entry a body+4: ofs relativo a (sezione+12) = body+4 -> stringa a body+12: ofs = 12-4 = 8
+        Put32(body, 4, 8);
+        const char* s = "tex.tpl";
+        body.insert(body.end(), s, s + 8);
+        sec("txl1", body);
+    }
+    // mat1: 1 materiale "mat0" (struttura 0x40: nome20 + bitfield a +0x3C)
+    {
+        std::vector<uint8_t> body(12 + 4 + 0x40, 0);
+        Put16(body, 0, 1);
+        // materiale a body+16 => offset relativo alla sezione (hdr 8) = 24
+        Put32(body, 4, 24);
+        std::memcpy(&body[16], "mat0", 4);
+        sec("mat1", body);
+    }
+    auto paneBody = [&](const char* name, float tx, float ty, float w, float h) {
+        std::vector<uint8_t> body(0x44, 0);
+        body[0] = 0x01; // visible
+        body[2] = 0xFF; // alpha
+        std::memcpy(&body[4], name, std::strlen(name));
+        auto putf = [&](size_t off, float f) {
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            body[off + 0] = (uint8_t)(bits >> 24); body[off + 1] = (uint8_t)(bits >> 16);
+            body[off + 2] = (uint8_t)(bits >> 8); body[off + 3] = (uint8_t)bits;
+        };
+        putf(0x1C, tx); putf(0x20, ty); putf(0x24, 0);
+        putf(0x34, 1.0f); putf(0x38, 1.0f);
+        putf(0x3C, w); putf(0x40, h);
+        return body;
+    };
+    sec("pan1", paneBody("RootPane", 0, 0, 0, 0));
+    sec("pas1", {});
+    {
+        auto body = paneBody("ChildPic", 10, 20, 100, 50);
+        body.resize(0x6C, 0); // base (0x44) + content a 0x44: colori16 + matId@0x54 + numUV@0x56
+        Put16(body, 0x54, 0); // materialId (rel sezione 0x5C = body 0x54)
+        body[0x56] = 1;       // num UV sets
+        sec("pic1", body);
+    }
+    sec("pae1", {});
+    {
+        std::vector<uint8_t> body(16 + 2 + 2 + 16, 0);
+        std::memcpy(&body[0], "grp0", 4);
+        Put16(body, 16, 1);
+        std::memcpy(&body[20], "ChildPic", 8);
+        sec("grp1", body);
+    }
+    std::memcpy(&b[0], "RLYT", 4);
+    Put16(b, 4, 0xFEFF);
+    Put16(b, 6, 10);
+    Put32(b, 8, (uint32_t)b.size());
+    Put16(b, 12, 0x10);
+    Put16(b, 14, 8);
+
+    BrlytFile lyt;
+    CHECK(lyt.Open(b.data(), b.size()));
+    CHECK(lyt.layoutWidth == 640.0f && lyt.layoutHeight == 480.0f);
+    CHECK(lyt.textures.size() == 1 && lyt.textures[0] == "tex.tpl");
+    CHECK(lyt.materialNames.size() == 1 && lyt.materialNames[0] == "mat0");
+    CHECK(lyt.panes.size() == 2);
+    CHECK(lyt.panes[0].name == "RootPane" && lyt.panes[0].type == "pan1" && lyt.panes[0].parent == -1);
+    CHECK(lyt.panes[1].name == "ChildPic" && lyt.panes[1].type == "pic1" && lyt.panes[1].parent == 0);
+    CHECK(lyt.panes[1].width == 100.0f && lyt.panes[1].translate[1] == 20.0f);
+    CHECK(lyt.panes[1].hasMaterial && lyt.panes[1].materialId == 0);
+    CHECK(lyt.groups.size() == 1 && lyt.groups[0].name == "grp0" && lyt.groups[0].paneNames[0] == "ChildPic");
+    std::printf("ok: BRLYT\n");
 }
 
 } // namespace
@@ -259,6 +510,7 @@ int main() {
     TestRso();
     TestU8();
     TestTplBrres();
+    TestBrlyt();
     std::printf("ALL ASSET FORMAT TESTS PASSED\n");
     return 0;
 }

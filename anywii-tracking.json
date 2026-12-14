@@ -436,11 +436,12 @@
       "description": "TPL, BRRES, BRLYT, U8",
       "status": "wip",
       "evidence": [
-        "include/tpl_parser.hpp (TplFile: header/descriptor table, image+palette headers, texture size computation; BrresFile chunk directory + MDAT sub-chunk listing)",
+        "include/tpl_parser.hpp (TplFile)",
+        "include/brres_parser.hpp (BrresFile ROOT directory + chunk walk, Tex0File, Mdl0File with sections/bones/arrays/materials/objects, BrlytFile sections/panes/groups)",
         "include/u8_archive.hpp (U8Archive)",
-        "tests/test_asset_formats.cpp (synthetic TPL with 2 textures + palettes, BRRES FLEN/MDAT/TEX0 directory)"
+        "tests/test_asset_formats.cpp (synthetic BRRES with ROOT/Textures+3DModels folders, TEX0-in-MDAT, MDL0 v11 bones/positions/materials/objects, BRLYT pane tree)"
       ],
-      "notes": "Host-side parsers implemented: TPL (texture descriptors with formats/sizes and CI palettes), U8/ARC archives, and BRRES container directory (chunk listing incl. MDAT sub-chunks such as TEX0 and the LYT0/BRLYT chunk). BRRES inner model/animation/layout chunk contents are not yet decoded; GX textures from guest memory remain the runtime path used by games."
+      "notes": "Host-side parsers implemented: TPL, U8/ARC, BRRES container directory (real ROOT/index-group layout with folder/resource names), TEX0 v1/v2/v3 (formats, mipmaps, palette flag, pooled names), MDL0 (section-offset table by version, properties/extents, ResourceGroup sections with bones, vertex/normal/color/UV array headers, materials+layers, objects), and standalone BRLYT (lyt1/txl1/fnl1/mat1 names, pane tree with pas1/pae1 hierarchy and groups). Still missing: full BRLYT material bodies, animation chunks (CHR0/PAT0/SRT0/SHP0/VIS0/CLR0/SCN0) inner parsing, and BRRES authoring."
     },
     {
       "id": "05.034",
@@ -501,11 +502,11 @@
       "description": "socket (SO), NCD, DNS",
       "status": "wip",
       "evidence": [
-        "include/ios_ipc.hpp (DeviceNetIPTop, DeviceNetKd, DeviceNetNcd with packed WiiNetConfig layout and config.dat persistence)",
-        "tests/test_system_ios.cpp (SO loopback UDP, hostbyname/addrinfo, KD startup/user-id, NCD config round-trip persist+reload, link/MAC, lock/unlock)",
+        "include/ios_ipc.hpp (DeviceNetIPTop, DeviceNetKd with wc24Stage state machine and WC24 error codes in buffer, DeviceNetNcd)",
+        "tests/test_system_ios.cpp (SO loopback, KD startup/user-id sequence, WC24 mail/download error paths, NCD config round-trip)",
         "docs/evidence/fifa15-run.log (IPC open of /dev/net/kd/request)"
       ],
-      "notes": "SO sockets are implemented over host Winsock (/dev/net/ip/top) and KD startup/lock ioctls (/dev/net/kd/request), including DNS via the host resolver. /dev/net/ncd/manage is implemented (lock/unlock wireless driver, get/set/read/write config persisted to nand/shared2/sys/net/02/config.dat, link status, wireless MAC). Still missing: WiiConnect24 mail/download over KD (explicit errors) and raw ICMP ping may require privileges."
+      "notes": "SO sockets, KD startup/lock, NCD manage and DNS via host resolver are implemented. WC24 account state machine and error paths now match Dolphin: GENERATED_USER_ID/REGISTER_USER_ID transitions with WC24_ERR_ID_GENERATED/ID_REGISTERED codes written to the output buffer with IPC_SUCCESS, CHECK_MAIL/DOWNLOAD_NOW_EX return WC24_ERR_BROKEN (no mailbox/DL list), SEND_MAIL returns WC24_ERR_SERVER (defunct WC24 servers), RECEIVE_MAIL is a no-write success. Remaining: actual WC24 mail/download traffic (servers shut down since 2013) and raw ICMP ping privileges."
     },
     {
       "id": "05.039",
