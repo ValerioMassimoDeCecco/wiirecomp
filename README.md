@@ -321,9 +321,9 @@ scelta: sarà indicata in un file `LICENSE`.
 * **NAND/update partition non supportati:** nessuna installazione di titoli o canali
   (X003); i salvataggi vanno nella cartella locale `nand/`. I parser lato host coprono
   archivi ARC/U8, texture TPL, directory BRRES e i contenuti TEX0/MDL0 (header,
-  proprietà, sezioni, materiali, oggetti) e BRLYT (sezioni e albero di pane);
-  restano fuori i corpi materiali BRLYT completi e i chunk di animazione
-  CHR0/PAT0/SRT0/SHP0/VIS0/CLR0/SCN0 (04.032, 04.033 `wip`).
+  proprietà, sezioni, materiali, oggetti), BRLYT (sezioni e albero di pane) e i
+  chunk di animazione CHR0/CLR0/PAT0/SRT0/SHP0/VIS0/SCN0 (header, entry e tracce
+  chiave); restano fuori i corpi materiali BRLYT completi (04.032, 04.033 `wip`).
 * **Nessuna suite di regressione per sottosistema:** esistono harness (`tools/test_emu.py`,
   `test_ctest` su REL/Wiimote/WiiPack/JIT-GX) ma non una suite homebrew completa (07.050 `wip`).
 

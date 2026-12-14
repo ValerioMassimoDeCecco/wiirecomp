@@ -504,6 +504,335 @@ void TestBrlyt() {
     std::printf("ok: BRLYT\n");
 }
 
+void TestAnimChunks() {
+    auto putF32 = [](std::vector<uint8_t>& buf, size_t off, float f) {
+        uint32_t bits;
+        std::memcpy(&bits, &f, 4);
+        Put32(buf, off, bits);
+    };
+    auto groupHeader = [&](std::vector<uint8_t>& buf, size_t groupOff, uint32_t numEntries) {
+        Put32(buf, groupOff + 0, 24 + numEntries * 16);
+        Put32(buf, groupOff + 4, numEntries);
+        Put16(buf, groupOff + 8, 0xFFFF); // sentinel id
+    };
+    auto putPooled = [&](std::vector<uint8_t>& buf, size_t lenOff, const char* s) {
+        Put32(buf, lenOff, (uint32_t)std::strlen(s));
+        std::memcpy(&buf[lenOff + 4], s, std::strlen(s) + 1);
+    };
+
+    // ---------- CHR0 v5 ----------
+    {
+        std::vector<uint8_t> b(0x140, 0);
+        std::memcpy(&b[0], "CHR0", 4);
+        Put32(b, 4, 0x140);
+        Put32(b, 8, 5);
+        Put32(b, 0x10, 0x30);          // dataOffset (gruppo)
+        Put32(b, 0x18, 0x12C);         // stringOffset (pooled a 0x128)
+        Put32(b, 0x128, 3);
+        std::memcpy(&b[0x12C], "chr", 4);
+        Put16(b, 0x20, 10);            // numFrames
+        Put16(b, 0x22, 1);             // numEntries
+        Put32(b, 0x24, 1);             // loop
+        groupHeader(b, 0x30, 1);
+        putPooled(b, 0x58, "bone0");
+        Put32(b, 0x30 + 0x18 + 8, 0x5C - 0x30);  // entry nameOff (chars a 0x5C)
+        Put32(b, 0x30 + 0x18 + 12, 0x68 - 0x30); // entry dataOff
+        // entry @0x68
+        uint32_t code = 1u | (1u << 4) | (1u << 15) | (1u << 16) |
+                        (1u << 22) | (1u << 23) | (1u << 24) | (2u << 27) | (3u << 30);
+        Put32(b, 0x68 + 4, code);
+        putF32(b, 0x70, 2.5f);         // scale iso fisso
+        putF32(b, 0x74, 0.5f);         // rot X fisso
+        Put32(b, 0x78, 0x90 - 0x68);   // rotY -> track I6 @0x90 (offset rel. all'entry)
+        Put32(b, 0x7C, 0xB0 - 0x68);   // rotZ -> track I12 @0xB0
+        Put32(b, 0x80, 0xD0 - 0x68);   // transX -> track @0xD0
+        Put32(b, 0x84, 0xF0 - 0x68);   // transY -> track @0xF0
+        Put32(b, 0x88, 0x110 - 0x68);  // transZ -> track @0x110
+        // rotY I6 @0x90
+        Put16(b, 0x90, 2); putF32(b, 0x94, 1.0f); putF32(b, 0x98, 0.5f); putF32(b, 0x9C, 1.0f);
+        Put16(b, 0xA0, (uint16_t)(5 << 5)); Put16(b, 0xA2, 4); Put16(b, 0xA4, 0);
+        Put16(b, 0xA6, (uint16_t)(10 << 5)); Put16(b, 0xA8, 8); Put16(b, 0xAA, 0);
+        // rotZ I12 @0xB0
+        Put16(b, 0xB0, 1); putF32(b, 0xB4, 1.0f);
+        putF32(b, 0xB8, 2.0f); putF32(b, 0xBC, 9.0f); putF32(b, 0xC0, 0.0f);
+        // trans tracks I12
+        const struct { uint32_t off; float frame; float value; } trs[] = {{0xD0, 0, 7}, {0xF0, 1, 8}, {0x110, 2, 9}};
+        for (auto& tr : trs) {
+            Put16(b, tr.off, 1); putF32(b, tr.off + 4, 1.0f);
+            putF32(b, tr.off + 8, tr.frame); putF32(b, tr.off + 12, tr.value); putF32(b, tr.off + 16, 0.0f);
+        }
+        Chr0File chr;
+        CHECK(chr.ParseAt(b.data(), b.size(), 0));
+        CHECK(chr.numFrames == 10 && chr.loop == 1 && chr.name == "chr");
+        CHECK(chr.bones.size() == 1 && chr.bones[0].name == "bone0" && chr.bones[0].code == code);
+        CHECK(chr.bones[0].scale[0].isFixed && chr.bones[0].scale[0].fixedValue == 2.5f);
+        CHECK(chr.bones[0].rot[0].isFixed && chr.bones[0].rot[0].fixedValue == 0.5f);
+        CHECK(chr.bones[0].rot[1].track.format == 2);
+        CHECK(chr.bones[0].rot[1].track.keyValues.size() == 2 &&
+              chr.bones[0].rot[1].track.keyValues[0] == 3.0f && chr.bones[0].rot[1].track.keyValues[1] == 5.0f);
+        CHECK(chr.bones[0].rot[1].track.keyFrames[1] == 10.0f);
+        CHECK(chr.bones[0].rot[2].track.keyValues.size() == 1 && chr.bones[0].rot[2].track.keyValues[0] == 9.0f);
+        CHECK(chr.bones[0].trans[0].track.keyValues[0] == 7.0f && chr.bones[0].trans[2].track.keyValues[0] == 9.0f);
+        std::printf("ok: CHR0\n");
+    }
+
+    // ---------- CLR0 v4 ----------
+    {
+        std::vector<uint8_t> b(0xC0, 0);
+        std::memcpy(&b[0], "CLR0", 4);
+        Put32(b, 4, 0xC0);
+        Put32(b, 8, 4);
+        Put32(b, 0x10, 0x28); // dataOffset
+        Put16(b, 0x20, 3);    // frames
+        Put16(b, 0x22, 1);    // entries
+        groupHeader(b, 0x28, 1);
+        putPooled(b, 0x50, "mat0");
+        Put32(b, 0x28 + 0x18 + 8, 0x54 - 0x28);
+        Put32(b, 0x28 + 0x18 + 12, 0x60 - 0x28);
+        Put32(b, 0x60 + 4, 0xC103); // flags: t0 cost+exists, t4 exists, t7 cost+exists
+        Put32(b, 0x68, 0xFFFFFFFFu); Put32(b, 0x6C, 0x11223344u); // t0 record
+        Put32(b, 0x70, 0xFF000000u); Put32(b, 0x74, 0x90 - (0x70 + 4)); // t4 record -> array @0x90
+        Put32(b, 0x78, 0xFFFFFFFFu); Put32(b, 0x7C, 0x55667788u); // t7 record
+        Put32(b, 0x90, 0xA0); Put32(b, 0x94, 0xA1); Put32(b, 0x98, 0xA2); Put32(b, 0x9C, 0xA3);
+        Clr0File clr;
+        CHECK(clr.ParseAt(b.data(), b.size(), 0));
+        CHECK(clr.materials.size() == 1 && clr.materials[0].name == "mat0");
+        CHECK(clr.materials[0].targets[0].constant && clr.materials[0].targets[0].color == 0x11223344u);
+        CHECK(!clr.materials[0].targets[4].constant && clr.materials[0].targets[4].colors.size() == 4);
+        CHECK(clr.materials[0].targets[4].colors[0] == 0xA0u && clr.materials[0].targets[4].colors[3] == 0xA3u);
+        CHECK(clr.materials[0].targets[7].constant && clr.materials[0].targets[7].color == 0x55667788u);
+        CHECK(!clr.materials[0].targets[1].exists);
+        std::printf("ok: CLR0\n");
+    }
+
+    // ---------- PAT0 v4 ----------
+    {
+        std::vector<uint8_t> b(0x100, 0);
+        std::memcpy(&b[0], "PAT0", 4);
+        Put32(b, 4, 0x100);
+        Put32(b, 8, 4);
+        Put32(b, 0x10, 0xA0); // dataOffset (gruppo)
+        Put32(b, 0x14, 0x40); // texTable
+        Put32(b, 0x18, 0x60); // pltTable
+        Put32(b, 0x1C, 0x80); // texPtrTable
+        Put32(b, 0x20, 0x90); // pltPtrTable
+        Put16(b, 0x30, 10);   // frames
+        Put16(b, 0x32, 1);    // entries
+        Put16(b, 0x34, 1);    // numTexPtr
+        Put16(b, 0x36, 1);    // numPltPtr
+        Put32(b, 0x40, 0x54); // tex name chars @0x54
+        putPooled(b, 0x50, "tex.tpl");
+        Put32(b, 0x60, 0x74); // plt name chars @0x74
+        putPooled(b, 0x70, "pal.plt");
+        Put16(b, 0x80, 1); putF32(b, 0x84, 1.0f); // texture table: count + frameScale
+        putF32(b, 0x88, 0.0f); Put16(b, 0x8C, 0); Put16(b, 0x8E, 0); // key0
+        std::memcpy(&b[0x90], &b[0x80], 16); // plt table identica
+        groupHeader(b, 0xA0, 1);
+        putPooled(b, 0xE0, "mat0");
+        Put32(b, 0xA0 + 0x18 + 8, 0xE4 - 0xA0);
+        Put32(b, 0xA0 + 0x18 + 12, 0xC0 - 0xA0);
+        Put32(b, 0xC8, 0x80 - 0xC0); // pattern tex table offset (relativo all'entry)
+        Pat0File pat;
+        CHECK(pat.ParseAt(b.data(), b.size(), 0));
+        CHECK(pat.textureNames.size() == 1 && pat.textureNames[0] == "tex.tpl");
+        CHECK(pat.paletteNames.size() == 1 && pat.paletteNames[0] == "pal.plt");
+        CHECK(pat.entries.size() == 1 && pat.entries[0].name == "mat0");
+        CHECK(pat.entries[0].tables.size() == 1 && pat.entries[0].tables[0].keys.size() == 1);
+        CHECK(pat.entries[0].tables[0].frameScale == 1.0f);
+        std::printf("ok: PAT0\n");
+    }
+
+    // ---------- SRT0 v5 ----------
+    {
+        std::vector<uint8_t> b(0x100, 0);
+        std::memcpy(&b[0], "SRT0", 4);
+        Put32(b, 4, 0x100);
+        Put32(b, 8, 5);
+        Put32(b, 0x10, 0x30); // dataOffset
+        Put16(b, 0x20, 10);   // frames
+        Put16(b, 0x22, 1);    // entries
+        Put32(b, 0x28, 1);    // loop (matrixMode@0x24 = 0)
+        groupHeader(b, 0x30, 1);
+        putPooled(b, 0x6C, "mat0");
+        Put32(b, 0x30 + 0x18 + 8, 0x70 - 0x30);
+        Put32(b, 0x30 + 0x18 + 12, 0x80 - 0x30);
+        Put32(b, 0x84, 5); // textureIndices bits 0,2
+        // texture0 @0x8C: code con scaleX/Y fissi, rot track, trans fissi
+        Put32(b, 0x8C, 0x361);
+        putF32(b, 0x90, 1.5f); putF32(b, 0x94, 2.5f);
+        Put32(b, 0x98, 0xB0 - 0x98);
+        putF32(b, 0x9C, 3.5f); putF32(b, 0xA0, 4.5f);
+        // track I12 @0xB0
+        Put16(b, 0xB0, 1); putF32(b, 0xB4, 1.0f); putF32(b, 0xB8, 2.0f); putF32(b, 0xBC, 0.25f); putF32(b, 0xC0, 0.0f);
+        // texture2 @0xC4: solo rotazione (noScale bit1, noTrans bit3)
+        Put32(b, 0xC4, 0xB);
+        Put32(b, 0xC8, 0xE0 - 0xC8);
+        Put16(b, 0xE0, 1); putF32(b, 0xE4, 1.0f); putF32(b, 0xE8, 0.0f); putF32(b, 0xEC, 1.0f); putF32(b, 0xF0, 0.0f);
+        Srt0File srt;
+        CHECK(srt.ParseAt(b.data(), b.size(), 0));
+        CHECK(srt.materials.size() == 1 && srt.materials[0].name == "mat0");
+        CHECK(srt.materials[0].textures.size() == 2);
+        const Srt0TextureAnim& tx0 = srt.materials[0].textures[0];
+        CHECK(tx0.channels[0].isFixed && tx0.channels[0].fixedValue == 1.5f);
+        CHECK(tx0.channels[1].isFixed && tx0.channels[1].fixedValue == 2.5f);
+        CHECK(!tx0.channels[2].isFixed && tx0.channels[2].track.keyValues.size() == 1 &&
+              tx0.channels[2].track.keyValues[0] == 0.25f && tx0.channels[2].track.keyFrames[0] == 2.0f);
+        CHECK(tx0.channels[3].fixedValue == 3.5f && tx0.channels[4].fixedValue == 4.5f);
+        const Srt0TextureAnim& tx1 = srt.materials[0].textures[1];
+        CHECK(!tx1.channels[0].present && tx1.channels[2].track.keyValues[0] == 1.0f);
+        std::printf("ok: SRT0\n");
+    }
+
+    // ---------- SHP0 v4 ----------
+    {
+        std::vector<uint8_t> b(0x140, 0);
+        std::memcpy(&b[0], "SHP0", 4);
+        Put32(b, 4, 0x140);
+        Put32(b, 8, 4);
+        Put32(b, 0x10, 0x40); // dataOffset
+        Put32(b, 0x14, 0x30); // stringListOffset
+        Put16(b, 0x24, 5);    // frames
+        Put16(b, 0x26, 1);    // entries
+        Put32(b, 0x30, 0x124); Put32(b, 0x34, 0x134); // string list -> pooled chars
+        putPooled(b, 0x120, "shape0");
+        putPooled(b, 0x130, "shape1");
+        groupHeader(b, 0x40, 1);
+        putPooled(b, 0x80, "obj0");
+        Put32(b, 0x40 + 0x18 + 8, 0x84 - 0x40);
+        Put32(b, 0x40 + 0x18 + 12, 0x90 - 0x40);
+        // entry @0x90
+        Put16(b, 0x90 + 0x0A, 2);          // numIndices
+        Put32(b, 0x90 + 0x0C, 1u << 1);    // fixedFlags: target1 fisso
+        Put32(b, 0x90 + 0x10, 0x1C);       // indicesOffset
+        Put32(b, 0xA4, 0x100 - 0xA4);      // entryOffset[0] -> keyframe block @0x100
+        putF32(b, 0xA8, 7.5f);             // entryOffset[1] fisso
+        Put16(b, 0xAC, 0); Put16(b, 0xAE, 1); // indices [0,1]
+        Put16(b, 0x100, 2); putF32(b, 0x104, 0.5f);
+        putF32(b, 0x108, 1.0f); putF32(b, 0x10C, 2.0f); putF32(b, 0x110, 3.0f);
+        putF32(b, 0x114, 4.0f); putF32(b, 0x118, 5.0f); putF32(b, 0x11C, 6.0f);
+        Shp0File shp;
+        CHECK(shp.ParseAt(b.data(), b.size(), 0));
+        CHECK(shp.entries.size() == 1 && shp.entries[0].name == "obj0");
+        CHECK(shp.entries[0].targets.size() == 2);
+        CHECK(shp.entries[0].targets[0].name == "shape0" && !shp.entries[0].targets[0].isFixed);
+        CHECK(shp.entries[0].targets[0].recip == 0.5f && shp.entries[0].targets[0].vertices.size() == 2);
+        CHECK(shp.entries[0].targets[0].vertices[1][2] == 6.0f);
+        CHECK(shp.entries[0].targets[1].isFixed && shp.entries[0].targets[1].fixedValue == 7.5f);
+        CHECK(shp.entries[0].targets[1].name == "shape1");
+        std::printf("ok: SHP0\n");
+    }
+
+    // ---------- VIS0 v4 ----------
+    {
+        std::vector<uint8_t> b(0x90, 0);
+        std::memcpy(&b[0], "VIS0", 4);
+        Put32(b, 4, 0x90);
+        Put32(b, 8, 4);
+        Put32(b, 0x10, 0x28); // dataOffset
+        Put16(b, 0x20, 4);    // frames
+        Put16(b, 0x22, 2);    // entries
+        Put32(b, 0x24, 1);    // loop
+        groupHeader(b, 0x28, 2);
+        putPooled(b, 0x68, "node0");
+        putPooled(b, 0x78, "node1");
+        Put32(b, 0x28 + 0x18 + 8, 0x6C - 0x28);
+        Put32(b, 0x28 + 0x18 + 12, 0x70 - 0x28);
+        Put32(b, 0x28 + 0x28 + 8, 0x7C - 0x28);
+        Put32(b, 0x28 + 0x28 + 12, 0x80 - 0x28);
+        Put32(b, 0x70 + 4, 3); // entry0: Enabled|Constant
+        Put32(b, 0x80 + 4, 0); // entry1: bitstream
+        b[0x88] = 0xB0;        // 10110 -> frameLimit 5: 1,0,1,1,0
+        Vis0File vis;
+        CHECK(vis.ParseAt(b.data(), b.size(), 0));
+        CHECK(vis.entries.size() == 2);
+        CHECK(vis.entries[0].name == "node0" && vis.entries[0].constant && vis.entries[0].constVisible);
+        CHECK(!vis.entries[1].constant && vis.entries[1].frames.size() == 5);
+        CHECK(vis.entries[1].frames[0] == 1 && vis.entries[1].frames[1] == 0 && vis.entries[1].frames[4] == 0);
+        std::printf("ok: VIS0\n");
+    }
+
+    // ---------- SCN0 v4 ----------
+    {
+        std::vector<uint8_t> b;
+        b.resize(0x44, 0);
+        const uint32_t masterOff = 0x44;
+        b.resize(masterOff + 8 + 16 + 5 * 16, 0);
+        uint32_t subOff[5];
+        uint32_t cur = (uint32_t)b.size();
+        for (int i = 0; i < 5; ++i) { subOff[i] = cur; cur += 40; }
+        b.resize(cur, 0);
+        auto putStrLocal = [&](const char* s) -> uint32_t {
+            uint32_t lenOff = (uint32_t)b.size();
+            b.resize(b.size() + 4, 0);
+            Put32(b, lenOff, (uint32_t)std::strlen(s));
+            uint32_t chars = (uint32_t)b.size();
+            b.insert(b.end(), s, s + std::strlen(s) + 1);
+            Align4(b);
+            return chars;
+        };
+        const char* folderNames[5] = {"LightSet(NW4R)", "AmbLights(NW4R)", "Lights(NW4R)", "Fogs(NW4R)", "Cameras(NW4R)"};
+        const char* resNames[5] = {"set0", "amb0", "light0", "fog0", "cam0"};
+        uint32_t folderStr[5], resStr[5], stubOff[5];
+        for (auto& s : folderStr) s = putStrLocal(folderNames[0]); // placeholder sostituito sotto
+        folderStr[0] = 0;
+        b.resize(0x44 + 8 + 16 + 5 * 16, 0); // ripristina layout gruppi (putStr ha spostato)
+        // Ricostruzione pulita: azzera e riscrivi tutto con layout fisso calcolato a priori.
+        b.assign(0x44, 0);
+        // master group @0x44 (104 byte), sottogruppi 5*40 a seguire, poi stringhe, poi stub.
+        // Calcolo offset: gruppi finiscono a 0x44+104+200 = 0x170; stringhe da li'.
+        uint32_t strCur = 0x44 + 104 + 200;
+        auto strAt = [&](int idx) -> uint32_t {
+            // ritorna charsAbs simulando putStrLocal sequenziale senza scrivere (per patch anticipata)
+            return strCur + idx * 4 + 0; // placeholder, non usato
+        };
+        (void)strAt; (void)folderStr; (void)resStr; (void)stubOff;
+        // Scrittura diretta con layout calcolato:
+        b.resize(strCur, 0);
+        auto appendStr = [&](const char* s) -> uint32_t {
+            uint32_t lenOff = (uint32_t)b.size();
+            b.resize(b.size() + 4, 0);
+            Put32(b, lenOff, (uint32_t)std::strlen(s));
+            uint32_t chars = (uint32_t)b.size();
+            b.insert(b.end(), s, s + std::strlen(s) + 1);
+            while (b.size() % 4) b.push_back(0);
+            return chars;
+        };
+        uint32_t fStr[5], rStr[5];
+        for (int i = 0; i < 5; ++i) fStr[i] = appendStr(folderNames[i]);
+        for (int i = 0; i < 5; ++i) rStr[i] = appendStr(resNames[i]);
+        uint32_t stub[5];
+        for (int i = 0; i < 5; ++i) { stub[i] = (uint32_t)b.size(); b.resize(b.size() + 0x20, 0); Put32(b, stub[i], 0x20); }
+        // header SCN0 v4
+        std::memcpy(&b[0], "SCN0", 4);
+        Put32(b, 4, (uint32_t)b.size());
+        Put32(b, 8, 4);
+        Put32(b, 0x10, masterOff);
+        Put32(b, 0x14, stub[0]); Put32(b, 0x18, stub[1]); Put32(b, 0x1C, stub[2]);
+        Put32(b, 0x20, stub[3]); Put32(b, 0x24, stub[4]);
+        Put16(b, 0x30, 30); // frameCount
+        Put16(b, 0x32, 1);  // specLightCount
+        Put16(b, 0x38, 1); Put16(b, 0x3A, 1); Put16(b, 0x3C, 1); Put16(b, 0x3E, 1); Put16(b, 0x40, 1);
+        // master group
+        Put32(b, masterOff, 104); Put32(b, masterOff + 4, 5); Put16(b, masterOff + 8, 0xFFFF);
+        for (int i = 0; i < 5; ++i) {
+            uint32_t e = masterOff + 0x18 + (uint32_t)i * 16;
+            Put32(b, e + 8, fStr[i] - masterOff);
+            Put32(b, e + 12, subOff[i] - masterOff);
+            uint32_t sg = subOff[i];
+            Put32(b, sg, 40); Put32(b, sg + 4, 1); Put16(b, sg + 8, 0xFFFF);
+            Put32(b, sg + 0x18 + 8, rStr[i] - sg);
+            Put32(b, sg + 0x18 + 12, stub[i] - sg);
+        }
+        Scn0File scn;
+        CHECK(scn.ParseAt(b.data(), b.size(), 0));
+        CHECK(scn.frameCount == 30 && scn.lightCount == 1 && scn.cameraCount == 1);
+        CHECK(scn.folders.size() == 5);
+        CHECK(scn.folders[2].name == "Lights(NW4R)" && scn.folders[2].resources.size() == 1 &&
+              scn.folders[2].resources[0].first == "light0");
+        CHECK(scn.folders[0].resources[0].first == "set0" && scn.folders[4].resources[0].first == "cam0");
+        std::printf("ok: SCN0\n");
+    }
+}
 } // namespace
 
 int main() {
@@ -511,6 +840,7 @@ int main() {
     TestU8();
     TestTplBrres();
     TestBrlyt();
+    TestAnimChunks();
     std::printf("ALL ASSET FORMAT TESTS PASSED\n");
     return 0;
 }

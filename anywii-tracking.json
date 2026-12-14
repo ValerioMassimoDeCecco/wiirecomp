@@ -439,9 +439,11 @@
         "include/tpl_parser.hpp (TplFile)",
         "include/brres_parser.hpp (BrresFile ROOT directory + chunk walk, Tex0File, Mdl0File with sections/bones/arrays/materials/objects, BrlytFile sections/panes/groups)",
         "include/u8_archive.hpp (U8Archive)",
-        "tests/test_asset_formats.cpp (synthetic BRRES with ROOT/Textures+3DModels folders, TEX0-in-MDAT, MDL0 v11 bones/positions/materials/objects, BRLYT pane tree)"
+        "tests/test_asset_formats.cpp (synthetic BRRES with ROOT/Textures+3DModels folders, TEX0-in-MDAT, MDL0 v11 bones/positions/materials/objects, BRLYT pane tree)",
+        "include/brres_parser.hpp (Chr0File with AnimTrackData track decoding, Clr0File, Pat0File, Srt0File, Shp0File, Vis0File, Scn0File)",
+        "tests/test_asset_formats.cpp (synthetic CHR0/CLR0/PAT0/SRT0/SHP0/VIS0/SCN0 chunks with decoded channel/track/target values)"
       ],
-      "notes": "Host-side parsers implemented: TPL, U8/ARC, BRRES container directory (real ROOT/index-group layout with folder/resource names), TEX0 v1/v2/v3 (formats, mipmaps, palette flag, pooled names), MDL0 (section-offset table by version, properties/extents, ResourceGroup sections with bones, vertex/normal/color/UV array headers, materials+layers, objects), and standalone BRLYT (lyt1/txl1/fnl1/mat1 names, pane tree with pas1/pae1 hierarchy and groups). Still missing: full BRLYT material bodies, animation chunks (CHR0/PAT0/SRT0/SHP0/VIS0/CLR0/SCN0) inner parsing, and BRRES authoring."
+      "notes": "Host-side parsers implemented: TPL, U8/ARC, BRRES container directory (real ROOT/index-group layout with folder/resource names), TEX0 v1/v2/v3, MDL0 (section-offset table by version, properties/extents, ResourceGroup sections with bones, vertex/normal/color/UV array headers, materials+layers, objects), BRLYT (sections and pane tree), and the NW4R animation chunks: CHR0 (code word, per-group formats, I4/I6/I12/L1/L2/L4 track decoding), CLR0 (11 colour targets, constant vs per-frame arrays), PAT0 (texture/palette string tables and pattern texture tables), SRT0 (texture indices, per-texture I12 SRT tracks), SHP0 (string list, per-target indices/fixed values/keyframe vertex blocks), VIS0 (constant/bitstream visibility), SCN0 (header counts and LightSet/AmbLights/Lights/Fogs/Cameras directory). Still missing: full BRLYT material bodies and authoring."
     },
     {
       "id": "05.034",

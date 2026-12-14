@@ -670,4 +670,725 @@ private:
     }
 };
 
+// =============================================================================
+// Chunk di animazione NW4R (CHR0/CLR0/PAT0/SRT0/SHP0/VIS0/SCN0).
+// Tutti condividono l'header comune BRRES (magic, size, version, bresOffset)
+// seguito da campi specifici della versione e da un ResourceGroup di entry
+// nominate. Le tracce CHR0/SRT0 usano i sei formati NW4R (I4/I6/I12/L1/L2/L4).
+// =============================================================================
+struct AnimGroupEntry {
+    std::string name;
+    uint32_t dataAbs = 0;
+};
+inline bool BrParseAnimGroup(const uint8_t* data, size_t size, uint32_t groupAbs, std::vector<AnimGroupEntry>& out) {
+    out.clear();
+    if ((uint64_t)groupAbs + 8 > size) return false;
+    uint32_t numEntries = BrBe32(data + groupAbs + 4);
+    if (numEntries > 4096) return false;
+    for (uint32_t i = 0; i < numEntries; ++i) {
+        uint32_t eoff = groupAbs + 0x18 + i * 16u;
+        if ((uint64_t)eoff + 16 > size) return false;
+        AnimGroupEntry e;
+        int32_t nameOff = (int32_t)BrBe32(data + eoff + 8);
+        int32_t dataOff = (int32_t)BrBe32(data + eoff + 12);
+        if (nameOff != 0) BrReadPooledString(data, size, (uint32_t)((int64_t)groupAbs + nameOff), e.name);
+        e.dataAbs = (uint32_t)((int64_t)groupAbs + dataOff);
+        out.push_back(e);
+    }
+    return true;
+}
+inline std::string BrReadNameField(const uint8_t* data, size_t size, uint32_t charsAbs) {
+    std::string s;
+    if (BrReadPooledString(data, size, charsAbs, s)) return s;
+    if (charsAbs < size) {
+        size_t maxLen = size - charsAbs;
+        size_t len = 0;
+        while (len < maxLen && data[charsAbs + len] != 0) ++len;
+        s.assign((const char*)data + charsAbs, len);
+    }
+    return s;
+}
+struct AnimTrackData {
+    int format = 0;
+    float frameScale = 0.0f, step = 0.0f, base = 0.0f;
+    std::vector<float> keyFrames;
+    std::vector<float> keyValues;
+};
+inline bool BrParseAnimTrack(const uint8_t* data, size_t size, uint32_t abs, int format,
+                             uint32_t frameLimit, bool shortI6, AnimTrackData& out) {
+    out = AnimTrackData{};
+    out.format = format;
+    auto need = [&](uint32_t n) { return (uint64_t)abs + n <= size; };
+    switch (format) {
+        case 1: { // I4
+            if (!need(16)) return false;
+            uint16_t numKeys = BrBe16(data + abs);
+            out.frameScale = BrBeFloat(data + abs + 4);
+            out.step = BrBeFloat(data + abs + 8);
+            out.base = BrBeFloat(data + abs + 12);
+            for (uint32_t i = 0; i < numKeys; ++i) {
+                uint32_t ko = abs + 16 + i * 4;
+                if (!need(ko - abs + 4)) return false;
+                uint32_t raw = BrBe32(data + ko);
+                out.keyFrames.push_back((float)(raw >> 24));
+                out.keyValues.push_back(out.base + (float)((raw >> 12) & 0xFFFu) * out.step);
+            }
+            return true;
+        }
+        case 2: { // I6
+            uint32_t hdr = shortI6 ? 8 : 16;
+            if (!need(hdr)) return false;
+            uint16_t numKeys = BrBe16(data + abs);
+            out.frameScale = BrBeFloat(data + abs + 4);
+            if (shortI6) { out.step = 1.0f / 256.0f; out.base = 0.0f; }
+            else {
+                out.step = BrBeFloat(data + abs + 8);
+                out.base = BrBeFloat(data + abs + 12);
+            }
+            for (uint32_t i = 0; i < numKeys; ++i) {
+                uint32_t ko = abs + hdr + i * 6;
+                if (!need(ko - abs + 6)) return false;
+                uint32_t frameIdx = (uint32_t)BrBe16(data + ko) >> 5;
+                uint32_t quant = BrBe16(data + ko + 2);
+                out.keyFrames.push_back((float)frameIdx);
+                out.keyValues.push_back(out.base + (float)quant * out.step);
+            }
+            return true;
+        }
+        case 3: { // I12
+            if (!need(8)) return false;
+            uint16_t numKeys = BrBe16(data + abs);
+            out.frameScale = BrBeFloat(data + abs + 4);
+            for (uint32_t i = 0; i < numKeys; ++i) {
+                uint32_t ko = abs + 8 + i * 12;
+                if (!need(ko - abs + 12)) return false;
+                out.keyFrames.push_back(BrBeFloat(data + ko));
+                out.keyValues.push_back(BrBeFloat(data + ko + 4));
+            }
+            return true;
+        }
+        case 4: { // L1
+            if (!need(8)) return false;
+            out.step = BrBeFloat(data + abs);
+            out.base = BrBeFloat(data + abs + 4);
+            for (uint32_t i = 0; i < frameLimit; ++i) {
+                if (!need(8 + i)) return false;
+                out.keyFrames.push_back((float)i);
+                out.keyValues.push_back(out.base + (float)data[abs + 8 + i] * out.step);
+            }
+            return true;
+        }
+        case 5: { // L2
+            if (!need(8)) return false;
+            out.step = BrBeFloat(data + abs);
+            out.base = BrBeFloat(data + abs + 4);
+            for (uint32_t i = 0; i < frameLimit; ++i) {
+                if (!need(8 + i * 2 + 2)) return false;
+                out.keyFrames.push_back((float)i);
+                out.keyValues.push_back(out.base + (float)BrBe16(data + abs + 8 + i * 2) * out.step);
+            }
+            return true;
+        }
+        case 6: { // L4
+            for (uint32_t i = 0; i < frameLimit; ++i) {
+                if (!need(i * 4 + 4)) return false;
+                out.keyFrames.push_back((float)i);
+                out.keyValues.push_back(BrBeFloat(data + abs + i * 4));
+            }
+            return true;
+        }
+        default:
+            return true; // formato None: nessuna traccia
+    }
+}
+
+struct AnimCommon {
+    uint32_t size = 0, version = 0;
+    int32_t bresOffset = 0;
+};
+inline bool BrParseAnimCommon(const uint8_t* data, size_t size, uint32_t off, const char* magic, AnimCommon& out) {
+    if (!data || (uint64_t)off + 16 > size) return false;
+    if (std::memcmp(data + off, magic, 4) != 0) return false;
+    out.size = BrBe32(data + off + 4);
+    out.version = BrBe32(data + off + 8);
+    out.bresOffset = (int32_t)BrBe32(data + off + 12);
+    return out.size >= 16 && (uint64_t)off + out.size <= size;
+}
+
+// ---------------- CHR0 ----------------
+struct Chr0Channel {
+    bool present = false, isFixed = false;
+    float fixedValue = 0.0f;
+    AnimTrackData track;
+};
+struct Chr0BoneAnim {
+    std::string name;
+    uint32_t code = 0;
+    bool groupExists[3]{};
+    bool groupIso[3]{};
+    int groupFormat[3]{};
+    Chr0Channel scale[3], rot[3], trans[3];
+};
+class Chr0File {
+public:
+    uint32_t version = 0, chunkSize = 0, numFrames = 0, loop = 0, scalingRule = 0;
+    std::string name;
+    std::vector<Chr0BoneAnim> bones;
+    std::string error;
+
+    bool ParseAt(const uint8_t* data, size_t size, uint32_t off) {
+        error.clear();
+        bones.clear();
+        AnimCommon cm;
+        if (!BrParseAnimCommon(data, size, off, "CHR0", cm)) { error = "header CHR0 non valido"; return false; }
+        version = cm.version;
+        chunkSize = cm.size;
+        uint32_t p = off + 0x10;
+        int32_t dataOff = (int32_t)BrBe32(data + p); p += 4;
+        if (version == 5) p += 4; // userDataOffset
+        int32_t stringOff = (int32_t)BrBe32(data + p); p += 4;
+        p += 4; // origPathOffset
+        numFrames = BrBe16(data + p); p += 2;
+        p += 2; // numEntries (gruppo autoritativo)
+        loop = BrBe32(data + p); p += 4;
+        scalingRule = BrBe32(data + p);
+        if (stringOff != 0) name = BrReadNameField(data, size, off + (uint32_t)stringOff);
+        if (dataOff == 0) return true;
+        std::vector<AnimGroupEntry> entries;
+        if (!BrParseAnimGroup(data, size, off + (uint32_t)dataOff, entries)) { error = "gruppo CHR0 non valido"; return false; }
+        const uint32_t frameLimit = numFrames + (loop ? 1u : 0u);
+        for (const AnimGroupEntry& ge : entries) {
+            Chr0BoneAnim bone;
+            bone.name = ge.name;
+            uint32_t eabs = ge.dataAbs;
+            if ((uint64_t)eabs + 8 > size) continue;
+            int32_t eNameOff = (int32_t)BrBe32(data + eabs);
+            if (bone.name.empty() && eNameOff != 0)
+                bone.name = BrReadNameField(data, size, eabs + (uint32_t)eNameOff);
+            bone.code = BrBe32(data + eabs + 4);
+            const uint32_t code = bone.code;
+            auto bit = [&](int b) { return (code >> b) & 1u; };
+            uint32_t cursor = eabs + 8;
+            for (int g = 0; g < 3; ++g) {
+                bone.groupExists[g] = bit(22 + g) != 0;
+                bone.groupIso[g] = bit(4 + g) != 0;
+                bone.groupFormat[g] = g == 0 ? (int)((code >> 25) & 3u)
+                                    : g == 1 ? (int)((code >> 27) & 7u)
+                                             : (int)((code >> 30) & 3u);
+                if (!bone.groupExists[g]) continue;
+                int axes = bone.groupIso[g] ? 1 : 3;
+                for (int ax = 0; ax < axes; ++ax) {
+                    Chr0Channel& ch = g == 0 ? bone.scale[ax] : g == 1 ? bone.rot[ax] : bone.trans[ax];
+                    ch.present = true;
+                    int fixedBit = 13 + g * 3 + (bone.groupIso[g] ? 2 : ax);
+                    ch.isFixed = bit(fixedBit) != 0;
+                    if ((uint64_t)cursor + 4 > size) { cursor += 4; continue; }
+                    uint32_t raw = BrBe32(data + cursor);
+                    if (ch.isFixed) {
+                        std::memcpy(&ch.fixedValue, &raw, 4);
+                    } else {
+                        bool shortI6 = (g == 1 && version < 4);
+                        BrParseAnimTrack(data, size, eabs + raw, bone.groupFormat[g], frameLimit, shortI6, ch.track);
+                    }
+                    cursor += 4;
+                }
+            }
+            bones.push_back(bone);
+        }
+        return true;
+    }
+};
+
+// ---------------- CLR0 ----------------
+struct Clr0Target {
+    bool exists = false, constant = false;
+    uint32_t mask = 0, color = 0;
+    std::vector<uint32_t> colors;
+};
+struct Clr0MaterialAnim {
+    std::string name;
+    uint32_t flags = 0;
+    Clr0Target targets[11];
+};
+class Clr0File {
+public:
+    uint32_t version = 0, chunkSize = 0, numFrames = 0, loop = 0;
+    std::string name;
+    std::vector<Clr0MaterialAnim> materials;
+    std::string error;
+
+    bool ParseAt(const uint8_t* data, size_t size, uint32_t off) {
+        error.clear();
+        materials.clear();
+        AnimCommon cm;
+        if (!BrParseAnimCommon(data, size, off, "CLR0", cm)) { error = "header CLR0 non valido"; return false; }
+        version = cm.version;
+        chunkSize = cm.size;
+        uint32_t p = off + 0x10;
+        int32_t dataOff = (int32_t)BrBe32(data + p); p += 4;
+        if (version >= 4) p += 4; // userDataOffset
+        int32_t stringOff = (int32_t)BrBe32(data + p); p += 4;
+        p += 4; // origPathOffset
+        numFrames = BrBe16(data + p); p += 2;
+        p += 2; // numEntries
+        loop = BrBe32(data + p);
+        if (stringOff != 0) name = BrReadNameField(data, size, off + (uint32_t)stringOff);
+        if (dataOff == 0) return true;
+        std::vector<AnimGroupEntry> entries;
+        if (!BrParseAnimGroup(data, size, off + (uint32_t)dataOff, entries)) { error = "gruppo CLR0 non valido"; return false; }
+        const uint32_t numColor = numFrames + 1;
+        for (const AnimGroupEntry& ge : entries) {
+            Clr0MaterialAnim mat;
+            mat.name = ge.name;
+            uint32_t eabs = ge.dataAbs;
+            if ((uint64_t)eabs + 8 > size) continue;
+            int32_t eNameOff = (int32_t)BrBe32(data + eabs);
+            if (mat.name.empty() && eNameOff != 0)
+                mat.name = BrReadNameField(data, size, eabs + (uint32_t)eNameOff);
+            mat.flags = BrBe32(data + eabs + 4);
+            uint32_t cursor = eabs + 8;
+            for (int t = 0; t < 11; ++t) {
+                Clr0Target& tg = mat.targets[t];
+                tg.exists = ((mat.flags >> (2 * t)) & 1u) != 0;
+                tg.constant = ((mat.flags >> (2 * t + 1)) & 1u) != 0;
+                if (!tg.exists) continue;
+                if ((uint64_t)cursor + 8 > size) break;
+                tg.mask = BrBe32(data + cursor);
+                uint32_t raw = BrBe32(data + cursor + 4);
+                if (tg.constant) {
+                    tg.color = raw;
+                } else {
+                    uint32_t arrAbs = cursor + 4 + raw;
+                    for (uint32_t i = 0; i < numColor; ++i) {
+                        uint32_t ao = arrAbs + i * 4;
+                        if ((uint64_t)ao + 4 > size) break;
+                        tg.colors.push_back(BrBe32(data + ao));
+                    }
+                }
+                cursor += 8;
+            }
+            materials.push_back(mat);
+        }
+        return true;
+    }
+};
+
+// ---------------- PAT0 ----------------
+struct Pat0Key {
+    float key = 0.0f;
+    uint16_t texIndex = 0, pltIndex = 0;
+};
+struct Pat0Table {
+    float frameScale = 0.0f;
+    std::vector<Pat0Key> keys;
+};
+struct Pat0EntryAnim {
+    std::string name;
+    uint32_t flags = 0;
+    std::vector<Pat0Table> tables;
+};
+class Pat0File {
+public:
+    uint32_t version = 0, chunkSize = 0, numFrames = 0, loop = 0;
+    uint16_t numEntries = 0, numTexPtr = 0, numPltPtr = 0;
+    std::string name;
+    std::vector<std::string> textureNames, paletteNames;
+    std::vector<Pat0EntryAnim> entries;
+    std::string error;
+
+    bool ParseAt(const uint8_t* data, size_t size, uint32_t off) {
+        error.clear();
+        entries.clear(); textureNames.clear(); paletteNames.clear();
+        AnimCommon cm;
+        if (!BrParseAnimCommon(data, size, off, "PAT0", cm)) { error = "header PAT0 non valido"; return false; }
+        version = cm.version;
+        chunkSize = cm.size;
+        uint32_t p = off + 0x10;
+        int32_t dataOff = (int32_t)BrBe32(data + p); p += 4;
+        int32_t texTableOff = (int32_t)BrBe32(data + p); p += 4;
+        int32_t pltTableOff = (int32_t)BrBe32(data + p); p += 4;
+        int32_t texPtrOff = (int32_t)BrBe32(data + p); p += 4;
+        int32_t pltPtrOff = (int32_t)BrBe32(data + p); p += 4;
+        if (version >= 4) p += 4; // userDataOffset
+        int32_t stringOff = (int32_t)BrBe32(data + p); p += 4;
+        p += 4; // origPathOffset
+        numFrames = BrBe16(data + p); p += 2;
+        numEntries = BrBe16(data + p); p += 2;
+        numTexPtr = BrBe16(data + p); p += 2;
+        numPltPtr = BrBe16(data + p); p += 2;
+        loop = BrBe32(data + p);
+        if (stringOff != 0) name = BrReadNameField(data, size, off + (uint32_t)stringOff);
+        textureNames = ReadStringTable(data, size, off, texTableOff, numTexPtr);
+        paletteNames = ReadStringTable(data, size, off, pltTableOff, numPltPtr);
+        (void)texPtrOff; (void)pltPtrOff;
+        if (dataOff == 0) return true;
+        std::vector<AnimGroupEntry> group;
+        if (!BrParseAnimGroup(data, size, off + (uint32_t)dataOff, group)) { error = "gruppo PAT0 non valido"; return false; }
+        for (const AnimGroupEntry& ge : group) {
+            Pat0EntryAnim ent;
+            ent.name = ge.name;
+            uint32_t eabs = ge.dataAbs;
+            if ((uint64_t)eabs + 8 > size) continue;
+            int32_t eNameOff = (int32_t)BrBe32(data + eabs);
+            if (ent.name.empty() && eNameOff != 0)
+                ent.name = BrReadNameField(data, size, eabs + (uint32_t)eNameOff);
+            ent.flags = BrBe32(data + eabs + 4);
+            for (uint32_t ti = 0; ti < numTexPtr; ++ti) {
+                uint32_t slotOff = eabs + 8 + ti * 4;
+                if ((uint64_t)slotOff + 4 > size) break;
+                int32_t toff = (int32_t)BrBe32(data + slotOff);
+                Pat0Table table;
+                uint32_t tabs = eabs + (uint32_t)toff;
+                if ((uint64_t)tabs + 8 <= size) {
+                    int16_t tcount = (int16_t)BrBe16(data + tabs);
+                    table.frameScale = BrBeFloat(data + tabs + 4);
+                    for (int32_t ki = 0; ki < tcount; ++ki) {
+                        uint32_t ko = tabs + 8 + (uint32_t)ki * 8;
+                        if ((uint64_t)ko + 8 > size) break;
+                        Pat0Key k;
+                        k.key = BrBeFloat(data + ko);
+                        k.texIndex = BrBe16(data + ko + 4);
+                        k.pltIndex = BrBe16(data + ko + 6);
+                        table.keys.push_back(k);
+                    }
+                }
+                ent.tables.push_back(table);
+            }
+            entries.push_back(ent);
+        }
+        return true;
+    }
+
+private:
+    static std::vector<std::string> ReadStringTable(const uint8_t* data, size_t size, uint32_t chunkOff,
+                                                    int32_t tableOff, uint32_t count) {
+        std::vector<std::string> out;
+        if (tableOff == 0) return out;
+        uint32_t base = chunkOff + (uint32_t)tableOff;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t eo = base + i * 4;
+            if ((uint64_t)eo + 4 > size) break;
+            int32_t so = (int32_t)BrBe32(data + eo);
+            out.push_back(BrReadNameField(data, size, chunkOff + (uint32_t)so));
+        }
+        return out;
+    }
+};
+
+// ---------------- SRT0 ----------------
+struct Srt0Channel {
+    bool present = false, isFixed = false;
+    float fixedValue = 0.0f;
+    AnimTrackData track;
+};
+struct Srt0TextureAnim {
+    uint32_t code = 0;
+    Srt0Channel channels[5]; // scaleX, scaleY, rotation, transX, transY
+};
+struct Srt0MaterialAnim {
+    std::string name;
+    uint32_t textureIndices = 0, indirectIndices = 0;
+    std::vector<Srt0TextureAnim> textures;
+};
+class Srt0File {
+public:
+    uint32_t version = 0, chunkSize = 0, numFrames = 0, loop = 0, matrixMode = 0;
+    std::string name;
+    std::vector<Srt0MaterialAnim> materials;
+    std::string error;
+
+    bool ParseAt(const uint8_t* data, size_t size, uint32_t off) {
+        error.clear();
+        materials.clear();
+        AnimCommon cm;
+        if (!BrParseAnimCommon(data, size, off, "SRT0", cm)) { error = "header SRT0 non valido"; return false; }
+        version = cm.version;
+        chunkSize = cm.size;
+        uint32_t p = off + 0x10;
+        int32_t dataOff = (int32_t)BrBe32(data + p); p += 4;
+        if (version >= 5) p += 4; // userDataOffset
+        int32_t stringOff = (int32_t)BrBe32(data + p); p += 4;
+        p += 4; // origPathOffset
+        numFrames = BrBe16(data + p); p += 2;
+        p += 2; // numEntries
+        matrixMode = BrBe32(data + p); p += 4;
+        loop = BrBe32(data + p);
+        if (stringOff != 0) name = BrReadNameField(data, size, off + (uint32_t)stringOff);
+        if (dataOff == 0) return true;
+        std::vector<AnimGroupEntry> entries;
+        if (!BrParseAnimGroup(data, size, off + (uint32_t)dataOff, entries)) { error = "gruppo SRT0 non valido"; return false; }
+        const uint32_t frameLimit = numFrames + (loop ? 1u : 0u);
+        for (const AnimGroupEntry& ge : entries) {
+            Srt0MaterialAnim mat;
+            mat.name = ge.name;
+            uint32_t eabs = ge.dataAbs;
+            if ((uint64_t)eabs + 12 > size) continue;
+            int32_t eNameOff = (int32_t)BrBe32(data + eabs);
+            if (mat.name.empty() && eNameOff != 0)
+                mat.name = BrReadNameField(data, size, eabs + (uint32_t)eNameOff);
+            mat.textureIndices = BrBe32(data + eabs + 4);
+            mat.indirectIndices = BrBe32(data + eabs + 8);
+            uint32_t cursor = eabs + 12;
+            auto parseTexture = [&]() {
+                Srt0TextureAnim tex;
+                if ((uint64_t)cursor + 4 > size) return tex;
+                uint32_t tabs = cursor;
+                tex.code = BrBe32(data + tabs);
+                const uint32_t code = tex.code;
+                auto bit = [&](int b) { return (code >> b) & 1u; };
+                bool hasScale = bit(1) == 0;
+                bool hasRot = bit(2) == 0;
+                bool hasTrans = bit(3) == 0;
+                bool iso = bit(4) != 0;
+                uint32_t slot = tabs + 4;
+                uint32_t end = slot;
+                auto readSlot = [&](Srt0Channel& ch, bool fixed) {
+                    ch.present = true;
+                    ch.isFixed = fixed;
+                    if ((uint64_t)slot + 4 > size) { slot += 4; return; }
+                    uint32_t raw = BrBe32(data + slot);
+                    if (fixed) {
+                        std::memcpy(&ch.fixedValue, &raw, 4);
+                    } else {
+                        BrParseAnimTrack(data, size, slot + raw, 3, frameLimit, false, ch.track);
+                        uint32_t tend = slot + raw + 8 + (uint32_t)ch.track.keyValues.size() * 12;
+                        if (tend > end) end = tend;
+                    }
+                    slot += 4;
+                };
+                if (hasScale) {
+                    if (iso) readSlot(tex.channels[0], bit(5) != 0);
+                    else {
+                        readSlot(tex.channels[0], bit(5) != 0);
+                        readSlot(tex.channels[1], bit(6) != 0);
+                    }
+                }
+                if (hasRot) readSlot(tex.channels[2], bit(7) != 0);
+                if (hasTrans) {
+                    readSlot(tex.channels[3], bit(8) != 0);
+                    readSlot(tex.channels[4], bit(9) != 0);
+                }
+                cursor = std::max(slot, end);
+                return tex;
+            };
+            for (int i = 0; i < 8; ++i)
+                if (mat.textureIndices & (1u << i)) mat.textures.push_back(parseTexture());
+            for (int i = 0; i < 3; ++i)
+                if (mat.indirectIndices & (1u << i)) mat.textures.push_back(parseTexture());
+            materials.push_back(mat);
+        }
+        return true;
+    }
+};
+
+// ---------------- SHP0 ----------------
+struct Shp0Target {
+    std::string name;
+    int16_t nameIndex = 0;
+    bool isFixed = false;
+    float fixedValue = 0.0f;
+    float recip = 0.0f;
+    std::vector<std::array<float, 3>> vertices;
+};
+struct Shp0EntryAnim {
+    std::string name;
+    uint32_t flags = 0, fixedFlags = 0;
+    std::vector<Shp0Target> targets;
+};
+class Shp0File {
+public:
+    uint32_t version = 0, chunkSize = 0, numFrames = 0, loop = 0;
+    std::string name;
+    std::vector<Shp0EntryAnim> entries;
+    std::string error;
+
+    bool ParseAt(const uint8_t* data, size_t size, uint32_t off) {
+        error.clear();
+        entries.clear();
+        AnimCommon cm;
+        if (!BrParseAnimCommon(data, size, off, "SHP0", cm)) { error = "header SHP0 non valido"; return false; }
+        version = cm.version;
+        chunkSize = cm.size;
+        uint32_t p = off + 0x10;
+        int32_t dataOff = (int32_t)BrBe32(data + p); p += 4;
+        int32_t stringListOff = (int32_t)BrBe32(data + p); p += 4;
+        if (version >= 4) p += 4; // userDataOffset
+        int32_t stringOff = (int32_t)BrBe32(data + p); p += 4;
+        p += 4; // origPathOffset
+        numFrames = BrBe16(data + p); p += 2;
+        p += 2; // numEntries
+        loop = BrBe32(data + p);
+        if (stringOff != 0) name = BrReadNameField(data, size, off + (uint32_t)stringOff);
+        auto stringAt = [&](int32_t idx) -> std::string {
+            if (idx < 0 || stringListOff == 0) return "";
+            uint32_t eo = off + (uint32_t)stringListOff + (uint32_t)idx * 4;
+            if ((uint64_t)eo + 4 > size) return "";
+            int32_t so = (int32_t)BrBe32(data + eo);
+            return BrReadNameField(data, size, off + (uint32_t)so);
+        };
+        if (dataOff == 0) return true;
+        std::vector<AnimGroupEntry> group;
+        if (!BrParseAnimGroup(data, size, off + (uint32_t)dataOff, group)) { error = "gruppo SHP0 non valido"; return false; }
+        for (const AnimGroupEntry& ge : group) {
+            Shp0EntryAnim ent;
+            ent.name = ge.name;
+            uint32_t eabs = ge.dataAbs;
+            if ((uint64_t)eabs + 0x14 > size) continue;
+            ent.flags = BrBe32(data + eabs);
+            int32_t eNameOff = (int32_t)BrBe32(data + eabs + 4);
+            if (ent.name.empty() && eNameOff != 0)
+                ent.name = BrReadNameField(data, size, eabs + (uint32_t)eNameOff);
+            int16_t numIndices = (int16_t)BrBe16(data + eabs + 0x0A);
+            ent.fixedFlags = BrBe32(data + eabs + 0x0C);
+            int32_t indicesOff = (int32_t)BrBe32(data + eabs + 0x10);
+            uint32_t indicesAbs = eabs + (uint32_t)indicesOff;
+            uint32_t offsetsAbs = indicesAbs - (uint32_t)numIndices * 4u;
+            for (int32_t i = 0; i < numIndices; ++i) {
+                Shp0Target t;
+                uint32_t slotAbs = offsetsAbs + (uint32_t)i * 4;
+                uint32_t idxAbs = indicesAbs + (uint32_t)i * 2;
+                t.nameIndex = ((uint64_t)idxAbs + 2 <= size) ? (int16_t)BrBe16(data + idxAbs) : (int16_t)-1;
+                t.name = stringAt(t.nameIndex);
+                t.isFixed = ((ent.fixedFlags >> i) & 1u) != 0;
+                if ((uint64_t)slotAbs + 4 > size) { ent.targets.push_back(t); continue; }
+                uint32_t raw = BrBe32(data + slotAbs);
+                if (t.isFixed) {
+                    std::memcpy(&t.fixedValue, &raw, 4);
+                } else {
+                    uint32_t blk = slotAbs + raw;
+                    if ((uint64_t)blk + 8 <= size) {
+                        int16_t nv = (int16_t)BrBe16(data + blk);
+                        t.recip = BrBeFloat(data + blk + 4);
+                        for (int32_t vi = 0; vi < nv; ++vi) {
+                            uint32_t vo = blk + 8 + (uint32_t)vi * 12;
+                            if ((uint64_t)vo + 12 > size) break;
+                            std::array<float, 3> v{BrBeFloat(data + vo), BrBeFloat(data + vo + 4), BrBeFloat(data + vo + 8)};
+                            t.vertices.push_back(v);
+                        }
+                    }
+                }
+                ent.targets.push_back(t);
+            }
+            entries.push_back(ent);
+        }
+        return true;
+    }
+};
+
+// ---------------- VIS0 ----------------
+struct Vis0EntryAnim {
+    std::string name;
+    uint32_t flags = 0;
+    bool constant = false, constVisible = false;
+    std::vector<uint8_t> frames; // 0/1 per-frame (solo se non costante)
+};
+class Vis0File {
+public:
+    uint32_t version = 0, chunkSize = 0, numFrames = 0, loop = 0;
+    std::string name;
+    std::vector<Vis0EntryAnim> entries;
+    std::string error;
+
+    bool ParseAt(const uint8_t* data, size_t size, uint32_t off) {
+        error.clear();
+        entries.clear();
+        AnimCommon cm;
+        if (!BrParseAnimCommon(data, size, off, "VIS0", cm)) { error = "header VIS0 non valido"; return false; }
+        version = cm.version;
+        chunkSize = cm.size;
+        uint32_t p = off + 0x10;
+        int32_t dataOff = (int32_t)BrBe32(data + p); p += 4;
+        if (version >= 4) p += 4; // userDataOffset
+        int32_t stringOff = (int32_t)BrBe32(data + p); p += 4;
+        p += 4; // origPathOffset
+        numFrames = BrBe16(data + p); p += 2;
+        p += 2; // numEntries
+        loop = BrBe32(data + p);
+        if (stringOff != 0) name = BrReadNameField(data, size, off + (uint32_t)stringOff);
+        if (dataOff == 0) return true;
+        std::vector<AnimGroupEntry> group;
+        if (!BrParseAnimGroup(data, size, off + (uint32_t)dataOff, group)) { error = "gruppo VIS0 non valido"; return false; }
+        const uint32_t frameLimit = numFrames + (loop ? 1u : 0u);
+        for (const AnimGroupEntry& ge : group) {
+            Vis0EntryAnim e;
+            e.name = ge.name;
+            uint32_t eabs = ge.dataAbs;
+            if ((uint64_t)eabs + 8 > size) continue;
+            int32_t eNameOff = (int32_t)BrBe32(data + eabs);
+            if (e.name.empty() && eNameOff != 0)
+                e.name = BrReadNameField(data, size, eabs + (uint32_t)eNameOff);
+            e.flags = BrBe32(data + eabs + 4);
+            e.constant = (e.flags & 2u) != 0;
+            e.constVisible = (e.flags & 1u) != 0;
+            if (!e.constant) {
+                for (uint32_t fi = 0; fi < frameLimit; ++fi) {
+                    uint32_t bo = eabs + 8 + fi / 8;
+                    if (bo >= size) break;
+                    e.frames.push_back((uint8_t)(((data[bo] >> (7 - (fi & 7))) & 1u) ? 1 : 0));
+                }
+            }
+            entries.push_back(e);
+        }
+        return true;
+    }
+};
+
+// ---------------- SCN0 ----------------
+struct Scn0Folder {
+    std::string name;
+    std::vector<std::pair<std::string, uint32_t>> resources; // nome, offset assoluto dati
+};
+class Scn0File {
+public:
+    uint32_t version = 0, chunkSize = 0;
+    uint32_t dataOffset = 0, lightSetOffset = 0, ambLightOffset = 0, lightOffset = 0, fogOffset = 0, cameraOffset = 0;
+    uint16_t frameCount = 0, specLightCount = 0;
+    int32_t loop = 0;
+    int16_t lightSetCount = 0, ambientCount = 0, lightCount = 0, fogCount = 0, cameraCount = 0;
+    std::string name;
+    std::vector<Scn0Folder> folders;
+    std::string error;
+
+    bool ParseAt(const uint8_t* data, size_t size, uint32_t off) {
+        error.clear();
+        folders.clear();
+        AnimCommon cm;
+        if (!BrParseAnimCommon(data, size, off, "SCN0", cm)) { error = "header SCN0 non valido"; return false; }
+        version = cm.version;
+        chunkSize = cm.size;
+        uint32_t p = off + 0x10;
+        dataOffset = BrBe32(data + p); p += 4;
+        lightSetOffset = BrBe32(data + p); p += 4;
+        ambLightOffset = BrBe32(data + p); p += 4;
+        lightOffset = BrBe32(data + p); p += 4;
+        fogOffset = BrBe32(data + p); p += 4;
+        cameraOffset = BrBe32(data + p); p += 4;
+        if (version >= 5) p += 4; // userDataOffset
+        int32_t stringOff = (int32_t)BrBe32(data + p); p += 4;
+        p += 4; // origPathOffset
+        frameCount = BrBe16(data + p); p += 2;
+        specLightCount = BrBe16(data + p); p += 2;
+        loop = (int32_t)BrBe32(data + p); p += 4;
+        lightSetCount = (int16_t)BrBe16(data + p); p += 2;
+        ambientCount = (int16_t)BrBe16(data + p); p += 2;
+        lightCount = (int16_t)BrBe16(data + p); p += 2;
+        fogCount = (int16_t)BrBe16(data + p); p += 2;
+        cameraCount = (int16_t)BrBe16(data + p); p += 2;
+        if (stringOff != 0) name = BrReadNameField(data, size, off + (uint32_t)stringOff);
+        if (dataOffset == 0) return true;
+        std::vector<AnimGroupEntry> folderEntries;
+        if (!BrParseAnimGroup(data, size, off + dataOffset, folderEntries)) { error = "gruppo SCN0 non valido"; return false; }
+        for (const AnimGroupEntry& fe : folderEntries) {
+            Scn0Folder folder;
+            folder.name = fe.name;
+            std::vector<AnimGroupEntry> res;
+            if (BrParseAnimGroup(data, size, fe.dataAbs, res)) {
+                for (const AnimGroupEntry& r : res) folder.resources.push_back({r.name, r.dataAbs});
+            }
+            folders.push_back(folder);
+        }
+        return true;
+    }
+};
+
 } // namespace WiiPort
