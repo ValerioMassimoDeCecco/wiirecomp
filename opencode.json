@@ -1,0 +1,33 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "title": {
+      "disabled": true
+    }
+  },
+  "compaction": {
+    "auto": true,
+    "keep": {
+      "tokens": 8000
+    }
+  },
+  "watcher": {
+    "ignore": [
+      "*.log",
+      "*.bmp",
+      "*.png",
+      "*.wbfs",
+      "*.dol",
+      "*.obj",
+      "*.exe",
+      "recompiled_game.cpp",
+      "test.cpp",
+      "test_out.cpp",
+      "test_recompiled.cpp",
+      "dummy.cpp",
+      "build/**",
+      "nand/**",
+      "__pycache__/**"
+    ]
+  }
+}
