@@ -407,9 +407,12 @@
         "include/wii_runtime.hpp (VI retrace every ~16.7 ms, TFBL/BFBL XFB address, VI width register)",
         "include/config_manager.hpp (aspectRatio default 16:9)",
         "include/ios_ipc.hpp (SYSCONF IPL.AR=16:9, IPL.PGS=480p, IPL.E60=60Hz)",
-        "include/wii_runtime.hpp (VI_DCR handler: viRefreshHz/viBeamLines/xfbHeight from FMT, VI_DTV_STATUS readback, retrace period 60750000/viRefreshHz)"
+        "include/wii_runtime.hpp (VI_DCR handler: viRefreshHz/viBeamLines/xfbHeight from FMT, VI_DTV_STATUS readback, retrace period 60750000/viRefreshHz)",
+        "include/wii_types.hpp (ComputeLetterbox)",
+        "include/native_renderer_d3d12.hpp (SetDisplayAspect/SetInterlaced, letterbox viewport+scissor, bob field blanking in XFB upload)",
+        "tests/test_system_ios.cpp (ComputeLetterbox fit cases, ViInterlaced from VI_DCR NIN bit)"
       ],
-      "notes": "VI_DCR format selection is honored: PAL (FMT=1) switches retrace to 50 Hz, beam to 625 lines and XFB height to 576; NTSC/MPAL stay at 60 Hz/480. Register storage/readback for timing, latch, filter and FB width registers already went through the MMIO store. Interlace/progressive presentation and true 4:3 letterboxing in the D3D12 presenter are still missing."
+      "notes": "VI_DCR format selection is honored (PAL 50 Hz/576, NTSC 60 Hz/480). The D3D12 presenter now letterboxes by display aspect (config aspectRatio) with a centered viewport/scissor, and interlaced VI modes (NIN=0) are presented bob-style: alternate lines are blanked per field parity in the XFB upload. True field addressing (separate TFBL/BFBL field buffers presented at field rate) is still missing."
     },
     {
       "id": "04.032",
@@ -484,9 +487,12 @@
       "status": "wip",
       "evidence": [
         "include/ios_ipc.hpp (DeviceSysconfFile builds SCv0 with IPL.AR/LNG/PGS/E60/SND and BT pairs; DeviceSettingFile)",
-        "docs/evidence/fifa15-run.log (/shared2/sys/SYSCONF and setting.txt reads)"
+        "docs/evidence/fifa15-run.log (/shared2/sys/SYSCONF and setting.txt reads)",
+        "include/mii_data.hpp (MakeDefaultMii, MiiCrc16, BuildRflDb, BuildWiimoteMiiBlocks)",
+        "include/ios_ipc.hpp (DeviceFileSystem::SeedMiiDatabase on RFL_DB.dat open; DeviceUsbBt miiBlocks served at EEPROM 0x0FCA and persisted to mii.bin)",
+        "tests/test_system_ios.cpp (default Mii fields, RFL_DB CRC/layout, FS seeding without overwrite, Wiimote memory RNCD read)"
       ],
-      "notes": "SYSCONF, language, aspect and region data are synthetic but valid. No Mii database or /shared2/menu support."
+      "notes": "SYSCONF and setting.txt synthetic data are valid. The Mii database is now seeded and served: /shared2/menu/FaceLib/RFL_DB.dat (0x1F1E0 bytes, RNOD/RNHD areas, CRC16) is created on first open via /dev/fs, games can read/write it through the NAND host-folder mapping, and the Wiimote-memory Mii blocks (two 752-byte RNCD blocks at 0xFCA) are served through BT HID memory reads/writes persisted in mii.bin. The Mii Channel title itself is not emulated."
     },
     {
       "id": "05.038",

@@ -18,6 +18,7 @@
 #include <mutex>
 #include "wii_types.hpp"
 #include "wbfs_reader.hpp"
+#include "mii_data.hpp"
 
 namespace WiiPort {
 
@@ -753,6 +754,30 @@ public:
     uint64_t speakerPacketsReceived = 0;
     std::function<void(const int16_t* samples, size_t count, uint32_t sampleRate)> onSpeakerSamples;
 
+    // Blocchi Mii nella memoria del Wiimote (0x0FCA, due blocchi da 752 byte),
+    // persistiti sul primo blocco nel file host "mii.bin" (come Dolphin).
+    std::array<uint8_t, WIIMOTE_MII_BLOCKS_SIZE> miiBlocks{};
+    DeviceUsbBt() { LoadMiiBlocks(); }
+    void LoadMiiBlocks() {
+        FILE* f = std::fopen("mii.bin", "rb");
+        if (f) {
+            size_t got = std::fread(miiBlocks.data(), 1, WIIMOTE_MII_BLOCK_SIZE, f);
+            std::fclose(f);
+            if (got == WIIMOTE_MII_BLOCK_SIZE) {
+                std::memcpy(miiBlocks.data() + WIIMOTE_MII_BLOCK_SIZE, miiBlocks.data(), WIIMOTE_MII_BLOCK_SIZE);
+                return;
+            }
+        }
+        miiBlocks = BuildWiimoteMiiBlocks(MakeDefaultMii());
+        PersistMiiBlocks();
+    }
+    void PersistMiiBlocks() {
+        FILE* f = std::fopen("mii.bin", "wb");
+        if (!f) return;
+        std::fwrite(miiBlocks.data(), 1, WIIMOTE_MII_BLOCK_SIZE, f);
+        std::fclose(f);
+    }
+
     uint32_t GetSpeakerSampleRate() const {
         return std::clamp<uint32_t>(12000000u / std::max<uint32_t>(spkRateDiv, 250u), 1000u, 48000u);
     }
@@ -1343,6 +1368,13 @@ public:
                         extCryptoReady = false;
                         extKeyMask = 0;
                     }
+                } else if (len >= 11 && !(data[10] & 0x04u) && waddr >= WIIMOTE_MII_MEM_ADDR &&
+                           waddr < WIIMOTE_MII_MEM_ADDR + (uint32_t)WIIMOTE_MII_BLOCKS_SIZE && wlen > 0) {
+                    // Scrittura memoria Wiimote (non-registro) nei blocchi Mii: persiste su mii.bin
+                    uint32_t off = waddr - WIIMOTE_MII_MEM_ADDR;
+                    for (uint32_t i = 0; i < wlen && off + i < WIIMOTE_MII_BLOCKS_SIZE && (15u + i) < len; ++i)
+                        miiBlocks[off + i] = data[15 + i];
+                    PersistMiiBlocks();
                 } else if (waddr >= 0xA40040u && waddr <= 0xA4004Fu) {
                     uint32_t baseOff = waddr - 0xA40040u;
                     for (uint32_t i = 0; i < wlen && baseOff + i < 16u && (15u + i) < len; ++i) {
@@ -1403,7 +1435,9 @@ public:
                         uint32_t a = curAddr + k;
                         uint8_t val = 0x00;
                         if (!isReg) {
-                            if (a >= 0x16 && a < 0x2A) {
+                            if (a >= WIIMOTE_MII_MEM_ADDR && a < WIIMOTE_MII_MEM_ADDR + (uint32_t)WIIMOTE_MII_BLOCKS_SIZE) {
+                                val = miiBlocks[a - WIIMOTE_MII_MEM_ADDR];
+                            } else if (a >= 0x16 && a < 0x2A) {
                                 static const uint8_t accCal[10] = {
                                     0x80, 0x80, 0x80, 0x00, 0x99, 0x99, 0x99, 0x00, 0x00, 0xA0
                                 };
@@ -1582,8 +1616,26 @@ public:
         return rel.empty() ? nandRoot : (nandRoot + "/" + rel);
     }
 
+    // Crea il database Mii NAND di default se assente o vuoto (non sovrascrive
+    // un database esistente valido).
+    bool SeedMiiDatabase() {
+        std::string hp = MapNandPath("/shared2/menu/FaceLib/RFL_DB.dat");
+        std::error_code ec;
+        if (std::filesystem::exists(hp, ec) && std::filesystem::file_size(hp, ec) == RFL_DB_SIZE && !ec)
+            return true;
+        std::filesystem::path p(hp);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+        FILE* f = std::fopen(hp.c_str(), "wb");
+        if (!f) return false;
+        auto db = BuildRflDb({MakeDefaultMii()});
+        std::fwrite(db.data(), 1, db.size(), f);
+        std::fclose(f);
+        return true;
+    }
+
     int32_t Open(const std::string& path, uint32_t) override {
         if (path == "/dev/fs") return 2;
+        if (path == "/shared2/menu/FaceLib/RFL_DB.dat") SeedMiiDatabase();
         std::string hp = MapNandPath(path);
         std::error_code ec;
         if (!std::filesystem::exists(hp, ec) || std::filesystem::is_directory(hp, ec)) {

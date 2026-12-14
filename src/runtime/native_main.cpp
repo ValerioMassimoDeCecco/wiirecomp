@@ -500,6 +500,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         const ULONGLONG nowTick = GetTickCount64();
         const bool xfbChanged = (curXfbSeq != s_LastRenderedXfbSeq);
         if (g_Renderer.device && (xfbChanged || (nowTick - s_LastPresentMs) >= 16ULL)) {
+            g_Renderer.SetDisplayAspect(g_Config.aspectRatio);
+            g_Renderer.SetInterlaced(g_Memory.ViInterlaced());
             uint64_t ur0 = ProfUs();
             g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer, g_Memory.GetXfbHost(), g_Memory.xfbWidth, g_Memory.xfbHeight, curXfbSeq);
             g_Prof.usUiRender += ProfUs() - ur0;

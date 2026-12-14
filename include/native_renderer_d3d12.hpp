@@ -63,6 +63,13 @@ public:
     HWND hwnd = nullptr;
     uint32_t width = 1280;
     uint32_t height = 720;
+    float displayAspect = 4.0f / 3.0f;
+    bool interlaced = false;
+    uint32_t fieldParity = 0;
+    void SetDisplayAspect(float a) {
+        if (a >= 1.0f && a <= 2.5f) displayAspect = a;
+    }
+    void SetInterlaced(bool v) { interlaced = v; }
 
     IDXGIFactory4* factory = nullptr;
     ID3D12Device* device = nullptr;
@@ -370,6 +377,12 @@ public:
                     };
                     for (uint32_t y = 0; y < fbHeight; ++y) {
                         uint32_t* pDst = pDstBase + y * dstStrideWords;
+                        if (interlaced && ((y & 1u) != fieldParity)) {
+                            // Bob: riga appartenente all'altro campo (presentazione interlacciata)
+                            for (uint32_t x = 0; x < fbWidth; ++x) pDst[x] = 0xFF000000u;
+                            pSrc += (size_t)fbWidth * 2;
+                            continue;
+                        }
                         for (uint32_t x = 0; x + 1 < fbWidth; x += 2) {
                             uint32_t y0 = pSrc[0];
                             uint32_t u  = pSrc[1];
@@ -465,14 +478,18 @@ public:
             float uvConsts[4] = { (float)fbWidth / (float)MAX_XFB_TEX_W, (float)fbHeight / (float)MAX_XFB_TEX_H, 0.0f, 0.0f };
             commandList->SetGraphicsRoot32BitConstants(1, 4, uvConsts, 0);
 
-            D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f };
-            D3D12_RECT sr = { 0, 0, (LONG)width, (LONG)height };
+            float lbX = 0, lbY = 0, lbW = (float)width, lbH = (float)height;
+            ComputeLetterbox(width, height, displayAspect, lbX, lbY, lbW, lbH);
+            D3D12_VIEWPORT vp = { lbX, lbY, lbW, lbH, 0.0f, 1.0f };
+            D3D12_RECT sr = { (LONG)lbX, (LONG)lbY, (LONG)(lbX + lbW), (LONG)(lbY + lbH) };
             commandList->RSSetViewports(1, &vp);
             commandList->RSSetScissorRects(1, &sr);
 
             commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             commandList->DrawInstanced(3, 1, 0, 0);
         }
+
+        if (interlaced) fieldParity ^= 1u;
 
         // Transizione di ritorno a Present
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;

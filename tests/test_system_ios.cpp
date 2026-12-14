@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -466,6 +467,90 @@ void TestNcd() {
     std::printf("ok: NCD\n");
 }
 
+void TestMii() {
+    auto def = MakeDefaultMii();
+    CHECK(!IsEmptyMiiSlot(def.data()));
+    CHECK(def[0x16] == 64 && def[0x17] == 64);
+    CHECK(def[0x02] == 0 && def[0x03] == 'W');
+
+    auto db = BuildRflDb({def});
+    CHECK(db.size() == RFL_DB_SIZE);
+    CHECK(std::memcmp(db.data(), "RNOD", 4) == 0);
+    CHECK(std::memcmp(db.data() + 6, def.data(), MII_RECORD_SIZE) == 0);
+    CHECK(std::memcmp(db.data() + 0x1D00, "RNHD", 4) == 0);
+    uint16_t crcStored = (uint16_t)(((uint16_t)db[RFL_DB_CRC_OFFSET] << 8) | db[RFL_DB_CRC_OFFSET + 1]);
+    CHECK(MiiCrc16(db.data(), RFL_DB_CRC_OFFSET) == crcStored);
+
+    auto blocks = BuildWiimoteMiiBlocks(def);
+    CHECK(std::memcmp(blocks.data(), "RNCD", 4) == 0);
+    CHECK(std::memcmp(blocks.data() + 6, def.data(), MII_RECORD_SIZE) == 0);
+    CHECK(((blocks[750] << 8) | blocks[751]) == MiiCrc16(blocks.data(), 750));
+    CHECK(std::memcmp(blocks.data(), blocks.data() + 752, 752) == 0);
+
+    // Seeding NAND via DeviceFileSystem in una radice temporanea
+    DeviceFileSystem fs;
+    fs.nandRoot = "test_nand_mii";
+    std::error_code ec;
+    std::filesystem::remove_all("test_nand_mii", ec);
+    CHECK(fs.SeedMiiDatabase());
+    std::string hp = fs.MapNandPath("/shared2/menu/FaceLib/RFL_DB.dat");
+    CHECK(std::filesystem::file_size(hp, ec) == RFL_DB_SIZE && !ec);
+    std::vector<uint8_t> before;
+    {
+        FILE* f = std::fopen(hp.c_str(), "rb");
+        CHECK(f != nullptr);
+        before.resize(RFL_DB_SIZE);
+        CHECK(std::fread(before.data(), 1, before.size(), f) == RFL_DB_SIZE);
+        std::fclose(f);
+    }
+    CHECK(before == db);
+    CHECK(fs.SeedMiiDatabase()); // seconda volta: nessuna sovrascrittura
+    {
+        FILE* f = std::fopen(hp.c_str(), "rb");
+        std::vector<uint8_t> after(RFL_DB_SIZE);
+        CHECK(f && std::fread(after.data(), 1, after.size(), f) == RFL_DB_SIZE);
+        std::fclose(f);
+        CHECK(after == before);
+    }
+    CHECK(fs.Open("/shared2/menu/FaceLib/RFL_DB.dat", 0) == 2);
+    fs.BindHandle(77, "/shared2/menu/FaceLib/RFL_DB.dat");
+    uint8_t hdr[4]{};
+    CHECK(fs.Read(77, hdr, 4) == 4 && std::memcmp(hdr, "RNOD", 4) == 0);
+    std::filesystem::remove_all("test_nand_mii", ec);
+
+    // Lettura Mii dalla memoria Wiimote (HID read non-registro a 0x0FCA)
+    DeviceUsbBt bt;
+    bt.aclConnected = true;
+    bt.intrDcid = 0x0041;
+    bt.intrOpen = true;
+    WiiBtPadInput pad{};
+    auto rd = MakeAclHidOut(0x0041, 0xA2, 0x17, {0x00, 0x00, 0x0F, 0xCA, 0x00, 0x04});
+    bt.aclInQueue.clear();
+    bt.HandleAclOut(rd.data(), (uint32_t)rd.size(), pad);
+    CHECK(!bt.aclInQueue.empty());
+    const auto& pkt = bt.aclInQueue.back();
+    CHECK(pkt.size() >= 19u && pkt[15] == 'R' && pkt[16] == 'N' && pkt[17] == 'C' && pkt[18] == 'D');
+    std::printf("ok: Mii DB + memoria Wiimote\n");
+}
+
+void TestViLetterbox() {
+    float x, y, w, h;
+    CHECK(ComputeLetterbox(1920, 1080, 16.0f / 9.0f, x, y, w, h) &&
+          std::fabs(w - 1920) < 0.01f && std::fabs(h - 1080) < 0.01f && std::fabs(x) < 0.01f && std::fabs(y) < 0.01f);
+    CHECK(ComputeLetterbox(1920, 1080, 4.0f / 3.0f, x, y, w, h) &&
+          std::fabs(w - 1440) < 0.01f && std::fabs(x - 240) < 0.01f && std::fabs(h - 1080) < 0.01f);
+    CHECK(ComputeLetterbox(800, 600, 4.0f / 3.0f, x, y, w, h) && std::fabs(w - 800) < 0.01f && std::fabs(h - 600) < 0.01f);
+    CHECK(ComputeLetterbox(720, 1280, 4.0f / 3.0f, x, y, w, h) && w == 720 &&
+          std::fabs(h - 540.0f) < 0.01f && std::fabs(y - 370.0f) < 0.01f);
+
+    auto& rt = g_Memory;
+    rt.HandleMMIO_Write(0xCC002002, 0x0100, 2); // PAL, NIN=0 -> interlacciato
+    CHECK(rt.ViInterlaced());
+    rt.HandleMMIO_Write(0xCC002002, 0x0104, 2); // NIN=1 -> progressivo
+    CHECK(!rt.ViInterlaced());
+    std::printf("ok: VI letterbox/interlace\n");
+}
+
 int main() {
     TestMotionPlus();
     TestSdio();
@@ -475,6 +560,8 @@ int main() {
     TestUsbOh0();
     TestUsbHidVen();
     TestNcd();
+    TestMii();
+    TestViLetterbox();
     std::printf("ALL SYSTEM-IOS TESTS PASSED\n");
     return 0;
 }

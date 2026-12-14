@@ -227,4 +227,22 @@ inline uint64_t ProfUs() {
     return (uint64_t)((double)c.QuadPart * 1000000.0 / (double)f.QuadPart);
 }
 
+// Rettangolo letterbox per presentare un contenuto con aspect `srcAspect`
+// dentro una finestra winW×winH preservando le proporzioni (barre nere dai
+// lati in cui il rettangolo non copre l'intera finestra).
+inline bool ComputeLetterbox(uint32_t winW, uint32_t winH, float srcAspect,
+                             float& outX, float& outY, float& outW, float& outH) {
+    if (winW == 0 || winH == 0 || !(srcAspect > 0.0f)) return false;
+    const float winAspect = (float)winW / (float)winH;
+    float w = (float)winW;
+    float h = (float)winH;
+    if (winAspect > srcAspect) w = h * srcAspect;
+    else h = w / srcAspect;
+    outW = w;
+    outH = h;
+    outX = ((float)winW - w) * 0.5f;
+    outY = ((float)winH - h) * 0.5f;
+    return true;
+}
+
 } // namespace WiiPort

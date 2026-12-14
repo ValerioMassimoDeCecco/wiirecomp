@@ -306,8 +306,9 @@ scelta: sarà indicata in un file `LICENSE`.
   program exception non vengono sollevate; `dcbf`/`dcbst`/`dcbt` sono NOP e la locked cache
   manca (01.007, 01.008 `wip`). Le flag di eccezione FPSCR non sono modellate.
 * **VI parziale:** il formato TV (VI_DCR) seleziona refresh (PAL 50 Hz / NTSC 60 Hz),
-  linee del fascio e altezza XFB (576/480), ma presentazione interlace/progressive e
-  letterbox 4:3 nel presenter D3D12 mancano ancora (04.031 `wip`).
+  linee del fascio e altezza XFB (576/480); il presenter D3D12 applica il letterbox
+  all'aspect di configurazione e presenta le modalità interlacciate in bob (linee
+  alternate per campo). L'indirizzamento vero dei campi TFBL/BFBL manca (04.031 `wip`).
 * **Rete e SD con limiti:** i socket SO, l'avvio KD e la configurazione NCD
   (`/dev/net/ncd/manage`, persistita in `nand/shared2/sys/net/02/config.dat`) passano a
   Winsock host e `/dev/sdio` usa un'immagine `sd.img` locale; mancano posta e download

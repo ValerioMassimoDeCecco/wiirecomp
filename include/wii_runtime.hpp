@@ -130,6 +130,9 @@ public:
     uint16_t viDisplayControl = 0;
     uint32_t viRefreshHz = 60;
     uint32_t viBeamLines = 525;
+    bool viConfigured = false;
+    // Interlacciato solo se VI_DCR e' stato scritto e NIN (bit2) e' 0
+    bool ViInterlaced() const { return viConfigured && (viDisplayControl & 0x0004u) == 0; }
     uint32_t aiSampleCnt = 0;
     uint32_t aiItTarget = 0;
     SiPadInput siPadInput[4]{};
@@ -284,6 +287,7 @@ public:
         viDisplayControl = 0;
         viRefreshHz = 60;
         viBeamLines = 525;
+        viConfigured = false;
         axLastMainVolume = 0x8000;
         axLastAuxVolumes[0] = axLastAuxVolumes[1] = axLastAuxVolumes[2] = 0x8000;
         axCompressorPos = 0;
@@ -1966,6 +1970,7 @@ public:
         // 2a. VI Display Control (0xCC002002): FMT -> refresh/altezza XFB, NIN -> interlace
         if (addr == 0xCC002002) {
             viDisplayControl = (uint16_t)val;
+            viConfigured = true;
             mmioStore[0x2002 >> 1] = viDisplayControl;
             const uint32_t fmt = (viDisplayControl >> 8) & 0x3u;
             viRefreshHz = (fmt == 1u) ? 50u : 60u;
