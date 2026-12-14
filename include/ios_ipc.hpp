@@ -10,6 +10,8 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <atomic>
@@ -1605,6 +1607,28 @@ class DeviceFileSystem : public IOSDevice {
     };
     std::unordered_map<int32_t, OpenFile> files;
     int32_t lastOpenedHandle = 0;
+
+    struct FsAttr {
+        uint32_t uid = 0;
+        uint16_t gid = 0;
+        uint8_t modes[3] = {3, 3, 3};
+        uint8_t attr = 0;
+    };
+    std::unordered_map<std::string, FsAttr> attrByPath;
+
+    static FsAttr ParseAttrBlock(const uint8_t* ptr) {
+        FsAttr a;
+        if (!ptr) return a;
+        uint32_t rawUid;
+        std::memcpy(&rawUid, ptr, 4);
+        a.uid = WII_BYTESWAP32(rawUid);
+        a.gid = (uint16_t)(((uint16_t)ptr[4] << 8) | ptr[5]);
+        a.modes[0] = ptr[70];
+        a.modes[1] = ptr[71];
+        a.modes[2] = ptr[72];
+        a.attr = ptr[73];
+        return a;
+    }
 public:
     std::string nandRoot = "nand";
 
@@ -1724,22 +1748,33 @@ public:
             std::string hp = MapNandPath(path);
             if (std::filesystem::exists(hp, ec)) return -105; // ISFS_EEXIST
             std::filesystem::create_directories(hp, ec);
+            if (!ec) attrByPath[path] = ParseAttrBlock(in);
             return ec ? -102 : 0;
         }
         if (cmd == 5 && in && inLen >= 76) { // ISFS_IOCTL_SETATTR (FSAttrBlock: path @ +6)
             std::string path = ReadCStr(in + 6, 64);
             if (path.empty()) return -101;
-            return std::filesystem::exists(MapNandPath(path), ec) ? 0 : -106;
+            if (!std::filesystem::exists(MapNandPath(path), ec)) return -106;
+            attrByPath[path] = ParseAttrBlock(in);
+            return 0;
         }
         if (cmd == 6 && in && inLen >= 64 && out && outLen >= 76) { // ISFS_IOCTL_GETATTR
             std::string path = ReadCStr(in, 64);
             if (path.empty()) return -101;
             std::string hp = MapNandPath(path);
             if (!std::filesystem::exists(hp, ec)) return -106;
-            out[70] = 3; // ownerPerm (RW)
-            out[71] = 3; // groupPerm (RW)
-            out[72] = 3; // otherPerm (RW)
-            out[73] = 0; // attr
+            FsAttr fa;
+            auto ait = attrByPath.find(path);
+            if (ait != attrByPath.end()) fa = ait->second;
+            uint32_t uidBe = WII_BYTESWAP32(fa.uid);
+            std::memcpy(out, &uidBe, 4);
+            out[4] = (uint8_t)(fa.gid >> 8);
+            out[5] = (uint8_t)fa.gid;
+            std::memcpy(out + 6, path.data(), std::min<size_t>(path.size(), 63));
+            out[70] = fa.modes[0]; // ownerPerm
+            out[71] = fa.modes[1]; // groupPerm
+            out[72] = fa.modes[2]; // otherPerm
+            out[73] = fa.attr;     // attr
             return 0;
         }
         if (cmd == 7 && in && inLen >= 64) { // ISFS_IOCTL_DELETE
@@ -1767,6 +1802,7 @@ public:
             if (path.empty()) return -101;
             std::string hp = MapNandPath(path);
             if (std::filesystem::exists(hp, ec)) return -105; // ISFS_EEXIST
+            attrByPath[path] = ParseAttrBlock(in);
             std::filesystem::create_directories(std::filesystem::path(hp).parent_path(), ec);
             std::ofstream f(hp, std::ios::binary);
             return f.is_open() ? 0 : -102;
@@ -1782,7 +1818,15 @@ public:
             o[1] = WII_BYTESWAP32(it->second.offset);
             return 0;
         }
-        return 0;
+        if (cmd == 10 && in && inLen >= 76) { // ISFS_IOCTL_SETFILEVERCTRL (stub riuscito, come Dolphin)
+            std::string path = ReadCStr(in + 6, 64);
+            if (path.empty()) return -101;
+            return 0;
+        }
+        if (cmd == 13) { // ISFS_IOCTL_SHUTDOWN
+            return 0;
+        }
+        return -101; // ISFS_EINVAL
     }
 
     int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
@@ -1809,25 +1853,33 @@ public:
             if (!std::filesystem::exists(hp, ec) || !std::filesystem::is_directory(hp, ec)) return -106;
             std::vector<std::string> names;
             for (const auto& entry : std::filesystem::directory_iterator(hp, ec)) {
-                names.push_back(entry.path().filename().string());
+                std::string nm = entry.path().filename().string();
+                if (nm.size() > 12) nm.resize(12); // ISFS: nomi limitati a 12 caratteri
+                names.push_back(nm);
             }
-            if (inCount >= 2 && outCount >= 2 && ptrs[1] && lens[1] >= 4 && ptrs[inCount] && ptrs[inCount + 1] && lens[inCount + 1] >= 4) {
+            std::sort(names.begin(), names.end());
+            if (inCount >= 2 && outCount >= 2 && ptrs.size() > inCount + 1 && ptrs[1] && lens.size() > 1 && lens[1] >= 4 &&
+                ptrs[inCount] && ptrs[inCount + 1] && lens[inCount + 1] >= 4) {
+                // Layout (2 in, 2 out): maxCount in in[1], lista in out[0] (13*max byte), conteggio in out[1]
                 uint32_t maxCnt = WII_BYTESWAP32(*reinterpret_cast<const uint32_t*>(ptrs[1]));
-                uint32_t off = 0, written = 0;
+                if (lens[inCount] < 13u * maxCnt) return -101;
                 uint8_t* dst = ptrs[inCount];
-                uint32_t dstLen = lens[inCount];
+                uint32_t off = 0, written = 0;
                 for (const auto& nm : names) {
                     if (written >= maxCnt) break;
                     uint32_t slen = (uint32_t)nm.size();
-                    if (off + slen + 1 > dstLen) break;
+                    std::memset(dst + off, 0, 13);
                     std::memcpy(dst + off, nm.data(), slen);
                     dst[off + slen] = '\0';
                     off += slen + 1;
                     ++written;
                 }
                 *reinterpret_cast<uint32_t*>(ptrs[inCount + 1]) = WII_BYTESWAP32(written);
-            } else if (outCount >= 1 && ptrs[inCount] && lens[inCount] >= 4) {
+            } else if (outCount >= 1 && ptrs.size() > inCount && ptrs[inCount] && lens[inCount] >= 4) {
+                // Layout count-only (1 in, 1 out): IOS scrive il numero totale di voci
                 *reinterpret_cast<uint32_t*>(ptrs[inCount]) = WII_BYTESWAP32((uint32_t)names.size());
+            } else {
+                return -101;
             }
             return 0;
         }
@@ -1857,58 +1909,458 @@ public:
             }
             return 0;
         }
-        return 0;
+        if (cmd == 10 || cmd == 13) return 0; // SETFILEVERCTRL / SHUTDOWN anche in forma V
+        return -101; // ISFS_EINVAL
     }
 };
 
-/// Driver /dev/es per TitleID, Ticket Views e GetDataDir dei giochi Wii retail.
+/// Driver /dev/es: TitleID, viste ticket/TMD (dal disco di gioco o dalla NAND),
+/// elenco titoli/contenuti installati, GetDataDir e ioctl di nicchia
+/// (GETDEVICEID, GETBOOT2VERSION, GETCONSUMPTION, DIGet*, ticket-from-view).
+/// Le viste sono costruite dai blob grezzi (ticket 0x2A4 / TMD) con gli offset
+/// reali dei formati firmati; il disco fornisce ticket/TMD della partizione DATA.
 class DeviceES : public IOSDevice {
+    static constexpr int32_t ES_EINVAL = -1017;
+    static constexpr int32_t FS_ENOENT = -106;
+    static constexpr uint32_t TICKET_SIZE = 0x2A4;
+    static constexpr uint32_t TICKET_VIEW_SIZE = 0xD8;
+    static constexpr uint32_t TMD_HEADER_SIZE = 0x1E4;
+    static constexpr uint32_t TMD_MAX_SIZE = 0x49E4;
+
+    static uint16_t Rd16(const uint8_t* p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+    static uint32_t Rd32(const uint8_t* p) {
+        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    }
+    static uint64_t Rd64(const uint8_t* p) { return ((uint64_t)Rd32(p) << 32) | (uint64_t)Rd32(p + 4); }
+    static void Wr32(uint8_t* p, uint32_t v) {
+        p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+    }
+    static void Wr64(uint8_t* p, uint64_t v) { Wr32(p, (uint32_t)(v >> 32)); Wr32(p + 4, (uint32_t)v); }
+
+    uint64_t DiscTitleId() const {
+        uint64_t lo = 0x53515658u; // "SQVX" default
+        if (disc && disc->isOpen && disc->gameId.size() >= 4) {
+            lo = ((uint64_t)(uint8_t)disc->gameId[0] << 24) | ((uint64_t)(uint8_t)disc->gameId[1] << 16) |
+                 ((uint64_t)(uint8_t)disc->gameId[2] << 8) | (uint64_t)(uint8_t)disc->gameId[3];
+        }
+        return (0x00010000ULL << 32) | lo;
+    }
+
+    std::string TitleDirRel(uint64_t tid) const {
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "/title/%08x/%08x", (uint32_t)(tid >> 32), (uint32_t)tid);
+        return buf;
+    }
+
+    bool ReadDiscTicket(std::vector<uint8_t>& out) const {
+        if (discTicket.size() >= TICKET_SIZE) {
+            out.assign(discTicket.begin(), discTicket.begin() + TICKET_SIZE);
+            return true;
+        }
+        if (disc && disc->isOpen && disc->isWiiDisc) {
+            out.resize(TICKET_SIZE);
+            return disc->ReadDisc(disc->dataPartOffset, out.data(), TICKET_SIZE);
+        }
+        return false;
+    }
+
+    bool ReadDiscTmd(std::vector<uint8_t>& out) const {
+        if (!discTmd.empty()) {
+            if (discTmd.size() < TMD_HEADER_SIZE) return false;
+            out = discTmd;
+            return true;
+        }
+        if (disc && disc->isOpen && disc->isWiiDisc) {
+            std::vector<uint8_t> hdr(TMD_HEADER_SIZE);
+            if (!disc->ReadDisc(disc->dataPartOffset + 0x2C0, hdr.data(), TMD_HEADER_SIZE)) return false;
+            uint32_t num = Rd16(hdr.data() + 0x1DE);
+            uint32_t total = TMD_HEADER_SIZE + 36u * num;
+            if (total > TMD_MAX_SIZE) return false;
+            out.resize(total);
+            return disc->ReadDisc(disc->dataPartOffset + 0x2C0, out.data(), total);
+        }
+        return false;
+    }
+
+    static bool ReadWholeFile(const std::string& hostPath, std::vector<uint8_t>& out) {
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(hostPath, ec);
+        if (ec || sz == 0 || sz > (16u * 1024u * 1024u)) return false;
+        std::ifstream f(hostPath, std::ios::binary);
+        if (!f) return false;
+        out.resize((size_t)sz);
+        return (bool)f.read(reinterpret_cast<char*>(out.data()), (std::streamsize)out.size());
+    }
+
+    bool FindTmdForTitle(uint64_t tid, std::vector<uint8_t>& out) const {
+        if (tid == DiscTitleId() && ReadDiscTmd(out)) return true;
+        return ReadWholeFile(nandRoot + TitleDirRel(tid) + "/content/title.tmd", out) &&
+               out.size() >= TMD_HEADER_SIZE;
+    }
+
+    bool FindTicketForTitle(uint64_t tid, std::vector<uint8_t>& out) const {
+        if (tid == DiscTitleId() && ReadDiscTicket(out)) return true;
+        return ReadWholeFile(nandRoot + TitleDirRel(tid) + "/content/title.tik", out) &&
+               out.size() >= TICKET_SIZE;
+    }
+
+    // Vista ticket (0xD8): version @+0, ticket_id @+4, device_id @+12, title_id @+16,
+    // access_mask @+24, permitted @+28/+32, export @+36, common_key @+37, blocchi @+40/@+88/@+152.
+    static std::vector<uint8_t> BuildTicketView(const uint8_t* tik) {
+        std::vector<uint8_t> v(TICKET_VIEW_SIZE, 0);
+        v[0] = tik[0x1BC];                                  // version
+        std::memcpy(v.data() + 4, tik + 0x1D0, 8);          // ticket_id
+        std::memcpy(v.data() + 12, tik + 0x1D8, 4);         // device_id
+        std::memcpy(v.data() + 16, tik + 0x1DC, 8);         // title_id
+        std::memcpy(v.data() + 24, tik + 0x1E4, 2);         // access_mask
+        std::memcpy(v.data() + 28, tik + 0x1E8, 4);         // permitted_title_id
+        std::memcpy(v.data() + 32, tik + 0x1EC, 4);         // permitted_title_mask
+        v[36] = tik[0x1F0];                                 // title_export_allowed
+        v[37] = tik[0x1F1];                                 // common_key_index
+        std::memcpy(v.data() + 40, tik + 0x1F2, 0x30);      // unknown2
+        std::memcpy(v.data() + 88, tik + 0x222, 0x40);      // content_access_permissions
+        std::memcpy(v.data() + 152, tik + 0x262, 64);       // time_limits
+        return v;
+    }
+
+    // Vista TMD: header ridotto (0x58 + title_version + num_contents) + 16 byte per contenuto.
+    static std::vector<uint8_t> BuildTmdView(const uint8_t* tmd, size_t sz) {
+        if (sz < TMD_HEADER_SIZE) return {};
+        uint32_t num = Rd16(tmd + 0x1DE);
+        if (sz < (size_t)TMD_HEADER_SIZE + 36ull * num) return {};
+        std::vector<uint8_t> v;
+        v.reserve(0x5C + 16u * num);
+        v.insert(v.end(), tmd + 0x180, tmd + 0x1D8);
+        v.insert(v.end(), tmd + 0x1DC, tmd + 0x1E0);
+        for (uint32_t i = 0; i < num; ++i) {
+            const uint8_t* c = tmd + TMD_HEADER_SIZE + 36ull * i;
+            v.insert(v.end(), c, c + 16);
+        }
+        return v;
+    }
+
+    std::vector<uint32_t> StoredContentIds(uint64_t tid, const std::vector<uint8_t>* tmdBytes) const {
+        std::vector<uint32_t> ids;
+        std::vector<uint8_t> local;
+        const std::vector<uint8_t>* src = tmdBytes;
+        if (!src && FindTmdForTitle(tid, local)) src = &local;
+        std::string dir = nandRoot + TitleDirRel(tid) + "/content";
+        std::error_code ec;
+        const bool dirExists = std::filesystem::is_directory(dir, ec);
+        if (src && src->size() >= TMD_HEADER_SIZE) {
+            uint32_t num = Rd16(src->data() + 0x1DE);
+            for (uint32_t i = 0; i < num; ++i) {
+                size_t off = (size_t)TMD_HEADER_SIZE + 36ull * i;
+                if (off + 4 > src->size()) break;
+                ids.push_back(Rd32(src->data() + off));
+            }
+            if (tid == DiscTitleId()) return ids;
+            if (!dirExists) return {};
+            std::vector<uint32_t> present;
+            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                char* endp = nullptr;
+                unsigned long v = std::strtoul(e.path().filename().string().c_str(), &endp, 16);
+                if (endp && *endp == '\0') present.push_back((uint32_t)v);
+            }
+            std::vector<uint32_t> kept;
+            for (uint32_t id : ids)
+                if (std::find(present.begin(), present.end(), id) != present.end()) kept.push_back(id);
+            return kept;
+        }
+        if (dirExists) {
+            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                char* endp = nullptr;
+                unsigned long v = std::strtoul(e.path().filename().string().c_str(), &endp, 16);
+                if (endp && *endp == '\0') ids.push_back((uint32_t)v);
+            }
+            std::sort(ids.begin(), ids.end());
+        }
+        return ids;
+    }
+
+    std::vector<uint64_t> ScanTitles(bool ownedOnly) const {
+        std::vector<uint64_t> out;
+        std::error_code ec;
+        std::string base = nandRoot + "/title";
+        if (!std::filesystem::is_directory(base, ec)) return out;
+        for (const auto& hi : std::filesystem::directory_iterator(base, ec)) {
+            if (!hi.is_directory(ec)) continue;
+            char* e1 = nullptr;
+            unsigned long hiv = std::strtoul(hi.path().filename().string().c_str(), &e1, 16);
+            if (!e1 || *e1) continue;
+            for (const auto& lo : std::filesystem::directory_iterator(hi.path(), ec)) {
+                if (!lo.is_directory(ec)) continue;
+                char* e2 = nullptr;
+                unsigned long lov = std::strtoul(lo.path().filename().string().c_str(), &e2, 16);
+                if (!e2 || *e2) continue;
+                if (ownedOnly && !std::filesystem::is_directory(lo.path() / "content", ec)) continue;
+                out.push_back((((uint64_t)hiv) << 32) | (uint64_t)lov);
+            }
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
 public:
     DiscImageReader* disc = nullptr;
+    std::string nandRoot = "nand";
+    // Seam di iniezione (test): se non vuoti hanno precedenza sui blob letti dal disco.
+    std::vector<uint8_t> discTicket;
+    std::vector<uint8_t> discTmd;
+
     int32_t Open(const std::string&, uint32_t) override { return 5; }
     int32_t Close(int32_t) override { return 0; }
     int32_t Read(int32_t, uint8_t*, uint32_t) override { return 0; }
     int32_t Write(int32_t, const uint8_t*, uint32_t) override { return 0; }
     int32_t Seek(int32_t, int32_t, int32_t) override { return 0; }
-    int32_t IOCtl(int32_t, uint32_t, const uint8_t*, uint32_t, uint8_t* out, uint32_t outLen) override {
+
+    int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t*, uint32_t, uint8_t* out, uint32_t outLen) override {
         if (out && outLen > 0) std::memset(out, 0, outLen);
+        if ((cmd == 0x07 || cmd == 0x0B) && out && outLen >= 4) { // ES_GetDeviceID (forma IOCtl storica)
+            Wr32(out, 0x04030201u);
+        } else if ((cmd == 0x20 || cmd == 0x08) && out && outLen >= 8) { // ES_GetTitleId
+            Wr64(out, DiscTitleId());
+        } else if (cmd == 0x2E && out && outLen >= 4) { // ES_GetBoot2Version
+            Wr32(out, 4);
+        }
         return 0;
     }
+
     int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
                    const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
         for (uint32_t i = inCount; i < inCount + outCount && i < ptrs.size(); ++i) {
             if (ptrs[i] && lens[i] > 0) std::memset(ptrs[i], 0, lens[i]);
         }
-        uint32_t tidHi = 0x00010000u;
-        uint32_t tidLo = 0x53515658u; // "SQVX" default
-        if (disc && disc->isOpen && disc->gameId.size() >= 4) {
-            tidLo = ((uint32_t)(uint8_t)disc->gameId[0] << 24) |
-                    ((uint32_t)(uint8_t)disc->gameId[1] << 16) |
-                    ((uint32_t)(uint8_t)disc->gameId[2] << 8) |
-                    (uint32_t)(uint8_t)disc->gameId[3];
-        }
-        if ((cmd == 0x20 || cmd == 0x08) && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 8) {
-            uint8_t* o = ptrs[inCount];
-            o[0] = (uint8_t)(tidHi >> 24); o[1] = (uint8_t)(tidHi >> 16); o[2] = (uint8_t)(tidHi >> 8); o[3] = (uint8_t)tidHi;
-            o[4] = (uint8_t)(tidLo >> 24); o[5] = (uint8_t)(tidLo >> 16); o[6] = (uint8_t)(tidLo >> 8); o[7] = (uint8_t)tidLo;
-        } else if (cmd == 0x1D && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 30) { // ES_GetDataDir (30B buffer)
-            char path[64];
-            snprintf(path, sizeof(path), "/title/%08x/%08x/data", tidHi, tidLo);
-            std::strncpy(reinterpret_cast<char*>(ptrs[inCount]), path, lens[inCount] - 1);
+        auto IN = [&](uint32_t i) -> const uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        auto OUT = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        auto LEN = [&](uint32_t i) -> uint32_t { return i < lens.size() ? lens[i] : 0; };
+        uint8_t* out0 = outCount >= 1 ? OUT(inCount) : nullptr;
+        uint32_t out0Len = outCount >= 1 ? LEN(inCount) : 0;
+        const uint8_t* in0 = inCount >= 1 ? IN(0) : nullptr;
+        const uint64_t discTid = DiscTitleId();
+        auto TidIn0 = [&]() -> uint64_t { return (in0 && LEN(0) >= 8) ? Rd64(in0) : discTid; };
+
+        switch (cmd) {
+        case 0x07: // IOCTL_ES_GETDEVICEID (0x0B tenuto come alias per vecchie libogc)
+        case 0x0B:
+            if (out0 && out0Len >= 4) Wr32(out0, 0x04030201u);
+            return 0;
+        case 0x08: // IOCTL_ES_LAUNCH: con vettori di input e' un lancio (stub);
+                   // senza input lo trattiamo come la storica GetTitleId.
+            if (inCount >= 1) return 0;
+            [[fallthrough]];
+        case 0x20: // IOCTL_ES_GETTITLEID
+            if (out0 && out0Len >= 8) Wr64(out0, discTid);
+            return 0;
+        case 0x21: // IOCTL_ES_SETUID: uid dal ticket view, non usato dal nostro modello
+            return 0;
+        case 0x1D: { // IOCTL_ES_GETTITLEDIR (ES_GetDataDir)
+            uint64_t tid = TidIn0();
+            char path[48];
+            std::snprintf(path, sizeof(path), "/title/%08x/%08x/data",
+                          (uint32_t)(tid >> 32), (uint32_t)tid);
+            if (out0) {
+                uint32_t n = (uint32_t)std::min<size_t>(std::strlen(path), out0Len);
+                std::memcpy(out0, path, n);
+            }
             std::error_code ec;
-            std::filesystem::create_directories(std::string("nand") + path, ec);
-            std::filesystem::create_directories("nand/shared2/sys", ec);
-            std::filesystem::create_directories("nand/tmp", ec);
-        } else if (cmd == 0x12 && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 4) { // ES_GetNumTicketViews
-            uint32_t* o = reinterpret_cast<uint32_t*>(ptrs[inCount]);
-            o[0] = WII_BYTESWAP32(1);
-        } else if (cmd == 0x0B && outCount >= 1 && ptrs[inCount] && lens[inCount] >= 4) { // ES_GetDeviceID
-            uint32_t* o = reinterpret_cast<uint32_t*>(ptrs[inCount]);
-            o[0] = WII_BYTESWAP32(0x04030201u);
+            std::filesystem::create_directories(nandRoot + path, ec);
+            std::filesystem::create_directories(nandRoot + "/shared2/sys", ec);
+            std::filesystem::create_directories(nandRoot + "/tmp", ec);
+            return 0;
         }
-        return 0;
+        case 0x12: { // IOCTL_ES_GETVIEWCNT
+            std::vector<uint8_t> tik;
+            uint32_t cnt = FindTicketForTitle(TidIn0(), tik) ? 1u : 0u;
+            if (out0 && out0Len >= 4) Wr32(out0, cnt);
+            return 0;
+        }
+        case 0x13: { // IOCTL_ES_GETVIEWS
+            uint32_t maxViews = (inCount >= 2 && IN(1) && LEN(1) >= 4) ? Rd32(IN(1)) : 1u;
+            std::vector<uint8_t> tik;
+            if (maxViews >= 1 && out0 && out0Len >= 4 && FindTicketForTitle(TidIn0(), tik)) {
+                auto view = BuildTicketView(tik.data());
+                uint32_t n = (uint32_t)std::min<size_t>(view.size(), out0Len);
+                std::memcpy(out0, view.data(), n);
+            }
+            return 0;
+        }
+        case 0x14: { // IOCTL_ES_GETTMDVIEWCNT (GetTMDViewSize)
+            std::vector<uint8_t> tmd;
+            if (!FindTmdForTitle(TidIn0(), tmd)) return FS_ENOENT;
+            auto view = BuildTmdView(tmd.data(), tmd.size());
+            if (view.empty()) return FS_ENOENT;
+            if (out0 && out0Len >= 4) Wr32(out0, (uint32_t)view.size());
+            return 0;
+        }
+        case 0x15: { // IOCTL_ES_GETTMDVIEWS (GetTMDViews)
+            std::vector<uint8_t> tmd;
+            if (!FindTmdForTitle(TidIn0(), tmd)) return FS_ENOENT;
+            if (inCount >= 2 && IN(1) && LEN(1) >= 4 && out0 && Rd32(IN(1)) != out0Len) return ES_EINVAL;
+            auto view = BuildTmdView(tmd.data(), tmd.size());
+            if (view.empty()) return FS_ENOENT;
+            if (out0) {
+                uint32_t n = (uint32_t)std::min<size_t>(view.size(), out0Len);
+                std::memcpy(out0, view.data(), n);
+            }
+            return 0;
+        }
+        case 0x19: { // IOCTL_ES_DIGETTMDVIEWSIZE
+            std::vector<uint8_t> local;
+            const uint8_t* src = nullptr; size_t srcLen = 0;
+            if (in0 && LEN(0) >= TMD_HEADER_SIZE) { src = in0; srcLen = LEN(0); }
+            else if (ReadDiscTmd(local)) { src = local.data(); srcLen = local.size(); }
+            if (!src) return ES_EINVAL;
+            auto view = BuildTmdView(src, srcLen);
+            if (view.empty()) return ES_EINVAL;
+            if (out0 && out0Len >= 4) Wr32(out0, (uint32_t)view.size());
+            return 0;
+        }
+        case 0x1A: { // IOCTL_ES_DIGETTMDVIEW
+            std::vector<uint8_t> local;
+            const uint8_t* src = nullptr; size_t srcLen = 0;
+            if (in0 && LEN(0) >= TMD_HEADER_SIZE) { src = in0; srcLen = LEN(0); }
+            else if (ReadDiscTmd(local)) { src = local.data(); srcLen = local.size(); }
+            if (!src) return ES_EINVAL;
+            auto view = BuildTmdView(src, srcLen);
+            if (view.empty()) return ES_EINVAL;
+            if (out0) {
+                uint32_t n = (uint32_t)std::min<size_t>(view.size(), out0Len);
+                std::memcpy(out0, view.data(), n);
+            }
+            return 0;
+        }
+        case 0x1B: { // IOCTL_ES_DIGETTICKETVIEW
+            std::vector<uint8_t> local;
+            const uint8_t* src = nullptr;
+            if (in0 && LEN(0) >= TICKET_SIZE) src = in0;
+            else if (ReadDiscTicket(local)) src = local.data();
+            if (!src) return ES_EINVAL;
+            if (!out0 || out0Len < TICKET_VIEW_SIZE) return ES_EINVAL;
+            auto view = BuildTicketView(src);
+            std::memcpy(out0, view.data(), TICKET_VIEW_SIZE);
+            return 0;
+        }
+        case 0x39: { // IOCTL_ES_DIGETTMDSIZE
+            std::vector<uint8_t> tmd;
+            if (!ReadDiscTmd(tmd)) return ES_EINVAL;
+            if (out0 && out0Len >= 4) Wr32(out0, (uint32_t)tmd.size());
+            return 0;
+        }
+        case 0x3A: { // IOCTL_ES_DIGETTMD
+            std::vector<uint8_t> tmd;
+            if (!ReadDiscTmd(tmd)) return ES_EINVAL;
+            if (!out0 || out0Len < tmd.size()) return ES_EINVAL;
+            std::memcpy(out0, tmd.data(), tmd.size());
+            return 0;
+        }
+        case 0x34: { // IOCTL_ES_GETSTOREDTMDSIZE
+            std::vector<uint8_t> tmd;
+            if (!FindTmdForTitle(TidIn0(), tmd)) return FS_ENOENT;
+            if (out0 && out0Len >= 4) Wr32(out0, (uint32_t)tmd.size());
+            return 0;
+        }
+        case 0x35: { // IOCTL_ES_GETSTOREDTMD
+            std::vector<uint8_t> tmd;
+            if (!FindTmdForTitle(TidIn0(), tmd)) return FS_ENOENT;
+            if (!out0 || out0Len < tmd.size()) return ES_EINVAL;
+            std::memcpy(out0, tmd.data(), tmd.size());
+            return 0;
+        }
+        case 0x10: { // IOCTL_ES_GETTITLECONTENTSCNT
+            uint64_t tid = TidIn0();
+            std::vector<uint8_t> tmd;
+            bool found = FindTmdForTitle(tid, tmd);
+            std::string dir = nandRoot + TitleDirRel(tid) + "/content";
+            std::error_code ec;
+            if (!found && !std::filesystem::is_directory(dir, ec)) return FS_ENOENT;
+            auto ids = StoredContentIds(tid, found ? &tmd : nullptr);
+            if (out0 && out0Len >= 4) Wr32(out0, (uint32_t)ids.size());
+            return 0;
+        }
+        case 0x11: { // IOCTL_ES_GETTITLECONTENTS
+            uint64_t tid = TidIn0();
+            uint32_t maxCnt = (inCount >= 2 && IN(1) && LEN(1) >= 4) ? Rd32(IN(1)) : 0u;
+            std::vector<uint8_t> tmd;
+            bool found = FindTmdForTitle(tid, tmd);
+            auto ids = StoredContentIds(tid, found ? &tmd : nullptr);
+            if (out0) {
+                uint32_t n = (uint32_t)std::min<size_t>({ids.size(), (size_t)maxCnt, (size_t)(out0Len / 4)});
+                for (uint32_t i = 0; i < n; ++i) Wr32(out0 + 4ull * i, ids[i]);
+            }
+            return 0;
+        }
+        case 0x32: { // IOCTL_ES_GETSTOREDCONTENTCNT (da TMD passato in input)
+            if (!in0 || LEN(0) < TMD_HEADER_SIZE) return ES_EINVAL;
+            std::vector<uint8_t> tmd(in0, in0 + LEN(0));
+            uint64_t tid = Rd64(tmd.data() + 0x18C);
+            auto ids = StoredContentIds(tid, &tmd);
+            if (out0 && out0Len >= 4) Wr32(out0, (uint32_t)ids.size());
+            return 0;
+        }
+        case 0x33: { // IOCTL_ES_GETSTOREDCONTENTS (da TMD passato in input)
+            if (!in0 || LEN(0) < TMD_HEADER_SIZE) return ES_EINVAL;
+            std::vector<uint8_t> tmd(in0, in0 + LEN(0));
+            uint64_t tid = Rd64(tmd.data() + 0x18C);
+            uint32_t maxCnt = (inCount >= 2 && IN(1) && LEN(1) >= 4) ? Rd32(IN(1)) : 0u;
+            auto ids = StoredContentIds(tid, &tmd);
+            if (out0) {
+                uint32_t n = (uint32_t)std::min<size_t>({ids.size(), (size_t)maxCnt, (size_t)(out0Len / 4)});
+                for (uint32_t i = 0; i < n; ++i) Wr32(out0 + 4ull * i, ids[i]);
+            }
+            return 0;
+        }
+        case 0x0C: // IOCTL_ES_GETOWNEDTITLECNT
+        case 0x0E: { // IOCTL_ES_GETTITLECNT
+            auto titles = ScanTitles(cmd == 0x0C);
+            if (out0 && out0Len >= 4) Wr32(out0, (uint32_t)titles.size());
+            return 0;
+        }
+        case 0x0D: // IOCTL_ES_GETOWNEDTITLES
+        case 0x0F: { // IOCTL_ES_GETTITLES
+            auto titles = ScanTitles(cmd == 0x0D);
+            uint32_t maxCnt = (in0 && LEN(0) >= 4) ? Rd32(in0) : 0u;
+            if (out0) {
+                uint32_t n = (uint32_t)std::min<size_t>({titles.size(), (size_t)maxCnt, (size_t)(out0Len / 8)});
+                for (uint32_t i = 0; i < n; ++i) Wr64(out0 + 8ull * i, titles[i]);
+            }
+            return 0;
+        }
+        case 0x16: // IOCTL_ES_GETCONSUMPTION: consumo sempre 0 (buffer gia' azzerati)
+            return 0;
+        case 0x2E: // IOCTL_ES_GETBOOT2VERSION
+            if (out0 && out0Len >= 4) Wr32(out0, 4);
+            return 0;
+        case 0x1E: // IOCTL_ES_GETDEVICECERT: nessun certificato nel nostro NAND virtuale
+            return 0;
+        case 0x1C: // IOCTL_ES_DIVERIFY
+        case 0x3B: // IOCTL_ES_DIVERIFY_WITH_VIEW
+            // Verifica firme non implementata: accetta se ticket+TMD sono presenti.
+            return inCount >= 2 ? 0 : ES_EINVAL;
+        case 0x43: { // IOCTL_ES_GET_TICKET_SIZE_FROM_VIEW
+            if (!in0 || LEN(0) < 24) return ES_EINVAL;
+            uint64_t tid = Rd64(in0 + 16);
+            std::vector<uint8_t> tik;
+            if (!FindTicketForTitle(tid, tik)) return FS_ENOENT;
+            if (out0 && out0Len >= 4) Wr32(out0, TICKET_SIZE);
+            return 0;
+        }
+        case 0x40: // IOCTL_ES_GET_V0_TICKET_FROM_VIEW
+        case 0x44: { // IOCTL_ES_GET_TICKET_FROM_VIEW
+            if (!in0 || LEN(0) < 24) return ES_EINVAL;
+            uint64_t tid = Rd64(in0 + 16);
+            std::vector<uint8_t> tik;
+            if (!FindTicketForTitle(tid, tik)) return FS_ENOENT;
+            if (!out0 || out0Len < TICKET_SIZE) return ES_EINVAL;
+            std::memcpy(out0, tik.data(), std::min<size_t>(tik.size(), TICKET_SIZE));
+            return 0;
+        }
+        default:
+            return ES_EINVAL;
+        }
     }
 };
+
 
 class DeviceGenericStub : public IOSDevice {
 public:
@@ -3787,6 +4239,7 @@ public:
     void AttachDisc(DiscImageReader* discReader) {
         diDevice->disc = discReader;
         esDevice->disc = discReader;
+        esDevice->nandRoot = fsDevice->nandRoot;
     }
 
     void FlushUsbBt(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, std::vector<uint32_t>& outReadyReqs) {

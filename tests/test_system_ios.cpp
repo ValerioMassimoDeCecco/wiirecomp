@@ -610,6 +610,279 @@ void TestViFieldAddressing() {
     std::printf("ok: VI field addressing\n");
 }
 
+void TestFsNicheIoctls() {
+    DeviceFileSystem fs;
+    fs.nandRoot = "test_nand_fs";
+    std::error_code ec;
+    std::filesystem::remove_all("test_nand_fs", ec);
+
+    auto MakeAttrBlock = [](uint8_t* b, const char* path, uint32_t uid, uint16_t gid,
+                            uint8_t own, uint8_t grp, uint8_t oth, uint8_t attr) {
+        std::memset(b, 0, 76);
+        Wr32(b, uid);
+        b[4] = (uint8_t)(gid >> 8);
+        b[5] = (uint8_t)gid;
+        std::strncpy(reinterpret_cast<char*>(b + 6), path, 63);
+        b[70] = own; b[71] = grp; b[72] = oth; b[73] = attr;
+    };
+
+    uint8_t blk[76];
+    MakeAttrBlock(blk, "/dir1", 0x1000, 0x20, 3, 1, 0, 0x80);
+    CHECK(fs.IOCtl(2, 3, blk, sizeof(blk), nullptr, 0) == 0); // CREATEDIR
+    CHECK(std::filesystem::is_directory("test_nand_fs/dir1", ec));
+
+    uint8_t path64[64]{};
+    std::strcpy(reinterpret_cast<char*>(path64), "/dir1");
+    uint8_t out[76];
+    CHECK(fs.IOCtl(2, 6, path64, 64, out, sizeof(out)) == 0); // GETATTR dagli attributi salvati
+    CHECK(Rd32(out) == 0x1000u && (((uint32_t)out[4] << 8) | out[5]) == 0x20u);
+    CHECK(out[70] == 3 && out[71] == 1 && out[72] == 0 && out[73] == 0x80);
+
+    MakeAttrBlock(blk, "/dir1", 0x1000, 0x20, 2, 2, 2, 0x00);
+    CHECK(fs.IOCtl(2, 5, blk, sizeof(blk), nullptr, 0) == 0); // SETATTR persiste
+    CHECK(fs.IOCtl(2, 6, path64, 64, out, sizeof(out)) == 0);
+    CHECK(out[70] == 2 && out[71] == 2 && out[72] == 2 && out[73] == 0x00);
+
+    // SETFILEVERCTRL / SHUTDOWN / ioctl sconosciuto
+    CHECK(fs.IOCtl(2, 10, blk, sizeof(blk), nullptr, 0) == 0);
+    CHECK(fs.IOCtl(2, 13, nullptr, 0, nullptr, 0) == 0);
+    CHECK(fs.IOCtl(2, 0x77, nullptr, 0, nullptr, 0) == -101);
+    CHECK(fs.IOCtlV(2, 0x77, 0, 0, {}, {}) == -101);
+
+    // CREATEFILE + GETFILESTATS
+    MakeAttrBlock(blk, "/dir1/file.bin", 0, 0, 3, 3, 3, 0);
+    CHECK(fs.IOCtl(2, 9, blk, sizeof(blk), nullptr, 0) == 0);
+    fs.BindHandle(9, "/dir1/file.bin");
+    const uint8_t data[5] = {1, 2, 3, 4, 5};
+    CHECK(fs.Write(9, data, 5) == 5);
+    uint8_t stats[8];
+    CHECK(fs.IOCtl(9, 11, nullptr, 0, stats, sizeof(stats)) == 0);
+    CHECK(Rd32(stats) == 5u && Rd32(stats + 4) == 5u); // size, posizione seek
+    for (const char* nm : {"test_nand_fs/dir1/a.txt", "test_nand_fs/dir1/bb.bin"}) {
+        FILE* f = std::fopen(nm, "wb");
+        CHECK(f != nullptr);
+        std::fputc('x', f);
+        std::fclose(f);
+    }
+
+    // READDIR layout (2 in, 2 out): voci packed ordinate, conteggio in out[1]
+    uint8_t dirp[64]{};
+    std::strcpy(reinterpret_cast<char*>(dirp), "/dir1");
+    uint8_t maxb[4];
+    Wr32(maxb, 8);
+    uint8_t list[13 * 8]{};
+    uint8_t cntb[4]{};
+    {
+        std::vector<uint8_t*> ptrs{dirp, maxb, list, cntb};
+        std::vector<uint32_t> lens{64, 4, 13 * 8, 4};
+        CHECK(fs.IOCtlV(2, 4, 2, 2, ptrs, lens) == 0);
+    }
+    CHECK(Rd32(cntb) == 3u);
+    CHECK(std::memcmp(list, "a.txt\0bb.bin\0file.bin\0", 22) == 0);
+
+    // READDIR layout count-only (1 in, 1 out)
+    uint8_t cntOnly[4];
+    Wr32(cntOnly, 8);
+    {
+        std::vector<uint8_t*> ptrs{dirp, cntOnly};
+        std::vector<uint32_t> lens{64, 4};
+        CHECK(fs.IOCtlV(2, 4, 1, 1, ptrs, lens) == 0);
+    }
+    CHECK(Rd32(cntOnly) == 3u);
+
+    // GETUSAGE
+    uint8_t blocks[4]{}, inodes[4]{};
+    {
+        std::vector<uint8_t*> ptrs{dirp, blocks, inodes};
+        std::vector<uint32_t> lens{64, 4, 4};
+        CHECK(fs.IOCtlV(2, 12, 1, 2, ptrs, lens) == 0);
+    }
+    CHECK(Rd32(blocks) >= 1u && Rd32(inodes) >= 1u);
+    std::filesystem::remove_all("test_nand_fs", ec);
+    std::printf("ok: FS niche ioctls\n");
+}
+
+void TestEsViewsIoctls() {
+    DiscImageReader disc;
+    disc.isOpen = true;
+    disc.isWiiDisc = true;
+    disc.gameId = "RSPE01";
+    DeviceES es;
+    es.disc = &disc;
+    es.nandRoot = "test_nand_es";
+    std::error_code ec;
+    std::filesystem::remove_all("test_nand_es", ec);
+
+    auto Put64 = [](uint8_t* p, uint64_t v) {
+        Wr32(p, (uint32_t)(v >> 32));
+        Wr32(p + 4, (uint32_t)v);
+    };
+    auto Get64 = [](const uint8_t* p) -> uint64_t {
+        return ((uint64_t)Rd32(p) << 32) | (uint64_t)Rd32(p + 4);
+    };
+
+    const uint64_t tid = 0x0001000052535045ULL; // 0x00010000 + "RSPE"
+
+    // Ticket sintetico (0x2A4) con gli offset reali del formato
+    std::vector<uint8_t> tik(0x2A4, 0);
+    Put64(tik.data() + 0x1D0, 0x1122334455667788ULL); // ticket_id
+    Wr32(tik.data() + 0x1D8, 0x04030201);             // device_id
+    Put64(tik.data() + 0x1DC, tid);                   // title_id
+    tik[0x1E4] = 0xFF; tik[0x1E5] = 0xFF;             // access_mask
+    Wr32(tik.data() + 0x1E8, 0x00010002);             // permitted_title_id
+    Wr32(tik.data() + 0x1EC, 0xFFFFFFFF);             // permitted_title_mask
+    es.discTicket = tik;
+
+    // TMD sintetico: header 0x1E4 + 2 record contenuto da 36 byte
+    std::vector<uint8_t> tmd(0x1E4 + 36 * 2, 0);
+    Put64(tmd.data() + 0x184, 0x0000000100000038ULL); // ios_id
+    Put64(tmd.data() + 0x18C, tid);                   // title_id
+    tmd[0x1DD] = 1;                                   // title_version = 1
+    tmd[0x1DF] = 2;                                   // num_contents = 2
+    Wr32(tmd.data() + 0x1E4, 1);                      // content[0].id
+    tmd[0x1EB] = 1;                                   // content[0].type
+    Wr32(tmd.data() + 0x1E4 + 36, 2);                 // content[1].id
+    tmd[0x1E4 + 36 + 7] = 1;                          // content[1].type
+    es.discTmd = tmd;
+
+    uint8_t tin[8];
+    Put64(tin, tid);
+
+    // GETDEVICEID (IOCtlV 0x07 e forma IOCtl)
+    uint8_t dev[4]{};
+    { std::vector<uint8_t*> p{dev}; std::vector<uint32_t> l{4};
+      CHECK(es.IOCtlV(5, 0x07, 0, 1, p, l) == 0 && Rd32(dev) == 0x04030201u); }
+    CHECK(es.IOCtl(5, 0x07, nullptr, 0, dev, 4) == 0 && Rd32(dev) == 0x04030201u);
+
+    // GETTITLEID 0x20
+    uint8_t tb[8]{};
+    { std::vector<uint8_t*> p{tb}; std::vector<uint32_t> l{8};
+      CHECK(es.IOCtlV(5, 0x20, 0, 1, p, l) == 0 && Get64(tb) == tid); }
+
+    // GETVIEWCNT 0x12: 1 per il titolo del disco, 0 per un titolo ignoto
+    uint8_t vc[4]{};
+    { std::vector<uint8_t*> p{tin, vc}; std::vector<uint32_t> l{8, 4};
+      CHECK(es.IOCtlV(5, 0x12, 1, 1, p, l) == 0 && Rd32(vc) == 1u); }
+    uint8_t uin[8];
+    Put64(uin, 0x0001000099999999ULL);
+    uint8_t vc2[4];
+    std::memset(vc2, 0xFF, sizeof(vc2));
+    { std::vector<uint8_t*> p{uin, vc2}; std::vector<uint32_t> l{8, 4};
+      CHECK(es.IOCtlV(5, 0x12, 1, 1, p, l) == 0 && Rd32(vc2) == 0u); }
+
+    // GETVIEWS 0x13: vista costruita dal ticket del disco
+    uint8_t maxv[4];
+    Wr32(maxv, 1);
+    uint8_t view[0xD8]{};
+    { std::vector<uint8_t*> p{tin, maxv, view}; std::vector<uint32_t> l{8, 4, 0xD8};
+      CHECK(es.IOCtlV(5, 0x13, 2, 1, p, l) == 0); }
+    CHECK(Get64(view + 4) == 0x1122334455667788ULL); // ticket_id
+    CHECK(Rd32(view + 12) == 0x04030201u);           // device_id
+    CHECK(Get64(view + 16) == tid);                  // title_id
+    CHECK(view[24] == 0xFF && view[37] == 0);        // access_mask, common_key_index
+
+    // GETTMDVIEWCNT 0x14 / GETTMDVIEWS 0x15
+    uint8_t vs[4]{};
+    { std::vector<uint8_t*> p{tin, vs}; std::vector<uint32_t> l{8, 4};
+      CHECK(es.IOCtlV(5, 0x14, 1, 1, p, l) == 0 && Rd32(vs) == 0x7Cu); }
+    uint8_t tsz[4];
+    Wr32(tsz, 0x7C);
+    uint8_t tview[0x7C]{};
+    { std::vector<uint8_t*> p{tin, tsz, tview}; std::vector<uint32_t> l{8, 4, 0x7C};
+      CHECK(es.IOCtlV(5, 0x15, 2, 1, p, l) == 0); }
+    CHECK(Get64(tview + 0x0C) == tid);                    // title_id @tmd 0x18C - 0x180
+    CHECK(((tview[0x58] << 8) | tview[0x59]) == 1);       // title_version
+    CHECK(((tview[0x5A] << 8) | tview[0x5B]) == 2);       // num_contents
+    CHECK(Rd32(tview + 0x5C) == 1u && Rd32(tview + 0x5C + 16) == 2u); // content ids
+
+    // DIGETTMDSIZE 0x39 / DIGETTMD 0x3A (blob grezzi dal disco)
+    uint8_t rawsz[4]{};
+    { std::vector<uint8_t*> p{rawsz}; std::vector<uint32_t> l{4};
+      CHECK(es.IOCtlV(5, 0x39, 0, 1, p, l) == 0 && Rd32(rawsz) == (uint32_t)tmd.size()); }
+    uint8_t rawbuf[0x1E4 + 36 * 2]{};
+    uint8_t rszin[4];
+    Wr32(rszin, (uint32_t)sizeof(rawbuf));
+    { std::vector<uint8_t*> p{rszin, rawbuf}; std::vector<uint32_t> l{4, (uint32_t)sizeof(rawbuf)};
+      CHECK(es.IOCtlV(5, 0x3A, 1, 1, p, l) == 0); }
+    CHECK(std::memcmp(rawbuf, tmd.data(), tmd.size()) == 0);
+
+    // DIGETTMDVIEWSIZE 0x19 / DIGETTICKETVIEW 0x1B con input vuoto (contesto disco)
+    uint8_t dummy = 0;
+    uint8_t dvs[4]{};
+    { std::vector<uint8_t*> p{&dummy, dvs}; std::vector<uint32_t> l{0, 4};
+      CHECK(es.IOCtlV(5, 0x19, 1, 1, p, l) == 0 && Rd32(dvs) == 0x7Cu); }
+    uint8_t dview[0xD8]{};
+    { std::vector<uint8_t*> p{&dummy, dview}; std::vector<uint32_t> l{0, 0xD8};
+      CHECK(es.IOCtlV(5, 0x1B, 1, 1, p, l) == 0); }
+    CHECK(std::memcmp(dview, view, 0xD8) == 0);
+
+    // GETSTOREDTMDSIZE 0x34 / GETSTOREDTMD 0x35
+    uint8_t ssz[4]{};
+    { std::vector<uint8_t*> p{tin, ssz}; std::vector<uint32_t> l{8, 4};
+      CHECK(es.IOCtlV(5, 0x34, 1, 1, p, l) == 0 && Rd32(ssz) == (uint32_t)tmd.size()); }
+    uint8_t sbuf[0x1E4 + 36 * 2]{};
+    { std::vector<uint8_t*> p{tin, maxv, sbuf}; std::vector<uint32_t> l{8, 4, (uint32_t)sizeof(sbuf)};
+      CHECK(es.IOCtlV(5, 0x35, 2, 1, p, l) == 0); }
+    CHECK(std::memcmp(sbuf, tmd.data(), tmd.size()) == 0);
+
+    // GETTITLECONTENTSCNT 0x10 / GETTITLECONTENTS 0x11 (dal TMD del disco)
+    uint8_t cc[4]{};
+    { std::vector<uint8_t*> p{tin, cc}; std::vector<uint32_t> l{8, 4};
+      CHECK(es.IOCtlV(5, 0x10, 1, 1, p, l) == 0 && Rd32(cc) == 2u); }
+    uint8_t cmax[4];
+    Wr32(cmax, 4);
+    uint8_t cids[16]{};
+    { std::vector<uint8_t*> p{tin, cmax, cids}; std::vector<uint32_t> l{8, 4, 16};
+      CHECK(es.IOCtlV(5, 0x11, 2, 1, p, l) == 0); }
+    CHECK(Rd32(cids) == 1u && Rd32(cids + 4) == 2u);
+
+    // GETSTOREDCONTENTCNT 0x32 da TMD in input
+    uint8_t cc2[4]{};
+    { std::vector<uint8_t*> p{tmd.data(), cc2};
+      std::vector<uint32_t> l{(uint32_t)tmd.size(), 4};
+      CHECK(es.IOCtlV(5, 0x32, 1, 1, p, l) == 0 && Rd32(cc2) == 2u); }
+
+    // GETBOOT2VERSION 0x2E -> 4; GETCONSUMPTION 0x16 -> 0
+    uint8_t b2[4]{};
+    { std::vector<uint8_t*> p{b2}; std::vector<uint32_t> l{4};
+      CHECK(es.IOCtlV(5, 0x2E, 0, 1, p, l) == 0 && Rd32(b2) == 4u); }
+    uint8_t cons[4];
+    std::memset(cons, 0xFF, sizeof(cons));
+    { std::vector<uint8_t*> p{tin, cons}; std::vector<uint32_t> l{8, 4};
+      CHECK(es.IOCtlV(5, 0x16, 1, 1, p, l) == 0 && Rd32(cons) == 0u); }
+
+    // GET_TICKET_SIZE_FROM_VIEW 0x43 sulla vista ottenuta
+    uint8_t tsz2[4]{};
+    { std::vector<uint8_t*> p{view, tsz2}; std::vector<uint32_t> l{0xD8, 4};
+      CHECK(es.IOCtlV(5, 0x43, 1, 1, p, l) == 0 && Rd32(tsz2) == 0x2A4u); }
+
+    // GETTITLECNT/GETOWNEDTITLECNT/GETTITLES su NAND sintetica
+    std::filesystem::create_directories("test_nand_es/title/00010000/41414141/content", ec);
+    std::filesystem::create_directories("test_nand_es/title/00010001/42424242", ec);
+    uint8_t tc[4]{};
+    { std::vector<uint8_t*> p{tc}; std::vector<uint32_t> l{4};
+      CHECK(es.IOCtlV(5, 0x0E, 0, 1, p, l) == 0 && Rd32(tc) == 2u); }
+    uint8_t oc[4]{};
+    { std::vector<uint8_t*> p{oc}; std::vector<uint32_t> l{4};
+      CHECK(es.IOCtlV(5, 0x0C, 0, 1, p, l) == 0 && Rd32(oc) == 1u); }
+    uint8_t tmax[4];
+    Wr32(tmax, 4);
+    uint8_t tlist[32]{};
+    { std::vector<uint8_t*> p{tmax, tlist}; std::vector<uint32_t> l{4, 32};
+      CHECK(es.IOCtlV(5, 0x0F, 1, 1, p, l) == 0); }
+    CHECK(Get64(tlist) == 0x0001000041414141ULL);
+    CHECK(Get64(tlist + 8) == 0x0001000142424242ULL);
+
+    // GETTITLEDIR 0x1D dall'id in input (dopo lo scan: crea la directory dati)
+    uint8_t dirbuf[64]{};
+    { std::vector<uint8_t*> p{tin, dirbuf}; std::vector<uint32_t> l{8, 64};
+      CHECK(es.IOCtlV(5, 0x1D, 1, 1, p, l) == 0); }
+    CHECK(std::memcmp(dirbuf, "/title/00010000/52535045/data", 29) == 0);
+
+    std::filesystem::remove_all("test_nand_es", ec);
+    std::printf("ok: ES views/niche ioctls\n");
+}
+
 int main() {
     TestMotionPlus();
     TestSdio();
@@ -622,6 +895,8 @@ int main() {
     TestMii();
     TestViLetterbox();
     TestViFieldAddressing();
+    TestFsNicheIoctls();
+    TestEsViewsIoctls();
     std::printf("ALL SYSTEM-IOS TESTS PASSED\n");
     return 0;
 }

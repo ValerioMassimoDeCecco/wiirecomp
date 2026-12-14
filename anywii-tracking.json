@@ -458,7 +458,8 @@
       "status": "done",
       "evidence": [
         "include/ios_ipc.hpp (DeviceFileSystem: ISFS format/stats/mkdir/attr/delete/rename/create/readdir, mapped to nand/)",
-        "docs/evidence/fifa15-run.log (/dev/fs SYSCONF reads)"
+        "docs/evidence/fifa15-run.log (/dev/fs SYSCONF reads)",
+        "include/ios_ipc.hpp (DeviceFileSystem: persisted FSAttrBlock uid/gid/modes/attr, Dolphin-semantics READDIR with 13-byte slots)"
       ],
       "notes": "Filesystem is a host-folder mapping, not a raw NAND image. Save containers work; block-level NAND behavior is not modeled."
     },
@@ -470,9 +471,11 @@
       "status": "wip",
       "evidence": [
         "include/ios_ipc.hpp (DeviceES, DeviceFileSystem, DeviceDiscInterface, DeviceStm: HandleEventHook/TriggerEvent/FlushPendingEvent, IOCTL_HOTRESET/SHUTDOWN/IDLEMODE/VI_DIMMING/LEDMODE)",
-        "docs/evidence/fifa15-run.log (IPC opens /dev/es, /dev/fs, /dev/stm)"
+        "docs/evidence/fifa15-run.log (IPC opens /dev/es, /dev/fs, /dev/stm)",
+        "include/ios_ipc.hpp (DeviceFileSystem: attrByPath persisted FSAttrBlock, ISFS_IOCTL_SETFILEVERCTRL/SHUTDOWN, READDIR 13-byte packed entries + count-only layout; DeviceES rewrite: BuildTicketView/BuildTmdView from disc partition ticket@0x0/TMD@0x2C0 or NAND content/title.tik|tmd, ScanTitles/StoredContentIds, DIGet* and stored-contents ioctls)",
+        "tests/test_system_ios.cpp (TestFsNicheIoctls/TestEsViewsIoctls: attr round-trip, SETFILEVERCTRL/SHUTDOWN/EINVAL, READDIR both layouts, GETUSAGE; synthetic ticket/TMD views, DIGet sizes/raw TMD, stored contents, title scan, GetTitleDir)"
       ],
-      "notes": "/dev/es, /dev/fs and /dev/di are functional. /dev/stm immediate/eventhook are implemented (async eventhook with latched RESET/POWER events, hot-reset/shutdown/idle ioctls, VI dimming and LED mode). Remaining gaps are niche ES/FS ioctls."
+      "notes": "/dev/es, /dev/fs and /dev/di are functional; /dev/stm immediate/eventhook are implemented (async eventhook, hot-reset/shutdown/idle ioctls, VI dimming, LED mode). Niche ES/FS ioctls are now covered: FS SETFILEVERCTRL/SHUTDOWN stubs, persisted FSAttrBlock uid/gid/modes/attr across CREATEDIR/CREATEFILE/SETATTR/GETATTR, Dolphin-style READDIR (13-byte slots, packed names, 2in/2out and count-only layouts), GETUSAGE; ES GetTicketViews/GetTMDViews built from real disc/NAND ticket+TMD blobs (TicketView 0xD8 / TMD view layouts), DIGetTMDViewSize/View, DIGetTicketView, DIGetTMDSize/TMD, GetStoredTMDSize/TMD, GetTitleContents(/Count) and GetStoredContents(/Count) from TMD records intersected with NAND content files, GetTitles/GetOwnedTitles(+counts) by scanning nand/title, GetConsumption=0, GetBoot2Version=4, ticket-size-from-view. Still missing: ES title-import operations (ADDTITLE/ADDCONTENT*), DIVerify signature verification (stub-accept), device certificate chain, ES launch/title context and content stream open/read/seek."
     },
     {
       "id": "05.036",
