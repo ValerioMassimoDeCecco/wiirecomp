@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "wii_runtime.hpp"
+#include "config_manager.hpp"
 
 namespace WiiPort {
 GameConfig g_Config;
