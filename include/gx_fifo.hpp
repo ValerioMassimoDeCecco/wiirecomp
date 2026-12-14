@@ -830,6 +830,7 @@ private:
             ts.indUtcLod   = ((val >> 19) & 1u) != 0;
             ts.indAddPrev  = ((val >> 20) & 1u) != 0;
         } else if (reg == 0x20) { // SCISSOR_TL
+            // GX scissor coords include the same +342 EFB origin the viewport does (FIFA 15 sets 342,342 for a full-screen rect).
             scissorY0 = (int32_t)(val & 0xFFF) - 342;
             scissorX0 = (int32_t)((val >> 12) & 0xFFF) - 342;
         } else if (reg == 0x21) { // SCISSOR_BR
