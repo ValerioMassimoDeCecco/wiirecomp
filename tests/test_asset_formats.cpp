@@ -441,13 +441,53 @@ void TestBrlyt() {
         body.insert(body.end(), s, s + 8);
         sec("txl1", body);
     }
-    // mat1: 1 materiale "mat0" (struttura 0x40: nome20 + bitfield a +0x3C)
+    // mat1: 1 materiale "mat0" completo (header 0x40 + tutti i sottoblocchi bitfield-driven)
     {
-        std::vector<uint8_t> body(12 + 4 + 0x40, 0);
+        const size_t matSize = 0x40 + 8 + 20 + 4 + 4 + 4 + 4 + 20 + 4 + 32 + 4 + 4;
+        std::vector<uint8_t> body(16 + matSize, 0);
         Put16(body, 0, 1);
-        // materiale a body+16 => offset relativo alla sezione (hdr 8) = 24
-        Put32(body, 4, 24);
-        std::memcpy(&body[16], "mat0", 4);
+        Put32(body, 4, 24); // materiale a body+16 => offset rel. sezione (hdr 8) = 24
+        uint8_t* m = body.data() + 16;
+        std::memcpy(m, "mat0", 4);
+        auto put16 = [&](size_t off, uint16_t v) { m[off] = (uint8_t)(v >> 8); m[off + 1] = (uint8_t)v; };
+        auto put32 = [&](size_t off, uint32_t v) { Put32(body, 16 + off, v); };
+        auto putf = [&](size_t off, float f) {
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            put32(off, bits);
+        };
+        put16(0x14, 100); put16(0x16, (uint16_t)-200); put16(0x18, 300); put16(0x1A, (uint16_t)-400);
+        m[0x2C] = 0x11; m[0x2D] = 0x22; m[0x2E] = 0x33; m[0x2F] = 0x44;
+        uint32_t flags = 2u | (1u << 4) | (1u << 8) | (1u << 12) | (1u << 13) | (1u << 15) |
+                         (2u << 18) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 27);
+        put32(0x3C, flags);
+        size_t cur = 0x40;
+        // texture maps: {0, wrapS1 wrapT2 min5 mag1}, {1, min7}
+        put16(cur, 0); put16(cur + 2, (uint16_t)((1 << 8) | 2 | (5 << 10) | (1 << 2))); cur += 4;
+        put16(cur, 1); put16(cur + 2, (uint16_t)(7 << 10)); cur += 4;
+        // texture SRT
+        putf(cur, 0.5f); putf(cur + 4, -0.25f); putf(cur + 8, 1.5f); putf(cur + 12, 2.0f); putf(cur + 16, 3.0f); cur += 20;
+        // texcoord gen
+        m[cur] = 1; m[cur + 1] = 2; m[cur + 2] = 3; cur += 4;
+        // channel control
+        m[cur] = 1; m[cur + 1] = 0; cur += 4;
+        // material color
+        m[cur] = 0xDE; m[cur + 1] = 0xAD; m[cur + 2] = 0xBE; m[cur + 3] = 0xEF; cur += 4;
+        // tev swap table
+        m[cur] = 0x1B; m[cur + 1] = 0xE4; m[cur + 2] = 0x00; m[cur + 3] = 0xFF; cur += 4;
+        // indirect SRT
+        putf(cur, 1.0f); putf(cur + 4, 1.0f); putf(cur + 8, 0.0f); putf(cur + 12, 1.0f); putf(cur + 16, 1.0f); cur += 20;
+        // indirect stage
+        m[cur] = 0; m[cur + 1] = 1; m[cur + 2] = 2; m[cur + 3] = 3; cur += 4;
+        // tev stages x2
+        for (int i = 0; i < 16; ++i) m[cur + i] = (uint8_t)(0xA0 + i);
+        cur += 16;
+        for (int i = 0; i < 16; ++i) m[cur + i] = (uint8_t)(0xB0 + i);
+        cur += 16;
+        // alpha compare: cond0=6 cond1=7 op=1 val0=0x10 val1=0xF0
+        m[cur] = 0x76; m[cur + 1] = 1; m[cur + 2] = 0x10; m[cur + 3] = 0xF0; cur += 4;
+        // blend mode
+        m[cur] = 1; m[cur + 1] = 4; m[cur + 2] = 5; m[cur + 3] = 0; cur += 4;
         sec("mat1", body);
     }
     auto paneBody = [&](const char* name, float tx, float ty, float w, float h) {
@@ -495,6 +535,23 @@ void TestBrlyt() {
     CHECK(lyt.layoutWidth == 640.0f && lyt.layoutHeight == 480.0f);
     CHECK(lyt.textures.size() == 1 && lyt.textures[0] == "tex.tpl");
     CHECK(lyt.materialNames.size() == 1 && lyt.materialNames[0] == "mat0");
+    CHECK(lyt.materials.size() == 1);
+    const BrlytMaterial& lmat = lyt.materials[0];
+    CHECK(lmat.foreColor[1] == -200 && lmat.tevColor[0][1] == 0x22);
+    CHECK(lmat.textureMaps.size() == 2 && lmat.textureMaps[0].wrapS == 1 && lmat.textureMaps[0].wrapT == 2 &&
+          lmat.textureMaps[0].minFilter == 5 && lmat.textureMaps[0].magFilter == 1);
+    CHECK(lmat.textureMaps[1].textureId == 1 && lmat.textureMaps[1].minFilter == 7);
+    CHECK(lmat.textureSRTs.size() == 1 && lmat.textureSRTs[0].tx == 0.5f && lmat.textureSRTs[0].rotation == 1.5f &&
+          lmat.textureSRTs[0].sy == 3.0f);
+    CHECK(lmat.texCoordGens.size() == 1 && lmat.texCoordGens[0].type == 1 && lmat.texCoordGens[0].matrixSource == 3);
+    CHECK(lmat.hasChannelControl && lmat.chanColorSrc == 1 && lmat.chanAlphaSrc == 0);
+    CHECK(lmat.hasMaterialColor && lmat.materialColor[0] == 0xDE && lmat.materialColor[3] == 0xEF);
+    CHECK(lmat.hasSwapTable && lmat.swapTable[0] == 0x1B && lmat.swapTable[1] == 0xE4);
+    CHECK(lmat.indirectSRTs.size() == 1 && lmat.indirectSRTs[0].sx == 1.0f);
+    CHECK(lmat.indirectStages.size() == 1 && lmat.indirectStages[0].textureId == 1 && lmat.indirectStages[0].scaleS == 2);
+    CHECK(lmat.tevStages.size() == 2 && lmat.tevStages[1][0] == 0xB0);
+    CHECK(lmat.hasAlphaCompare && lmat.alphaCond0 == 6 && lmat.alphaCond1 == 7 && lmat.alphaOp == 1 && lmat.alphaVal1 == 0xF0);
+    CHECK(lmat.hasBlendMode && lmat.blend[0] == 1 && lmat.blend[2] == 5);
     CHECK(lyt.panes.size() == 2);
     CHECK(lyt.panes[0].name == "RootPane" && lyt.panes[0].type == "pan1" && lyt.panes[0].parent == -1);
     CHECK(lyt.panes[1].name == "ChildPic" && lyt.panes[1].type == "pic1" && lyt.panes[1].parent == 0);

@@ -540,18 +540,54 @@ struct BrlytGroup {
     std::string name;
     std::vector<std::string> paneNames;
 };
+struct BrlytTextureMap {
+    uint16_t textureId = 0;
+    uint8_t wrapS = 0, wrapT = 0, minFilter = 0, magFilter = 0;
+};
+struct BrlytSRT {
+    float tx = 0, ty = 0, rotation = 0, sx = 1, sy = 1;
+};
+struct BrlytTexGen {
+    uint8_t type = 0, source = 0, matrixSource = 0;
+};
+struct BrlytIndirectStage {
+    uint8_t texCoordId = 0, textureId = 0, scaleS = 0, scaleT = 0;
+};
+struct BrlytMaterial {
+    std::string name;
+    int16_t foreColor[4]{}, backColor[4]{}, colorReg3[4]{};
+    uint8_t tevColor[4][4]{};
+    uint32_t flags = 0;
+    std::vector<BrlytTextureMap> textureMaps;
+    std::vector<BrlytSRT> textureSRTs;
+    std::vector<BrlytTexGen> texCoordGens;
+    bool hasChannelControl = false;
+    uint8_t chanColorSrc = 0, chanAlphaSrc = 0;
+    bool hasMaterialColor = false;
+    uint8_t materialColor[4]{};
+    bool hasSwapTable = false;
+    uint8_t swapTable[4]{};
+    std::vector<BrlytSRT> indirectSRTs;
+    std::vector<BrlytIndirectStage> indirectStages;
+    std::vector<std::array<uint8_t, 16>> tevStages;
+    bool hasAlphaCompare = false;
+    uint8_t alphaCond0 = 0, alphaCond1 = 0, alphaOp = 0, alphaVal0 = 0, alphaVal1 = 0;
+    bool hasBlendMode = false;
+    uint8_t blend[4]{};
+};
 
 class BrlytFile {
 public:
     float layoutWidth = 0, layoutHeight = 0;
     bool layoutCentered = false;
     std::vector<std::string> textures, fonts, materialNames;
+    std::vector<BrlytMaterial> materials;
     std::vector<BrlytPane> panes;
     std::vector<BrlytGroup> groups;
     std::string error;
 
     bool Open(const uint8_t* data, size_t size) {
-        textures.clear(); fonts.clear(); materialNames.clear(); panes.clear(); groups.clear();
+        textures.clear(); fonts.clear(); materialNames.clear(); materials.clear(); panes.clear(); groups.clear();
         error.clear();
         if (!data || size < 0x10 || BrMagic(data) != "RLYT") {
             error = "magic BRLYT non valido";
@@ -614,11 +650,107 @@ private:
             size_t entOff = 12 + (size_t)i * 4;
             if (entOff + 4 > secSize) break;
             uint32_t moffs = BrBe32(sec + entOff);
-            if (moffs + 20 > secSize) { materialNames.push_back(""); continue; }
+            BrlytMaterial mat;
+            if (moffs + 20 > secSize) {
+                materialNames.push_back("");
+                materials.push_back(mat);
+                continue;
+            }
             std::string name((const char*)sec + moffs, 20);
             size_t z = name.find('\0');
             if (z != std::string::npos) name.resize(z);
+            mat.name = name;
             materialNames.push_back(name);
+            const uint8_t* m = sec + moffs;
+            uint32_t avail = secSize - moffs;
+            auto need = [&](uint32_t off, uint32_t len) { return (uint64_t)off + len <= avail; };
+            if (!need(0, 0x40)) { materials.push_back(mat); continue; }
+            for (int c = 0; c < 4; ++c) {
+                mat.foreColor[c] = (int16_t)BrBe16(m + 0x14 + c * 2);
+                mat.backColor[c] = (int16_t)BrBe16(m + 0x1C + c * 2);
+                mat.colorReg3[c] = (int16_t)BrBe16(m + 0x24 + c * 2);
+            }
+            for (int c = 0; c < 4; ++c)
+                for (int b = 0; b < 4; ++b) mat.tevColor[c][b] = m[0x2C + c * 4 + b];
+            mat.flags = BrBe32(m + 0x3C);
+            const uint32_t flags = mat.flags;
+            uint32_t cur = 0x40;
+            auto readSRT = [&](BrlytSRT& s) {
+                if (!need(cur, 20)) return;
+                s.tx = BrBeFloat(m + cur); s.ty = BrBeFloat(m + cur + 4);
+                s.rotation = BrBeFloat(m + cur + 8);
+                s.sx = BrBeFloat(m + cur + 12); s.sy = BrBeFloat(m + cur + 16);
+                cur += 20;
+            };
+            const uint32_t nTexMaps = flags & 0xFu;
+            for (uint32_t k = 0; k < nTexMaps; ++k) {
+                if (!need(cur, 4)) break;
+                BrlytTextureMap tm;
+                tm.textureId = BrBe16(m + cur);
+                uint16_t setting = BrBe16(m + cur + 2);
+                tm.wrapS = (uint8_t)((setting >> 8) & 3u);
+                tm.wrapT = (uint8_t)(setting & 3u);
+                tm.minFilter = (uint8_t)((setting >> 10) & 7u);
+                tm.magFilter = (uint8_t)((setting >> 2) & 3u);
+                mat.textureMaps.push_back(tm);
+                cur += 4;
+            }
+            const uint32_t nSRTs = (flags >> 4) & 0xFu;
+            for (uint32_t k = 0; k < nSRTs; ++k) { BrlytSRT s; readSRT(s); mat.textureSRTs.push_back(s); }
+            const uint32_t nTexGens = (flags >> 8) & 0xFu;
+            for (uint32_t k = 0; k < nTexGens; ++k) {
+                if (!need(cur, 4)) break;
+                mat.texCoordGens.push_back({m[cur], m[cur + 1], m[cur + 2]});
+                cur += 4;
+            }
+            mat.hasChannelControl = ((flags >> 25) & 1u) != 0;
+            if (mat.hasChannelControl && need(cur, 4)) {
+                mat.chanColorSrc = m[cur];
+                mat.chanAlphaSrc = m[cur + 1];
+                cur += 4;
+            }
+            mat.hasMaterialColor = ((flags >> 27) & 1u) != 0;
+            if (mat.hasMaterialColor && need(cur, 4)) {
+                std::memcpy(mat.materialColor, m + cur, 4);
+                cur += 4;
+            }
+            mat.hasSwapTable = ((flags >> 12) & 1u) != 0;
+            if (mat.hasSwapTable && need(cur, 4)) {
+                std::memcpy(mat.swapTable, m + cur, 4);
+                cur += 4;
+            }
+            const uint32_t nIndSRTs = (flags >> 13) & 3u;
+            for (uint32_t k = 0; k < nIndSRTs; ++k) { BrlytSRT s; readSRT(s); mat.indirectSRTs.push_back(s); }
+            const uint32_t nIndStages = (flags >> 15) & 7u;
+            for (uint32_t k = 0; k < nIndStages; ++k) {
+                if (!need(cur, 4)) break;
+                mat.indirectStages.push_back({m[cur], m[cur + 1], m[cur + 2], m[cur + 3]});
+                cur += 4;
+            }
+            const uint32_t nTev = (flags >> 18) & 0x1Fu;
+            for (uint32_t k = 0; k < nTev; ++k) {
+                if (!need(cur, 16)) break;
+                std::array<uint8_t, 16> stage{};
+                std::memcpy(stage.data(), m + cur, 16);
+                mat.tevStages.push_back(stage);
+                cur += 16;
+            }
+            mat.hasAlphaCompare = ((flags >> 23) & 1u) != 0;
+            if (mat.hasAlphaCompare && need(cur, 4)) {
+                uint8_t conds = m[cur];
+                mat.alphaCond0 = (uint8_t)(conds & 0xFu);
+                mat.alphaCond1 = (uint8_t)((conds >> 4) & 0xFu);
+                mat.alphaOp = m[cur + 1];
+                mat.alphaVal0 = m[cur + 2];
+                mat.alphaVal1 = m[cur + 3];
+                cur += 4;
+            }
+            mat.hasBlendMode = ((flags >> 24) & 1u) != 0;
+            if (mat.hasBlendMode && need(cur, 4)) {
+                std::memcpy(mat.blend, m + cur, 4);
+                cur += 4;
+            }
+            materials.push_back(mat);
         }
     }
     void ParseGroup(const uint8_t* sec, uint32_t secSize) {
