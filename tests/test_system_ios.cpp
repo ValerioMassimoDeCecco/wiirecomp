@@ -272,7 +272,8 @@ void TestNet() {
     uint8_t hb[0x460]{};
     CHECK(net.IOCtl(0, 17, (const uint8_t*)"localhost", 10, hb, sizeof(hb)) == 0);
     CHECK(Rd32(hb + 0) == 0x80002000u + 0x10u);
-    CHECK(std::memcmp(hb + 0x10, "localhost", 9) == 0);
+    CHECK(hb[0x10] != 0); // h_name presente (il contenuto esatto varia per resolver/host)
+    CHECK(hb[0x110] == 127 && hb[0x111] == 0 && hb[0x112] == 0 && hb[0x113] == 1); // 127.0.0.1
 
     // GETADDRINFO localhost
     net.ioctlvGuestAddrs = {0x80000000u, 0x80000100u, 0x80001000u};
