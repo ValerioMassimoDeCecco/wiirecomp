@@ -58,8 +58,8 @@ che reimplementa le periferiche della console. La CPU del gioco è nativa; la pi
 
 **Conseguenza pratica:** il carico pesante non sta nella CPU del gioco ma nei sottosistemi
 emulati. Se un gioco non regge il frame rate, la causa tipica è il rasterizer software GX o il
-mixer AX, non il codice ricompilato — ed è la ragione per cui un backend GX su GPU è la voce
-più richiesta e più utile nella roadmap.
+mixer AX, non il codice ricompilato: il profilo espone questi costi in `gxProc`, `gxRast` e
+`gxTex`.
 
 ## 🛤️ Due percorsi di esecuzione (e perché la differenza conta)
 
@@ -211,9 +211,9 @@ in uso: un file generato da un altro gioco contiene funzioni e hook che non esis
 1. Avvia `build/Release/WiiRecomp_Studio.exe`.
 2. Trascina un file `.dol` all'interno della finestra oppure clicca sul pulsante **"Sfoglia..."**.
 3. Clicca su **"Avvia Ricompilazione e Build"**:
-   - Verrà eseguita la traduzione statica da PowerPC a C++.
-   - Verrà richiamato il compilatore MSVC per generare il binario nativo Windows.
-   - Tutti i passaggi e l'output della compilazione appariranno in tempo reale nel box console inferiore.
+   - Il sistema esegue la traduzione statica da PowerPC a C++.
+   - Il sistema richiama il compilatore MSVC per generare il binario nativo Windows.
+   - Tutti i passaggi e l'output della compilazione appaiono in tempo reale nel box console inferiore.
 4. Una volta completata la procedura, clicca sul pulsante **"Avvia Gioco Ricompilato"** per eseguire direttamente il gioco.
 
 Il pulsante **"Converti in EXE Windows"** è invece il percorso B descritto in *🛤️ Due percorsi di
@@ -339,8 +339,8 @@ compatibilità perché non ci sono ancora dati sufficienti: [docs/COMPATIBILITY.
 spiega cosa serve per aggiungerne uno.
 
 **"Il codice è scritto dall'AI?"**
-Trasparenza sullo sviluppo: sezione in preparazione. La risposta sarà pubblicata qui con i fatti
-verificabili (test, log, commit) che la sostengono.
+Trasparenza sullo sviluppo: sezione in preparazione. La domanda è aperta; la risposta non è
+ancora stata scritta.
 
 **"Come faccio a verificare invece di fidarmi?"**
 [Come verificare da soli](#-come-verificare-da-soli).
