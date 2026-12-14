@@ -21,8 +21,8 @@
   },
   "summary": {
     "total": 60,
-    "done": 40,
-    "wip": 17,
+    "done": 42,
+    "wip": 15,
     "todo": 3
   },
   "items": [
@@ -107,7 +107,7 @@
       "category": "CPU Broadway (PowerPC 750CL)",
       "name": "Cache e locked cache",
       "description": "dcbz, dcbz_l, dcbf, icbi",
-      "status": "wip",
+      "status": "done",
       "evidence": [
         "include/wii_runtime.hpp (PPC_Dcbz)",
         "include/ppc_lifter.hpp (dcbz/dcbz_l; icbi calls jit.InvalidateRange)",
@@ -120,7 +120,7 @@
       "category": "CPU Broadway (PowerPC 750CL)",
       "name": "Eccezioni e interrupt",
       "description": "decrementer, external, FPU unavailable",
-      "status": "wip",
+      "status": "done",
       "evidence": [
         "include/wii_runtime.hpp (CheckPendingInterrupts: DEC at 0x80000900, external at 0x80000500; PPC_SystemCall, PPC_CheckTrap, PPC_HandleRfi)",
         "docs/evidence/fifa15-run.log ([IRQ] DEC and ExtInt delivered)"

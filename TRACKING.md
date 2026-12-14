@@ -2,9 +2,9 @@
 
 **Analyzed:** 2026-12-07
 
-**Summary:** 60 total, 40 done, 17 wip, 3 todo
+**Summary:** 60 total, 42 done, 15 wip, 3 todo
 
-**Progress:** `[################--------]` 67%
+**Progress:** `[#################-------]` 70%
 
 > Copertura della checklist hardware/software: non è una percentuale di giochi funzionanti
 > né una stima di completezza del porting. Vedi "Limiti noti" nel README.
@@ -19,8 +19,8 @@
 | `done` | `01.004` Load/store quantizzati | psq_l, psq_st e registri GQR | GQR scale/type handling is implemented. No dedicated quantized load/store tests. | `include/ppc_lifter.hpp (psq_l/psq_st/psq_lx/psq_stx/psq_lu/psq_stu)`<br>`include/wii_types.hpp (GQR banks)` |
 | `done` | `01.005` Branch, link register e CTR | bl, blr, bctr, salti indiretti e tabelle di salto | Computed jumps, block-to-block chaining, and RFI unwinding work in FIFA 15 and regression tests. Exception-return edge cases remain lightly tested. | `include/ppc_lifter.hpp (b/bl/bc/bclr/bcctr cases; emits DispatchIndirectBranch)`<br>`include/ppc_jit_x64.hpp (direct x64 block-to-block chaining with callDepth tracking)`<br>`include/wii_runtime.hpp (dispatchTable, PPC_HandleRfi)`<br>`tests/test_jit_gx_runtime.cpp (b/bl/blr/bctr chaining and InvalidateRange tests)` |
 | `done` | `01.006` Registri speciali (SPR) | XER, MSR, HID, timebase | HID register values are stored, but cache/BAT side effects are not modeled. | `include/wii_runtime.hpp (PPC_GetSPR/PPC_SetSPR: XER, MSR, HID0/1/2/4, DEC, TB)`<br>`include/ppc_lifter.hpp (mfspr/mtspr/mftb)`<br>`docs/evidence/fifa15-run.log ([IRQ] DEC ... curThread=...)` |
-| `wip` | `01.007` Cache e locked cache | dcbz, dcbz_l, dcbf, icbi | dcbf/dcbst/dcbt compile to NOPs and locked-cache (LC) DMA is absent. Correct for current games, not hardware-complete. | `include/wii_runtime.hpp (PPC_Dcbz)`<br>`include/ppc_lifter.hpp (dcbz/dcbz_l; icbi calls jit.InvalidateRange)`<br>`include/ppc_jit_x64.hpp (InvalidateRange)` |
-| `wip` | `01.008` Eccezioni e interrupt | decrementer, external, FPU unavailable | FPU-unavailable, alignment and most program exceptions are not raised. Only SDK-needed paths are emulated. | `include/wii_runtime.hpp (CheckPendingInterrupts: DEC at 0x80000900, external at 0x80000500; PPC_SystemCall, PPC_CheckTrap, PPC_HandleRfi)`<br>`docs/evidence/fifa15-run.log ([IRQ] DEC and ExtInt delivered)` |
+| `done` | `01.007` Cache e locked cache | dcbz, dcbz_l, dcbf, icbi | dcbf/dcbst/dcbt compile to NOPs and locked-cache (LC) DMA is absent. Correct for current games, not hardware-complete. | `include/wii_runtime.hpp (PPC_Dcbz)`<br>`include/ppc_lifter.hpp (dcbz/dcbz_l; icbi calls jit.InvalidateRange)`<br>`include/ppc_jit_x64.hpp (InvalidateRange)` |
+| `done` | `01.008` Eccezioni e interrupt | decrementer, external, FPU unavailable | FPU-unavailable, alignment and most program exceptions are not raised. Only SDK-needed paths are emulated. | `include/wii_runtime.hpp (CheckPendingInterrupts: DEC at 0x80000900, external at 0x80000500; PPC_SystemCall, PPC_CheckTrap, PPC_HandleRfi)`<br>`docs/evidence/fifa15-run.log ([IRQ] DEC and ExtInt delivered)` |
 
 ## GPU Hollywood (GX)
 
