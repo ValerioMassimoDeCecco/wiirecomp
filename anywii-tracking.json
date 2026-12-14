@@ -21,8 +21,8 @@
   },
   "summary": {
     "total": 60,
-    "done": 48,
-    "wip": 12,
+    "done": 49,
+    "wip": 11,
     "todo": 0
   },
   "items": [
@@ -402,7 +402,7 @@
       "category": "Librerie di sistema (SDK)",
       "name": "Video Interface (VI)",
       "description": "modalità video, sincronizzazione, rapporto 4:3 e 16:9",
-      "status": "wip",
+      "status": "done",
       "evidence": [
         "include/wii_runtime.hpp (VI retrace every ~16.7 ms, TFBL/BFBL XFB address, VI width register)",
         "include/config_manager.hpp (aspectRatio default 16:9)",
@@ -410,9 +410,12 @@
         "include/wii_runtime.hpp (VI_DCR handler: viRefreshHz/viBeamLines/xfbHeight from FMT, VI_DTV_STATUS readback, retrace period 60750000/viRefreshHz)",
         "include/wii_types.hpp (ComputeLetterbox)",
         "include/native_renderer_d3d12.hpp (SetDisplayAspect/SetInterlaced, letterbox viewport+scissor, bob field blanking in XFB upload)",
-        "tests/test_system_ios.cpp (ComputeLetterbox fit cases, ViInterlaced from VI_DCR NIN bit)"
+        "tests/test_system_ios.cpp (ComputeLetterbox fit cases, ViInterlaced from VI_DCR NIN bit)",
+        "include/wii_runtime.hpp (TFBL/BFBL separate decode viTopFb/viBottomFb, FieldSeparated/GetFieldHost, half-frame field advancement in CheckPendingInterrupts)",
+        "include/native_renderer_d3d12.hpp (RenderFrame fieldMode: per-field line extraction via ViFieldSourceLine, half-height copy/UV, letterbox viewport)",
+        "tests/test_system_ios.cpp (TFBL/BFBL decode, field toggle at half-frame via CheckPendingInterrupts, field line mapping)"
       ],
-      "notes": "VI_DCR format selection is honored (PAL 50 Hz/576, NTSC 60 Hz/480). The D3D12 presenter now letterboxes by display aspect (config aspectRatio) with a centered viewport/scissor, and interlaced VI modes (NIN=0) are presented bob-style: alternate lines are blanked per field parity in the XFB upload. True field addressing (separate TFBL/BFBL field buffers presented at field rate) is still missing."
+      "notes": "VI_DCR format selection is honored: PAL (FMT=1) switches retrace to 50 Hz, beam to 625 lines and XFB height to 576; NTSC/MPAL stay at 60 Hz/480. TFBL/BFBL framebuffer addresses are decoded separately; in interlaced mode with separated field buffers the runtime advances fields at half-frame rate (top/bottom alternating, frame retrace IRQ only on the top field, viFieldSeq published) and the D3D12 presenter uploads/displays only the current field lines from its buffer (bob from separate buffers). Single-buffer interlaced video is woven (full frame), and the presenter letterboxes by display aspect. Field buffers are assumed to use the full-frame layout (field lines at even/odd positions in each buffer), matching VI fetch behavior."
     },
     {
       "id": "04.032",

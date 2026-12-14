@@ -496,14 +496,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         // Rendering continuo con D3D12: presenta XFB solo quando cambia o a ~60Hz max
         static ULONGLONG s_LastPresentMs = 0;
         static uint64_t s_LastRenderedXfbSeq = ~0ULL;
+        static uint64_t s_LastFieldSeq = 0;
         const uint64_t curXfbSeq = g_Memory.xfbSeq.load(std::memory_order_acquire);
         const ULONGLONG nowTick = GetTickCount64();
         const bool xfbChanged = (curXfbSeq != s_LastRenderedXfbSeq);
-        if (g_Renderer.device && (xfbChanged || (nowTick - s_LastPresentMs) >= 16ULL)) {
+        const bool fieldMode = g_Memory.ViInterlaced() && g_Memory.FieldSeparated();
+        const uint64_t curFieldSeq = fieldMode ? g_Memory.viFieldSeq.load(std::memory_order_acquire) : 0;
+        const bool fieldChanged = fieldMode && curFieldSeq != s_LastFieldSeq;
+        if (g_Renderer.device && (xfbChanged || fieldChanged || (nowTick - s_LastPresentMs) >= 16ULL)) {
             g_Renderer.SetDisplayAspect(g_Config.aspectRatio);
-            g_Renderer.SetInterlaced(g_Memory.ViInterlaced());
+            g_Renderer.SetInterlaced(g_Memory.ViInterlaced() && !fieldMode);
+            s_LastFieldSeq = curFieldSeq;
             uint64_t ur0 = ProfUs();
-            g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer, g_Memory.GetXfbHost(), g_Memory.xfbWidth, g_Memory.xfbHeight, curXfbSeq);
+            g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer,
+                                   fieldMode ? g_Memory.GetFieldHost() : g_Memory.GetXfbHost(),
+                                   g_Memory.xfbWidth, g_Memory.xfbHeight, curXfbSeq,
+                                   fieldMode, g_Memory.viCurrentFieldTop);
             g_Prof.usUiRender += ProfUs() - ur0;
             g_Prof.uiFrames++;
             s_LastPresentMs = nowTick;

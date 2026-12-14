@@ -576,6 +576,40 @@ void TestViLetterbox() {
     std::printf("ok: VI letterbox/interlace\n");
 }
 
+void TestViFieldAddressing() {
+    auto& rt = g_Memory;
+    rt.disc.isOpen = true;
+    // TFBL/BFBL separati via scritture 32-bit (FBB diretto, POFF=0)
+    rt.HandleMMIO_Write(0xCC00201C, 0x00040000u, 4);
+    rt.HandleMMIO_Write(0xCC002024, 0x00050000u, 4);
+    CHECK(rt.viTopFb == 0x40000u && rt.viBottomFb == 0x50000u && rt.FieldSeparated());
+
+    // Interlacciato (PAL, NIN=0): i campi avanzano a meta' frame
+    rt.HandleMMIO_Write(0xCC002002, 0x0100, 2);
+    CHECK(rt.ViInterlaced());
+    PPCContext ctx{};
+    ctx.msr = 0x8000u;
+    ctx.pc = 0x80004000u;
+    const uint64_t seq0 = rt.viFieldSeq.load();
+    rt.lastViTbTicks = GetTimeBaseTicks() - 3000000;
+    rt.CheckPendingInterrupts(&ctx);
+    CHECK(rt.viFieldSeq.load() == seq0 + 1 && rt.viCurrentFieldTop && rt.CurrentFieldAddress() == 0x40000u);
+    CHECK(rt.GetFieldHost() == rt.GuestToHost(0x40000u, rt.XfbBytes()));
+    rt.lastViTbTicks = GetTimeBaseTicks() - 3000000;
+    rt.CheckPendingInterrupts(&ctx);
+    CHECK(rt.viFieldSeq.load() == seq0 + 2 && !rt.viCurrentFieldTop && rt.CurrentFieldAddress() == 0x50000u);
+
+    // Mapping righe campo
+    CHECK(ViFieldRows(576) == 288 && ViFieldRows(480) == 240);
+    CHECK(ViFieldSourceLine(0, true) == 0 && ViFieldSourceLine(0, false) == 1);
+    CHECK(ViFieldSourceLine(3, true) == 6 && ViFieldSourceLine(3, false) == 7);
+
+    // TFBL == BFBL: non separati (weave da singolo buffer)
+    rt.HandleMMIO_Write(0xCC002024, 0x00040000u, 4);
+    CHECK(!rt.FieldSeparated());
+    std::printf("ok: VI field addressing\n");
+}
+
 int main() {
     TestMotionPlus();
     TestSdio();
@@ -587,6 +621,7 @@ int main() {
     TestNcd();
     TestMii();
     TestViLetterbox();
+    TestViFieldAddressing();
     std::printf("ALL SYSTEM-IOS TESTS PASSED\n");
     return 0;
 }

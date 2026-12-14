@@ -345,7 +345,8 @@ public:
 
     // Renderizza il framebuffer nativo Wii (XFB) con VSync.
     void RenderFrame(const std::vector<UniversalVertex>& vertices, const uint8_t* xfb = nullptr,
-                     uint32_t fbWidth = 640, uint32_t fbHeight = 480, uint64_t xfbSeq = 0) {
+                     uint32_t fbWidth = 640, uint32_t fbHeight = 480, uint64_t xfbSeq = 0,
+                     bool fieldMode = false, bool fieldIsTop = true) {
         (void)vertices;
         (void)xfbSeq;
         if (!device || !swapChain || !commandAllocator || !commandList) return;
@@ -375,20 +376,25 @@ public:
                     auto ClampU8 = [](int v) -> uint32_t {
                         return (uint32_t)((v < 0) ? 0 : ((v > 255) ? 255 : v));
                     };
-                    for (uint32_t y = 0; y < fbHeight; ++y) {
+                    const uint32_t rowsToCopy = fieldMode ? ViFieldRows(fbHeight) : fbHeight;
+                    for (uint32_t y = 0; y < rowsToCopy; ++y) {
                         uint32_t* pDst = pDstBase + y * dstStrideWords;
-                        if (interlaced && ((y & 1u) != fieldParity)) {
+                        const uint8_t* lineSrc = fieldMode
+                            ? xfb + (size_t)ViFieldSourceLine(y, fieldIsTop) * fbWidth * 2
+                            : pSrc;
+                        if (!fieldMode && interlaced && ((y & 1u) != fieldParity)) {
                             // Bob: riga appartenente all'altro campo (presentazione interlacciata)
                             for (uint32_t x = 0; x < fbWidth; ++x) pDst[x] = 0xFF000000u;
                             pSrc += (size_t)fbWidth * 2;
                             continue;
                         }
+                        const uint8_t* q = lineSrc;
                         for (uint32_t x = 0; x + 1 < fbWidth; x += 2) {
-                            uint32_t y0 = pSrc[0];
-                            uint32_t u  = pSrc[1];
-                            uint32_t y1 = pSrc[2];
-                            uint32_t v  = pSrc[3];
-                            pSrc += 4;
+                            uint32_t y0 = q[0];
+                            uint32_t u  = q[1];
+                            uint32_t y1 = q[2];
+                            uint32_t v  = q[3];
+                            q += 4;
 
                             if ((y0 | u | y1 | v) == 0) {
                                 pDst[x]     = 0xFF000000u;
@@ -416,6 +422,7 @@ public:
                                           (ClampU8((y1c + cg) >> 8) << 8) |
                                           ClampU8((y1c + cr) >> 8);
                         }
+                        if (!fieldMode) pSrc = q;
                     }
                     xfbUpload->Unmap(0, nullptr);
 
@@ -442,7 +449,7 @@ public:
                     srcLoc.PlacedFootprint.Footprint.Depth = 1;
                     srcLoc.PlacedFootprint.Footprint.RowPitch = MAX_XFB_ROW_PITCH;
 
-                    D3D12_BOX srcBox = { 0, 0, 0, fbWidth, fbHeight, 1 };
+                    D3D12_BOX srcBox = { 0, 0, 0, fbWidth, fieldMode ? ViFieldRows(fbHeight) : fbHeight, 1 };
                     commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
 
                     bCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -475,7 +482,8 @@ public:
             ID3D12DescriptorHeap* ppHeaps[] = { srvHeap };
             commandList->SetDescriptorHeaps(1, ppHeaps);
             commandList->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
-            float uvConsts[4] = { (float)fbWidth / (float)MAX_XFB_TEX_W, (float)fbHeight / (float)MAX_XFB_TEX_H, 0.0f, 0.0f };
+            float uvConsts[4] = { (float)fbWidth / (float)MAX_XFB_TEX_W,
+                                  (float)(fieldMode ? ViFieldRows(fbHeight) : fbHeight) / (float)MAX_XFB_TEX_H, 0.0f, 0.0f };
             commandList->SetGraphicsRoot32BitConstants(1, 4, uvConsts, 0);
 
             float lbX = 0, lbY = 0, lbW = (float)width, lbH = (float)height;
@@ -489,7 +497,7 @@ public:
             commandList->DrawInstanced(3, 1, 0, 0);
         }
 
-        if (interlaced) fieldParity ^= 1u;
+        if (interlaced && !fieldMode) fieldParity ^= 1u;
 
         // Transizione di ritorno a Present
         barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;

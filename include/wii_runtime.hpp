@@ -133,6 +133,18 @@ public:
     bool viConfigured = false;
     // Interlacciato solo se VI_DCR e' stato scritto e NIN (bit2) e' 0
     bool ViInterlaced() const { return viConfigured && (viDisplayControl & 0x0004u) == 0; }
+    // Indirizzamento campi VI: TFBL/BFBL decodificati separatamente; in
+    // interlacciato i campi sono presentati a meta' frame (top/bottom alternati).
+    uint32_t viTopFb = 0, viBottomFb = 0;
+    bool viNextFieldTop = true;
+    bool viCurrentFieldTop = true;
+    std::atomic<uint64_t> viFieldSeq{0};
+    bool FieldSeparated() const { return viTopFb != 0 && viBottomFb != 0 && viTopFb != viBottomFb; }
+    uint32_t CurrentFieldAddress() const { return viCurrentFieldTop ? viTopFb : viBottomFb; }
+    const uint8_t* GetFieldHost() const {
+        uint32_t a = CurrentFieldAddress();
+        return a ? GuestToHost(a, XfbBytes()) : nullptr;
+    }
     uint32_t aiSampleCnt = 0;
     uint32_t aiItTarget = 0;
     SiPadInput siPadInput[4]{};
@@ -288,6 +300,10 @@ public:
         viRefreshHz = 60;
         viBeamLines = 525;
         viConfigured = false;
+        viTopFb = viBottomFb = 0;
+        viNextFieldTop = true;
+        viCurrentFieldTop = true;
+        viFieldSeq.store(0, std::memory_order_relaxed);
         axLastMainVolume = 0x8000;
         axLastAuxVolumes[0] = axLastAuxVolumes[1] = axLastAuxVolumes[2] = 0x8000;
         axCompressorPos = 0;
@@ -2001,12 +2017,18 @@ public:
                 mmioStore[(addr & 0xFFFF) >> 1] = (uint16_t)val;
             }
             // Decodifica su scrittura 32-bit o scrittura di una meta' se entrambe sono coerenti
-            if (isTop && (addr == 0xCC00201E || val > 0xFFFF || (mmioStore[0x201E >> 1] & 0xFFFFu) != 0)) {
-                uint32_t hi = mmioStore[0x201C >> 1] & 0xFFFFu;
-                uint32_t lo = mmioStore[0x201E >> 1] & 0xFFFFu;
+            const bool isLoHalf = isTop ? (addr == 0xCC00201E) : (addr == 0xCC002026);
+            if (isLoHalf || val > 0xFFFF || (mmioStore[(base + 2) >> 1] & 0xFFFFu) != 0) {
+                uint32_t hi = mmioStore[base >> 1] & 0xFFFFu;
+                uint32_t lo = mmioStore[(base + 2) >> 1] & 0xFFFFu;
                 uint32_t fbb = ((hi & 0x00FFu) << 16) | lo;
                 uint32_t decoded = (hi & 0x1000u) ? (fbb << 5) : fbb;
-                SetXfbAddress(decoded, "registro VI");
+                if (isTop) {
+                    viTopFb = decoded;
+                    SetXfbAddress(decoded, "registro VI");
+                } else {
+                    viBottomFb = decoded;
+                }
             }
             return;
         }
@@ -2470,12 +2492,29 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
     if (!disc.isOpen || deliveringIrq || !(ctx->msr & 0x8000u)) return;
 
     uint64_t nowTb = GetTimeBaseTicks();
-    if (nowTb - lastViTbTicks >= (60750000ULL / (viRefreshHz ? viRefreshHz : 60u))) {
-        lastViTbTicks = nowTb;
-        piIntSr |= 0x00000100u; // VI Retrace Interrupt
-        mmioStore[0x2030 >> 1] |= 0x8000u; // VI_DI0.INT asserted
-        beamPos = 1u;
-        PumpSiPoll();
+    {
+        const uint64_t framePeriod = 60750000ULL / (viRefreshHz ? viRefreshHz : 60u);
+        const bool fields = ViInterlaced() && FieldSeparated();
+        const uint64_t period = fields ? framePeriod / 2 : framePeriod;
+        if (nowTb - lastViTbTicks >= period) {
+            lastViTbTicks = nowTb;
+            if (fields) {
+                viCurrentFieldTop = viNextFieldTop;
+                viNextFieldTop = !viNextFieldTop;
+                viFieldSeq.fetch_add(1, std::memory_order_release);
+                if (viCurrentFieldTop) {
+                    piIntSr |= 0x00000100u; // VI Retrace Interrupt solo a inizio frame (campo top)
+                    mmioStore[0x2030 >> 1] |= 0x8000u;
+                    beamPos = 1u;
+                    PumpSiPoll();
+                }
+            } else {
+                piIntSr |= 0x00000100u; // VI Retrace Interrupt
+                mmioStore[0x2030 >> 1] |= 0x8000u; // VI_DI0.INT asserted
+                beamPos = 1u;
+                PumpSiPoll();
+            }
+        }
     }
 
     // Pump /dev/usb/oh1/57e/305 (Wii BT HCI/ACL + periodic Wiimote HID reports) + deferred /dev/di replies

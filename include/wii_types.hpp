@@ -245,4 +245,10 @@ inline bool ComputeLetterbox(uint32_t winW, uint32_t winH, float srcAspect,
     return true;
 }
 
+// Mapping riga di output (campo) -> riga sorgente nel buffer del campo.
+inline uint32_t ViFieldRows(uint32_t fbHeight) { return (fbHeight + 1u) / 2u; }
+inline uint32_t ViFieldSourceLine(uint32_t fieldRow, bool isTop) {
+    return fieldRow * 2u + (isTop ? 0u : 1u);
+}
+
 } // namespace WiiPort
