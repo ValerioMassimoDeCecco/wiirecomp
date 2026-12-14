@@ -304,9 +304,9 @@ void TestTplBrres() {
     Put32(m, 0x10 + 2 * 4, 0x1A0);  // positions group
     Put32(m, 0x10 + 8 * 4, 0x280);  // materials group
     Put32(m, 0x10 + 10 * 4, 0x780); // objects group
-    Put32(m, 0x48, 0xF8);           // stringOffset (nome modello pooled a 0xF4)
-    Put32(m, 0xF4, 7);
-    std::memcpy(&m[0xF8], "testmdl", 7);
+    Put32(m, 0x48, 0x86C);          // stringOffset (nome modello pooled, len a 0x868)
+    Put32(m, 0x868, 7);
+    std::memcpy(&m[0x86C], "testmdl", 7);
     // props @0x4C
     Put32(m, 0x4C, 0x40);
     Put32(m, 0x50, (uint32_t)-0x4C);
