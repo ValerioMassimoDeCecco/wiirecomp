@@ -303,8 +303,8 @@ void TestKd() {
     uint64_t uid = ((uint64_t)Rd32(out + 4) << 32) | Rd32(out + 8);
     CHECK(uid != 0 && Rd32(out + 12) == 1u);
     CHECK(kd.IOCtl(0, 0x04, nullptr, 0, out, 12) == 0);           // GET_TIME_TRIGGERS
-    uint8_t small[4]{};
-    CHECK(kd.IOCtl(0, 0x04, nullptr, 0, small, 4) == -4);
+    uint8_t smallBuf[4]{};
+    CHECK(kd.IOCtl(0, 0x04, nullptr, 0, smallBuf, 4) == -4);
     std::printf("ok: KD\n");
 }
 
