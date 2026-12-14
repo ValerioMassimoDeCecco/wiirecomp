@@ -133,7 +133,8 @@ wiirecomp/
 │   ├── ppc_jit_x64.hpp           # JIT x86-64 dei blocchi PowerPC (fallback dei salti indiretti, runtime 2-click)
 │   ├── dol_loader.hpp            # Parser del formato eseguibile Nintendo (.DOL)
 │   ├── rel_loader.hpp            # Parser e linker a runtime per moduli rilocabili (.REL)
-│   ├── rel_runtime.hpp           # Runtime dei moduli REL caricati a runtime
+│   ├── rel_runtime.hpp           # Runtime dei moduli REL/RSO caricati a runtime
+│   ├── rso_loader.hpp            # Loader moduli RSO (relocazioni + symbol table)
 │   ├── gx_fifo.hpp               # CP/GX FIFO, XF/TEV/texture e rasterizer software su CPU
 │   ├── ios_ipc.hpp               # Gestore richieste IPC verso Starlet/IOS (/dev/di, /dev/fs)
 │   ├── iso_fs_reader.hpp         # Virtual File System (VFS) e parser delle immagini disco Wii
@@ -315,8 +316,11 @@ scelta: sarà indicata in un file `LICENSE`.
   zero device: i device USB host reali (strumenti, Wii Speak, storage) non sono
   collegati (05.036, 05.038 `wip`). MotionPlus, accelerometro (inclinazione/shake
   sintetici da mouse e stick) e accelerometro Nunchuk sono implementati (06.042–06.045 `done`).
-* **NAND/update partition non supportati:** nessuna installazione di titoli, ARC o canali
-  (X003); i salvataggi vanno nella cartella locale `nand/`.
+* **NAND/update partition non supportati:** nessuna installazione di titoli o canali
+  (X003); i salvataggi vanno nella cartella locale `nand/`. I parser per archivi
+  ARC/U8, texture TPL e directory BRRES esistono lato host (`u8_archive.hpp`,
+  `tpl_parser.hpp`), ma i contenuti interni BRRES (modelli/animazioni/layout) non
+  sono decodificati (04.032, 04.033 `wip`).
 * **Nessuna suite di regressione per sottosistema:** esistono harness (`tools/test_emu.py`,
   `test_ctest` su REL/Wiimote/WiiPack/JIT-GX) ma non una suite homebrew completa (07.050 `wip`).
 

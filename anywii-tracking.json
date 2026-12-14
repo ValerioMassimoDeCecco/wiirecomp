@@ -22,8 +22,8 @@
   "summary": {
     "total": 60,
     "done": 48,
-    "wip": 11,
-    "todo": 1
+    "wip": 12,
+    "todo": 0
   },
   "items": [
     {
@@ -353,11 +353,13 @@
       "description": "relocation e collegamento dinamico",
       "status": "wip",
       "evidence": [
-        "include/rel_loader.hpp (RelModuleLoader::Parse/Apply: sezioni, import table, ADDR32/ADDR16_LO/HI/HA/ADDR24/ADDR16/ADDR14/REL24/REL14 + BRTAKEN, codici 201/202/203)",
-        "include/rel_runtime.hpp (LoadRelModuleFromMemory/LoadRelModuleFromDisc: copia in MEM2, rilocazione, prolog via DispatchIndirectBranch)",
-        "tools/generate_test_rel.py + tests/test_rel_loader.cpp (14 rilocazioni verificate, test eseguito)"
+        "include/rel_loader.hpp (RelModuleLoader::Parse/Apply)",
+        "include/rso_loader.hpp (RsoModuleLoader::Parse/Apply/GetExports: internal+external reloc tables, BE24 symbol ids, import/export symbol tables)",
+        "include/rel_runtime.hpp (LoadRelModuleFromMemory/LoadRelModuleFromDisc, LoadRsoModuleFromMemory/LoadRsoModuleFromDisc, LoadSelExportsFromMemory, RsoExportRegistry)",
+        "tools/generate_test_rel.py + tests/test_rel_loader.cpp",
+        "tests/test_asset_formats.cpp (synthetic RSO internal/external relocations, exports, unresolved import count)"
       ],
-      "notes": "REL support is wired and tested with a synthetic module (all supported relocation types land at the expected addresses). RSO support is still missing. Loading a real game REL and calling its prolog on the FIFA 15 disc has not been exercised yet."
+      "notes": "REL support is wired and tested with a synthetic module (all supported relocation types land at the expected addresses). RSO support is now implemented too (RsoModuleLoader: internal/external relocation tables, export/import symbol tables resolved by name through a shared registry seeded from loaded RSOs and the DOL SEL table; LoadRsoModuleFromMemory/Disc in rel_runtime). Loading a real game REL/RSO and calling its prolog on the FIFA 15 disc has not been exercised yet (FIFA 15 uses no REL/RSO modules)."
     },
     {
       "id": "04.028",
@@ -418,18 +420,24 @@
       "evidence": [
         "include/ios_ipc.hpp (DeviceDiscInterface /dev/di sector reads)",
         "include/iso_fs_reader.hpp (FST VFS) and include/wbfs_reader.hpp (WBFS/ISO + AES partition)",
+        "include/u8_archive.hpp (U8Archive: node/string tables, directory walk, ReadFile)",
+        "tests/test_asset_formats.cpp (synthetic U8/ARC tree traversal and file reads)",
         "docs/evidence/fifa15-run.log (diRead and FST files loaded from FIFA wbfs)"
       ],
-      "notes": "DVD/FST and WBFS work. ARC archives are not parsed and only the DATA partition is mounted."
+      "notes": "DVD/FST and WBFS work. U8/ARC archives can be listed and read with the runtime U8Archive parser; games normally parse ARC files themselves from disc data already served via /dev/di. Only the DATA partition is mounted (no update partition)."
     },
     {
       "id": "04.033",
       "category": "Librerie di sistema (SDK)",
       "name": "Formati asset",
       "description": "TPL, BRRES, BRLYT, U8",
-      "status": "todo",
-      "evidence": [],
-      "notes": "No TPL/BRRES/BRLYT/U8 parsers. GX textures are decoded from guest memory, so container-level asset support is absent."
+      "status": "wip",
+      "evidence": [
+        "include/tpl_parser.hpp (TplFile: header/descriptor table, image+palette headers, texture size computation; BrresFile chunk directory + MDAT sub-chunk listing)",
+        "include/u8_archive.hpp (U8Archive)",
+        "tests/test_asset_formats.cpp (synthetic TPL with 2 textures + palettes, BRRES FLEN/MDAT/TEX0 directory)"
+      ],
+      "notes": "Host-side parsers implemented: TPL (texture descriptors with formats/sizes and CI palettes), U8/ARC archives, and BRRES container directory (chunk listing incl. MDAT sub-chunks such as TEX0 and the LYT0/BRLYT chunk). BRRES inner model/animation/layout chunk contents are not yet decoded; GX textures from guest memory remain the runtime path used by games."
     },
     {
       "id": "05.034",
