@@ -1,5 +1,11 @@
 # Specifica Architetturale Completa: Ricompilatore Universale Wii per Windows
 
+> **Natura del documento:** specifica di progetto (*design spec*). Descrive l'architettura
+> prevista e i dettagli hardware che il runtime deve riprodurre; **non** è una descrizione
+> dello stato di implementazione. Lo stato reale è in [TRACKING.md](../TRACKING.md); la
+> composizione effettiva in
+> [README → Che cosa viene eseguito davvero](../README.md#-che-cosa-viene-eseguito-davvero).
+
 Questa specifica mappa in modo esaustivo tutti i componenti hardware, formati binari, registri MMIO, protocolli di sistema e istruzioni della console Nintendo Wii necessari per realizzare un **ricompilatore statico universale (AOT)** e un **runtime nativo Windows a basso livello**.
 
 ---
@@ -16,6 +22,10 @@ La Wii (Broadway) adotta uno spazio di indirizzamento a 32-bit big-endian. La me
 | `0x90000000` - `0x93FFFFFF` | `0xD0000000` - `0xD3FFFFFF` | `0x10000000` | 64 MB | **MEM2**: GDDR3 aggiuntiva (accessibile via bus Hollywood) |
 | — | `0xCC000000` - `0xCC008003` | `0x0C000000` | 32 KB | **MMIO Legacy (GameCube / Flipper)**: Registri hardware GPU/Audio/Interrupt |
 | — | `0xCD000000` - `0xCD000100` | `0x0D000000` | ~1 KB | **MMIO Hollywood / IPC**: Interfaccia di comunicazione con Starlet (IOS) |
+
+> **Nota implementativa:** MEM1 fisica della console è 24 MB, ma il runtime ne alloca 128 MB
+> (`MEM1_SIZE` in `include/wii_runtime.hpp`) e sposta l'arena oltre i 24 MB via patch delle
+> variabili SDA. La tabella descrive la mappa fisica, non la dimensione del buffer host.
 
 ---
 
@@ -161,6 +171,9 @@ Ogni chiamata `open` su un device deve essere gestita dal dispatcher nativo:
 | `/dev/net/kd/request` | **WiiConnect24 / Wi-Fi** | Restituisce codice offline o emula socket WinSock2 |
 | `/dev/aes` & `/dev/sha` | **Acceleratore Crittografico Hardware** | Risolto nativamente con Windows Cryptography API (BCrypt) |
 
+> **Nota implementativa:** questi device non eseguono il microkernel ARM dello Starlet: sono
+> reimplementati ad alto livello (HLE) in C++ in `include/ios_ipc.hpp`.
+
 ---
 
 ## 3. PowerPC 750CL "Broadway": Set Istruzioni e Paired-Single SIMD
@@ -274,6 +287,11 @@ enum RelType : uint8_t {
 ## 5. Implementazione del Core di Dispatch e Memoria Nativa
 
 Ecco il codice C++ fondamentale del **Controller di Memoria e della Global Dispatch Table** che costituisce la colonna portante del runtime:
+
+> **Esempio didattico semplificato.** Nel runtime reale (`include/wii_runtime.hpp`,
+> `DispatchIndirectBranch`) un salto indiretto non registrato **non** aborta: passa al JIT
+> (`include/ppc_jit_x64.hpp`, `RunOrCompile`) e solo se anche il JIT recede usa l'interprete.
+> Il ramo `abort()` qui sotto descrive un caso limite, non il comportamento attuale.
 
 ```cpp
 #include <cstdint>
@@ -393,4 +411,4 @@ Per completare la generazione del codice C++ da PowerPC a x86_64, il traduttore 
 1. **Integer Unit**: 32 GPR (`r0`-`r31`), flag di Condition Register (`cr0`-`cr7`), `xer`, `lr`, `ctr`.
 2. **Paired-Single SIMD**: Caricamenti e scritture quantizzate basate su `GQR0`-`GQR7`, calcolo scalare e vettoriale su `f0`-`f31`.
 3. **Infrastruttura di Branch**: Mappatura diretta dei branch condizionali locali (`bc`, `bdnz`) e reindirizzamento dei branch indiretti (`bctr`, `bctrl`) attraverso la `GlobalDispatchTable`.
-4. **Scrittura Diretta su WGPIPE (`0xCC008000`)**: Trasformazione delle sequenze di invio vertici in comandi stream diretti verso il backend DirectX 12 / Vulkan.
+4. **Scrittura Diretta su WGPIPE (`0xCC008000`)**: Trasformazione delle sequenze di invio vertici in comandi per il rasterizer software su CPU (`include/gx_fifo.hpp`). Non esiste un backend DirectX 12 o Vulkan per la geometria: Direct3D 12 presenta solo l'XFB.
