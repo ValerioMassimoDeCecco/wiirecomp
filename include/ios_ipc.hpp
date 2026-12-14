@@ -2131,14 +2131,14 @@ public:
         for (uint32_t i = inCount; i < inCount + outCount && i < ptrs.size(); ++i) {
             if (ptrs[i] && lens[i] > 0) std::memset(ptrs[i], 0, lens[i]);
         }
-        auto IN = [&](uint32_t i) -> const uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
-        auto OUT = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
-        auto LEN = [&](uint32_t i) -> uint32_t { return i < lens.size() ? lens[i] : 0; };
-        uint8_t* out0 = outCount >= 1 ? OUT(inCount) : nullptr;
-        uint32_t out0Len = outCount >= 1 ? LEN(inCount) : 0;
-        const uint8_t* in0 = inCount >= 1 ? IN(0) : nullptr;
+        auto VecIn = [&](uint32_t i) -> const uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        auto VecOut = [&](uint32_t i) -> uint8_t* { return i < ptrs.size() ? ptrs[i] : nullptr; };
+        auto VecLen = [&](uint32_t i) -> uint32_t { return i < lens.size() ? lens[i] : 0; };
+        uint8_t* out0 = outCount >= 1 ? VecOut(inCount) : nullptr;
+        uint32_t out0Len = outCount >= 1 ? VecLen(inCount) : 0;
+        const uint8_t* in0 = inCount >= 1 ? VecIn(0) : nullptr;
         const uint64_t discTid = DiscTitleId();
-        auto TidIn0 = [&]() -> uint64_t { return (in0 && LEN(0) >= 8) ? Rd64(in0) : discTid; };
+        auto TidIn0 = [&]() -> uint64_t { return (in0 && VecLen(0) >= 8) ? Rd64(in0) : discTid; };
 
         switch (cmd) {
         case 0x07: // IOCTL_ES_GETDEVICEID (0x0B tenuto come alias per vecchie libogc)
@@ -2176,7 +2176,7 @@ public:
             return 0;
         }
         case 0x13: { // IOCTL_ES_GETVIEWS
-            uint32_t maxViews = (inCount >= 2 && IN(1) && LEN(1) >= 4) ? Rd32(IN(1)) : 1u;
+            uint32_t maxViews = (inCount >= 2 && VecIn(1) && VecLen(1) >= 4) ? Rd32(VecIn(1)) : 1u;
             std::vector<uint8_t> tik;
             if (maxViews >= 1 && out0 && out0Len >= 4 && FindTicketForTitle(TidIn0(), tik)) {
                 auto view = BuildTicketView(tik.data());
@@ -2196,7 +2196,7 @@ public:
         case 0x15: { // IOCTL_ES_GETTMDVIEWS (GetTMDViews)
             std::vector<uint8_t> tmd;
             if (!FindTmdForTitle(TidIn0(), tmd)) return FS_ENOENT;
-            if (inCount >= 2 && IN(1) && LEN(1) >= 4 && out0 && Rd32(IN(1)) != out0Len) return ES_EINVAL;
+            if (inCount >= 2 && VecIn(1) && VecLen(1) >= 4 && out0 && Rd32(VecIn(1)) != out0Len) return ES_EINVAL;
             auto view = BuildTmdView(tmd.data(), tmd.size());
             if (view.empty()) return FS_ENOENT;
             if (out0) {
@@ -2208,7 +2208,7 @@ public:
         case 0x19: { // IOCTL_ES_DIGETTMDVIEWSIZE
             std::vector<uint8_t> local;
             const uint8_t* src = nullptr; size_t srcLen = 0;
-            if (in0 && LEN(0) >= TMD_HEADER_SIZE) { src = in0; srcLen = LEN(0); }
+            if (in0 && VecLen(0) >= TMD_HEADER_SIZE) { src = in0; srcLen = VecLen(0); }
             else if (ReadDiscTmd(local)) { src = local.data(); srcLen = local.size(); }
             if (!src) return ES_EINVAL;
             auto view = BuildTmdView(src, srcLen);
@@ -2219,7 +2219,7 @@ public:
         case 0x1A: { // IOCTL_ES_DIGETTMDVIEW
             std::vector<uint8_t> local;
             const uint8_t* src = nullptr; size_t srcLen = 0;
-            if (in0 && LEN(0) >= TMD_HEADER_SIZE) { src = in0; srcLen = LEN(0); }
+            if (in0 && VecLen(0) >= TMD_HEADER_SIZE) { src = in0; srcLen = VecLen(0); }
             else if (ReadDiscTmd(local)) { src = local.data(); srcLen = local.size(); }
             if (!src) return ES_EINVAL;
             auto view = BuildTmdView(src, srcLen);
@@ -2233,7 +2233,7 @@ public:
         case 0x1B: { // IOCTL_ES_DIGETTICKETVIEW
             std::vector<uint8_t> local;
             const uint8_t* src = nullptr;
-            if (in0 && LEN(0) >= TICKET_SIZE) src = in0;
+            if (in0 && VecLen(0) >= TICKET_SIZE) src = in0;
             else if (ReadDiscTicket(local)) src = local.data();
             if (!src) return ES_EINVAL;
             if (!out0 || out0Len < TICKET_VIEW_SIZE) return ES_EINVAL;
@@ -2280,7 +2280,7 @@ public:
         }
         case 0x11: { // IOCTL_ES_GETTITLECONTENTS
             uint64_t tid = TidIn0();
-            uint32_t maxCnt = (inCount >= 2 && IN(1) && LEN(1) >= 4) ? Rd32(IN(1)) : 0u;
+            uint32_t maxCnt = (inCount >= 2 && VecIn(1) && VecLen(1) >= 4) ? Rd32(VecIn(1)) : 0u;
             std::vector<uint8_t> tmd;
             bool found = FindTmdForTitle(tid, tmd);
             auto ids = StoredContentIds(tid, found ? &tmd : nullptr);
@@ -2291,18 +2291,18 @@ public:
             return 0;
         }
         case 0x32: { // IOCTL_ES_GETSTOREDCONTENTCNT (da TMD passato in input)
-            if (!in0 || LEN(0) < TMD_HEADER_SIZE) return ES_EINVAL;
-            std::vector<uint8_t> tmd(in0, in0 + LEN(0));
+            if (!in0 || VecLen(0) < TMD_HEADER_SIZE) return ES_EINVAL;
+            std::vector<uint8_t> tmd(in0, in0 + VecLen(0));
             uint64_t tid = Rd64(tmd.data() + 0x18C);
             auto ids = StoredContentIds(tid, &tmd);
             if (out0 && out0Len >= 4) Wr32(out0, (uint32_t)ids.size());
             return 0;
         }
         case 0x33: { // IOCTL_ES_GETSTOREDCONTENTS (da TMD passato in input)
-            if (!in0 || LEN(0) < TMD_HEADER_SIZE) return ES_EINVAL;
-            std::vector<uint8_t> tmd(in0, in0 + LEN(0));
+            if (!in0 || VecLen(0) < TMD_HEADER_SIZE) return ES_EINVAL;
+            std::vector<uint8_t> tmd(in0, in0 + VecLen(0));
             uint64_t tid = Rd64(tmd.data() + 0x18C);
-            uint32_t maxCnt = (inCount >= 2 && IN(1) && LEN(1) >= 4) ? Rd32(IN(1)) : 0u;
+            uint32_t maxCnt = (inCount >= 2 && VecIn(1) && VecLen(1) >= 4) ? Rd32(VecIn(1)) : 0u;
             auto ids = StoredContentIds(tid, &tmd);
             if (out0) {
                 uint32_t n = (uint32_t)std::min<size_t>({ids.size(), (size_t)maxCnt, (size_t)(out0Len / 4)});
@@ -2319,7 +2319,7 @@ public:
         case 0x0D: // IOCTL_ES_GETOWNEDTITLES
         case 0x0F: { // IOCTL_ES_GETTITLES
             auto titles = ScanTitles(cmd == 0x0D);
-            uint32_t maxCnt = (in0 && LEN(0) >= 4) ? Rd32(in0) : 0u;
+            uint32_t maxCnt = (in0 && VecLen(0) >= 4) ? Rd32(in0) : 0u;
             if (out0) {
                 uint32_t n = (uint32_t)std::min<size_t>({titles.size(), (size_t)maxCnt, (size_t)(out0Len / 8)});
                 for (uint32_t i = 0; i < n; ++i) Wr64(out0 + 8ull * i, titles[i]);
@@ -2338,7 +2338,7 @@ public:
             // Verifica firme non implementata: accetta se ticket+TMD sono presenti.
             return inCount >= 2 ? 0 : ES_EINVAL;
         case 0x43: { // IOCTL_ES_GET_TICKET_SIZE_FROM_VIEW
-            if (!in0 || LEN(0) < 24) return ES_EINVAL;
+            if (!in0 || VecLen(0) < 24) return ES_EINVAL;
             uint64_t tid = Rd64(in0 + 16);
             std::vector<uint8_t> tik;
             if (!FindTicketForTitle(tid, tik)) return FS_ENOENT;
@@ -2347,7 +2347,7 @@ public:
         }
         case 0x40: // IOCTL_ES_GET_V0_TICKET_FROM_VIEW
         case 0x44: { // IOCTL_ES_GET_TICKET_FROM_VIEW
-            if (!in0 || LEN(0) < 24) return ES_EINVAL;
+            if (!in0 || VecLen(0) < 24) return ES_EINVAL;
             uint64_t tid = Rd64(in0 + 16);
             std::vector<uint8_t> tik;
             if (!FindTicketForTitle(tid, tik)) return FS_ENOENT;
