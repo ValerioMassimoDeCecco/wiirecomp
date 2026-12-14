@@ -52,6 +52,8 @@ std::vector<uint8_t> MakeAclHidOut(uint16_t cid, uint8_t hdr, uint8_t repId, con
     pkt.push_back(0x21);
     pkt.push_back((uint8_t)(aclLen & 0xFFu));
     pkt.push_back((uint8_t)(aclLen >> 8));
+    pkt.push_back((uint8_t)(l2len & 0xFFu));
+    pkt.push_back((uint8_t)(l2len >> 8));
     pkt.push_back((uint8_t)(cid & 0xFFu));
     pkt.push_back((uint8_t)(cid >> 8));
     pkt.push_back(hdr);
