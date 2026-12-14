@@ -244,9 +244,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         // Disegna subito il primo frame scuro per evitare qualsiasi flash bianco
         g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer, nullptr);
     }
-    g_Audio.Initialize(32000);
-    g_Memory.onAiDma = [](const int16_t* samples, uint32_t sampleCount) {
-        g_Audio.StreamSamples(samples, sampleCount);
+    g_Audio.Initialize(48000);
+    g_Audio.SetMasterVolume(g_Config.masterVolume);
+    g_Memory.onAiDma = [](const int16_t* samples, uint32_t sampleCount, uint32_t sampleRate) {
+        // AI_VOL: byte basso = L, byte alto = R (0xFF = pieno). aiVol==0 non
+        // scritto dal gioco: trattato come unity per non azzerare titoli/homebrew.
+        float gainL = 1.0f, gainR = 1.0f;
+        const uint32_t v = g_Memory.aiVol;
+        if (v != 0u) {
+            gainL = (float)(v & 0xFFu) / 255.0f;
+            gainR = (float)((v >> 8) & 0xFFu) / 255.0f;
+        }
+        g_Audio.StreamSamples(samples, sampleCount, sampleRate, gainL, gainR);
     };
     if (auto bt = g_Memory.ios.GetUsbBt()) {
         bt->onSpeakerSamples = [](const int16_t* samples, size_t count, uint32_t sampleRate) {

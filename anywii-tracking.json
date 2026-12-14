@@ -21,9 +21,9 @@
   },
   "summary": {
     "total": 60,
-    "done": 42,
-    "wip": 15,
-    "todo": 3
+    "done": 44,
+    "wip": 14,
+    "todo": 2
   },
   "items": [
     {
@@ -275,11 +275,13 @@
       "category": "Audio (DSP e AX)",
       "name": "Microcodice AX",
       "description": "mixer a voci, pan, volume, filtri",
-      "status": "wip",
+      "status": "done",
       "evidence": [
-        "include/wii_runtime.hpp (ProcessAxCommandList: 96 voices, PB parsing, ADPCM/PCM sources, volume/aux mixing)"
+        "include/wii_runtime.hpp (ProcessAxCommandList: command list in order - SETUP init/dpop, ADD/SUB, PROCESS PB linked list, MIX_AUX A/B/C, UPL_AUX, COMPRESSOR, OUTPUT/DPL2, WM_OUTPUT)",
+        "include/wii_runtime.hpp (per-voice: mixer_control bus gating with volume ramps, volume envelope at PB+106, 1-pole LPF, biquad IIR, surround bus written to the output surround buffer, remote Wiimote voices resampled to 6 kHz with remote IIR)",
+        "tests/test_audio_ax.cpp (PCM16/PCM8/ADPCM decode, LPF, biquad identity, surround+aux buffers)"
       ],
-      "notes": "Software AX mixer exists but lacks AX filters/IIR, surround and exact 48 kHz mixing. No AX-VOICE lines appear in the FIFA 15 log."
+      "notes": "AX HLE follows the Dolphin Wii new-filter PB layout (no updates field, biquad present); old/mid ucode PB variants are not auto-detected and polyphase resampling falls back to linear. No AX-VOICE lines appear in the FIFA 15 log, so on-title AX output is still unverified."
     },
     {
       "id": "03.022",
@@ -288,31 +290,35 @@
       "description": "DSP-ADPCM, PCM8 e PCM16",
       "status": "done",
       "evidence": [
-        "include/wii_runtime.hpp (ProcessAxCommandList nextSample: DSP-ADPCM fmt 0, PCM16 fmt 10, PCM8 fmt 25)"
+        "include/wii_runtime.hpp (ProcessAxCommandList nextSample: DSP-ADPCM fmt 0, PCM16 fmt 10, PCM8 fmt 25)",
+        "tests/test_audio_ax.cpp (PCM16/PCM8 sample-exact output, ADPCM yn1/pred_scale write-back in the PB)"
       ],
-      "notes": "Decoder handles all three formats and persists predictor state in the PB. Not covered by an automated test."
+      "notes": "Decoder handles all three formats and persists predictor state in the PB. ADPCM uses the Dolphin accelerator formula (scale*nibble + rounding predictor term, saturated)."
     },
     {
       "id": "03.023",
       "category": "Audio (DSP e AX)",
       "name": "ARAM",
       "description": "memoria audio e trasferimenti DMA",
-      "status": "todo",
-      "evidence": [],
-      "notes": "No ARAM aperture or DMA emulation; AX/AI buffers are read directly from MEM1/MEM2. Add ARAM only if a target game needs it."
+      "status": "done",
+      "evidence": [
+        "include/wii_runtime.hpp (ARAM DMA registers 0xCC005020..0xCC00502A, DoAramDma triggered by AR_DMA_CNT_L write, ARINT on completion; on Wii ARAM is MEM2/EXRAM)",
+        "tests/test_audio_ax.cpp (MRAM->ARAM and ARAM->MRAM transfers, register read-back, ARINT)"
+      ],
+      "notes": "ARAM DMA copies between MRAM (MEM1/MEM2 physical) and MEM2-backed ARAM in 32-byte chunks and raises ARINT. AX sample buffers are read via the same guest memory routing, matching Dolphin Wii-mode ARAM (= EXRAM)."
     },
     {
       "id": "03.024",
       "category": "Audio (DSP e AX)",
       "name": "Streaming AI",
-      "description": "uscita audio a 32 kHz nella build attuale (default della classe 48 kHz)",
+      "description": "uscita AI a 32/48 kHz (AIDFR) con volume AI e ricampionamento host a 48 kHz",
       "status": "done",
       "evidence": [
-        "include/audio_xaudio2.hpp (XAudio2Manager::Initialize/StreamSamples, PCM16 stereo)",
-        "include/wii_runtime.hpp (AI DMA callback onAiDma)",
-        "src/runtime/native_main.cpp (g_Audio.Initialize(32000), onAiDma -> StreamSamples)"
+        "include/audio_xaudio2.hpp (XAudio2Manager::Initialize/StreamSamples: host 48 kHz, linear resampling from the AI rate, AI buffer R,L channel swap, per-channel gain, SetMasterVolume)",
+        "include/wii_runtime.hpp (AiSampleRate from AI_CONTROL AIDFR bit 6, onAiDma with sample rate, AI DMA period scaled by rate)",
+        "src/runtime/native_main.cpp (g_Audio.Initialize(48000), SetMasterVolume from config, onAiDma -> StreamSamples with AI volume gains)"
       ],
-      "notes": "AI DMA streams through XAudio2 at 32 kHz in the current build; the class default is 48 kHz."
+      "notes": "The host device always opens at 48 kHz; 32 kHz AI streams are linearly upsampled with persistent resampler state. AI volume 0 (never written) is treated as unity so titles that skip AISetVolume are not muted."
     },
     {
       "id": "03.025",

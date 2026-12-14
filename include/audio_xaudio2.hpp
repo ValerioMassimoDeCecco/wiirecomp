@@ -6,6 +6,7 @@
 #include <xaudio2.h>
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -31,6 +32,13 @@ private:
     size_t stagingSamples = 0;
     uint32_t currentBufferIndex = 0;
 
+    uint32_t hostRate = 48000;
+    // Stato ricampionatore lineare AI -> host (tra una chiamata e l'altra)
+    int32_t rsPrevL = 0, rsPrevR = 0;
+    bool rsHasPrev = false;
+    uint32_t rsPhase = 0;
+    uint32_t rsSrcRate = 0;
+
     IXAudio2SourceVoice* spkVoice = nullptr;
     uint32_t spkVoiceRate = 0;
     uint8_t spkBuffers[4][2048]{};
@@ -38,7 +46,12 @@ private:
     std::mutex spkMtx;
 
 public:
+    void SetMasterVolume(float v) {
+        if (masteringVoice) masteringVoice->SetVolume(std::clamp(v, 0.0f, 1.0f));
+    }
+
     bool Initialize(uint32_t sampleRate = 48000) {
+        hostRate = sampleRate;
         if (FAILED(XAudio2Create(&xaudio2, 0, XAUDIO2_DEFAULT_PROCESSOR))) {
             std::cerr << "[AUDIO] Errore inizializzazione XAudio2\n";
             return false;
@@ -68,20 +81,47 @@ public:
         return true;
     }
 
-    // Invia un blocco di campioni PCM letti dall'Audio Interface DMA in MEM1
-    void StreamSamples(const int16_t* samples, size_t sampleCount) {
-        if (!sourceVoice || !samples || sampleCount == 0) return;
+    // Campioni AI DMA: PCM16 big-endian in formato R,L, a srcRate (32/48 kHz).
+    // Conversione: byteswap, scambio canali, guadagno AI, ricampionamento
+    // lineare verso hostRate (stato persistente tra le chiamate).
+    void StreamSamples(const int16_t* samples, size_t sampleCount, uint32_t srcRate = 48000,
+                       float gainL = 1.0f, float gainR = 1.0f) {
+        if (!samples || sampleCount < 2) return;
+        if (srcRate == 0) srcRate = hostRate;
+        if (rsSrcRate != srcRate) { rsHasPrev = false; rsPhase = 0; rsSrcRate = srcRate; }
+        uint32_t step = (uint32_t)(((uint64_t)srcRate << 16) / hostRate);
+        if (step == 0) step = 65536;
+
+        std::vector<int16_t> conv;
+        conv.reserve(sampleCount + 4);
+        const size_t pairs = sampleCount / 2;
+        for (size_t i = 0; i < pairs; ++i) {
+            int32_t curR = (int32_t)(int16_t)WII_BYTESWAP16((uint16_t)samples[i * 2 + 0]);
+            int32_t curL = (int32_t)(int16_t)WII_BYTESWAP16((uint16_t)samples[i * 2 + 1]);
+            curL = std::clamp((int32_t)std::lround((float)curL * gainL), -32768, 32767);
+            curR = std::clamp((int32_t)std::lround((float)curR * gainR), -32768, 32767);
+            if (!rsHasPrev) { rsPrevL = curL; rsPrevR = curR; rsHasPrev = true; continue; }
+            while (rsPhase < 65536u) {
+                int32_t outL = rsPrevL + (((curL - rsPrevL) * (int32_t)rsPhase) >> 16);
+                int32_t outR = rsPrevR + (((curR - rsPrevR) * (int32_t)rsPhase) >> 16);
+                conv.push_back((int16_t)std::clamp(outL, -32768, 32767));
+                conv.push_back((int16_t)std::clamp(outR, -32768, 32767));
+                rsPhase += step;
+            }
+            rsPhase -= 65536u;
+            rsPrevL = curL;
+            rsPrevR = curR;
+        }
+        if (!sourceVoice || conv.empty()) return;
 
         const size_t maxSamples = AUDIO_BUFFER_SIZE / sizeof(int16_t);
-        const size_t batchTarget = 768; // ~12 ms @ 32 kHz stereo
+        const size_t batchTarget = 768; // ~8 ms @ 48 kHz stereo
 
         size_t offset = 0;
-        while (offset < sampleCount) {
+        while (offset < conv.size()) {
             size_t room = maxSamples - stagingSamples;
-            size_t take = std::min(sampleCount - offset, room);
-            for (size_t i = 0; i < take; ++i) {
-                stagingBuffer[stagingSamples + i] = (int16_t)WII_BYTESWAP16((uint16_t)samples[offset + i]);
-            }
+            size_t take = std::min(conv.size() - offset, room);
+            for (size_t i = 0; i < take; ++i) stagingBuffer[stagingSamples + i] = conv[offset + i];
             stagingSamples += take;
             offset += take;
 

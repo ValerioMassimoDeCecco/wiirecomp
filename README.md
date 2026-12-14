@@ -109,10 +109,15 @@ famiglia tecnica di un emulatore con dynarec — senza però emulazione della CP
   * **Video Interface & I2C Bypass:** Emulazione dei registri video e bypass dei loop di bit-banging I2C verso gli encoder TV.
   * **Bootstrap & Subsys:** Bypass automatico delle routine di unwinding frame GCC e threading LWP non native su Windows.
   * **Audio: mixer DSP/AX in software (HLE) + uscita XAudio2.** Il microcodice DSP non viene
-    eseguito: la lista comandi AX viene interpretata in C++ (fino a 96 voci, sorgenti DSP-ADPCM /
-    PCM8 / PCM16, pan e volumi) e inviata a XAudio2 in PCM 16-bit stereo. La build attuale apre
-    il device a **32 kHz** (`src/runtime/native_main.cpp`), mentre il formato nativo Wii è 48 kHz:
-    la differenza è tracciata come `wip` (03.021, 03.024). Mancano filtri AX/IIR, surround e ARAM.
+    eseguito: la lista comandi AX viene interpretata in C++ in ordine (SETUP/dpop, voci in lista
+    collegata con mixer_control e rampe di volume, filtri LPF e biquad IIR, bus aux e surround,
+    compressore, voci remote Wiimote; sorgenti DSP-ADPCM / PCM8 / PCM16) e il buffer AI (formato
+    R,L) viene suonato tramite XAudio2. Il device host è aperto a **48 kHz**: i flussi AI a
+    32 kHz (bit AIDFR di AI_CONTROL) vengono ricampionati in lineare, con volume AI applicato.
+    Il DMA ARAM (`0xCC005020..2A`, ARAM = MEM2) è emulato con interrupt ARINT (03.021–03.024,
+    `done` in TRACKING.md; test in `tests/test_audio_ax.cpp`). Limiti residui: layout PB delle
+    vecchie versioni ucode non rilevato automaticamente, ricampionamento polifase assente
+    (fallback lineare), ITD non implementato.
   * **Controlli (XInput & Mouse IR):** Mappatura immediata per controller Xbox e puntatore IR del telecomando Wii pilotabile via mouse.
 
 ---
@@ -139,7 +144,7 @@ wiirecomp/
 │   ├── mod_engine.hpp            # Sistema di hooking C++ per patch a runtime, ultrawide e modding
 │   ├── config_manager.hpp        # Gestione configurazione runtime (config.ini)
 │   ├── native_renderer_d3d12.hpp # Presentazione DirectX 12 dell'XFB (quad fullscreen YUYV->RGBA); shader TEV non collegato
-│   ├── audio_xaudio2.hpp         # Uscita audio XAudio2 (default 48 kHz; build attuale 32 kHz)
+│   ├── audio_xaudio2.hpp         # Uscita audio XAudio2 a 48 kHz (ricampionamento AI 32/48 kHz)
 │   ├── input_manager.hpp         # Mappatura controller XInput e puntatore mouse IR
 │   ├── wiipack.hpp               # Payload .dol incorporato nell'exe della conversione 2-click
 │   └── wii_runtime.hpp           # Memory Manager globale (MEM1, MEM2, MMIO e Dispatch Table)
@@ -159,7 +164,7 @@ wiirecomp/
 │   ├── tracking_to_md.py         # Genera TRACKING.md da anywii-tracking.json
 │   ├── generate_test_dol.py      # Generatore sintetico di file .DOL di test
 │   └── scratch/                  # Script di indagine one-off, fuori dalla toolchain
-├── tests/                        # Test CTest (REL loader, Wiimote feedback, WiiPack, JIT+GX)
+├── tests/                        # Test CTest (REL loader, Wiimote feedback, WiiPack, JIT+GX, AX audio)
 ├── docs/                         # Specifica, modello di esecuzione, compatibilità, evidence/
 ├── CMakeLists.txt                # Configurazione di build CMake per MSVC / Visual Studio 2022
 ├── config.ini                    # Configurazione grafica e controlli (risoluzione, VSync, fullscreen)
@@ -293,8 +298,9 @@ scelta: sarà indicata in un file `LICENSE`.
 * **Hook libogc non agganciati sul titolo di riferimento:** `[HOOKS] Funzioni libogc
   riconosciute: 0/41` sul log di FIFA 15 (RVL SDK). Il resolver funziona ma le firme di
   riferimento provengono da un'altra toolchain (X004, `wip`).
-* **Audio incompleto:** mancano filtri AX/IIR, surround, ARAM (03.021 `wip`, 03.023 `todo`);
-  il device è aperto a 32 kHz invece di 48 kHz.
+* **Audio AX non verificato su titolo:** filtri AX/IIR, surround, ARAM DMA e uscita host a
+  48 kHz sono implementati e testati su PB sintetici (03.021–03.024 `done`), ma nel log di
+  FIFA 15 non compaiono voci AX: su quel titolo la via AX resta non esercitata.
 * **Eccezioni e cache parziali:** FPU-unavailable, alignment e la maggior parte delle
   program exception non vengono sollevate; `dcbf`/`dcbst`/`dcbt` sono NOP e la locked cache
   manca (01.007, 01.008 `wip`). Le flag di eccezione FPSCR non sono modellate.

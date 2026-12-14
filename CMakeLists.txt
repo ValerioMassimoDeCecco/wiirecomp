@@ -108,6 +108,11 @@ if(WII_BUILD_TESTS)
     endif()
     add_test(NAME wiimote_feedback COMMAND test_wiimote_feedback)
 
+    add_executable(test_audio_ax tests/test_audio_ax.cpp)
+    target_include_directories(test_audio_ax PRIVATE include)
+    target_link_libraries(test_audio_ax PRIVATE bcrypt xinput)
+    add_test(NAME audio_ax COMMAND test_audio_ax)
+
     add_executable(test_wiipack tests/test_wiipack.cpp)
     target_include_directories(test_wiipack PRIVATE include)
     if(MSVC)

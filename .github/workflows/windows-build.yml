@@ -17,7 +17,7 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -A x64 -DWII_BUILD_TESTS=ON
       - name: Build Studio and regression tests
-        run: cmake --build build --config Release --target WiiRecomp_Studio test_rel_loader test_wiimote_feedback test_wiipack test_jit_gx_runtime
+        run: cmake --build build --config Release --target WiiRecomp_Studio test_rel_loader test_wiimote_feedback test_wiipack test_jit_gx_runtime test_audio_ax
       - name: Run regression tests
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Upload standalone Studio

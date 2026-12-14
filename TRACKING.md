@@ -2,9 +2,9 @@
 
 **Analyzed:** 2026-12-07
 
-**Summary:** 60 total, 42 done, 15 wip, 3 todo
+**Summary:** 60 total, 44 done, 14 wip, 2 todo
 
-**Progress:** `[#################-------]` 70%
+**Progress:** `[##################------]` 73%
 
 > Copertura della checklist hardware/software: non è una percentuale di giochi funzionanti
 > né una stima di completezza del porting. Vedi "Limiti noti" nel README.
@@ -43,10 +43,10 @@
 
 | Status | Name | Description | Notes | Evidence |
 | --- | --- | --- | --- | --- |
-| `wip` | `03.021` Microcodice AX | mixer a voci, pan, volume, filtri | Software AX mixer exists but lacks AX filters/IIR, surround and exact 48 kHz mixing. No AX-VOICE lines appear in the FIFA 15 log. | `include/wii_runtime.hpp (ProcessAxCommandList: 96 voices, PB parsing, ADPCM/PCM sources, volume/aux mixing)` |
-| `done` | `03.022` Decodifica ADPCM | DSP-ADPCM, PCM8 e PCM16 | Decoder handles all three formats and persists predictor state in the PB. Not covered by an automated test. | `include/wii_runtime.hpp (ProcessAxCommandList nextSample: DSP-ADPCM fmt 0, PCM16 fmt 10, PCM8 fmt 25)` |
-| `todo` | `03.023` ARAM | memoria audio e trasferimenti DMA | No ARAM aperture or DMA emulation; AX/AI buffers are read directly from MEM1/MEM2. Add ARAM only if a target game needs it. |  |
-| `done` | `03.024` Streaming AI | uscita audio a 32 kHz nella build attuale (default della classe 48 kHz) | AI DMA streams through XAudio2 at 32 kHz in the current build; the class default is 48 kHz. | `include/audio_xaudio2.hpp (XAudio2Manager::Initialize/StreamSamples, PCM16 stereo)`<br>`include/wii_runtime.hpp (AI DMA callback onAiDma)`<br>`src/runtime/native_main.cpp (g_Audio.Initialize(32000), onAiDma -&gt; StreamSamples)` |
+| `done` | `03.021` Microcodice AX | mixer a voci, pan, volume, filtri | AX HLE follows the Dolphin Wii new-filter PB layout (no updates field, biquad present); old/mid ucode PB variants are not auto-detected and polyphase resampling falls back to linear. No AX-VOICE lines appear in the FIFA 15 log, so on-title AX output is still unverified. | `include/wii_runtime.hpp (ProcessAxCommandList: command list in order - SETUP init/dpop, ADD/SUB, PROCESS PB linked list, MIX_AUX A/B/C, UPL_AUX, COMPRESSOR, OUTPUT/DPL2, WM_OUTPUT)`<br>`include/wii_runtime.hpp (per-voice: mixer_control bus gating with volume ramps, volume envelope at PB+106, 1-pole LPF, biquad IIR, surround bus written to the output surround buffer, remote Wiimote voices resampled to 6 kHz with remote IIR)`<br>`tests/test_audio_ax.cpp (PCM16/PCM8/ADPCM decode, LPF, biquad identity, surround+aux buffers)` |
+| `done` | `03.022` Decodifica ADPCM | DSP-ADPCM, PCM8 e PCM16 | Decoder handles all three formats and persists predictor state in the PB. ADPCM uses the Dolphin accelerator formula (scale*nibble + rounding predictor term, saturated). | `include/wii_runtime.hpp (ProcessAxCommandList nextSample: DSP-ADPCM fmt 0, PCM16 fmt 10, PCM8 fmt 25)`<br>`tests/test_audio_ax.cpp (PCM16/PCM8 sample-exact output, ADPCM yn1/pred_scale write-back in the PB)` |
+| `done` | `03.023` ARAM | memoria audio e trasferimenti DMA | ARAM DMA copies between MRAM (MEM1/MEM2 physical) and MEM2-backed ARAM in 32-byte chunks and raises ARINT. AX sample buffers are read via the same guest memory routing, matching Dolphin Wii-mode ARAM (= EXRAM). | `include/wii_runtime.hpp (ARAM DMA registers 0xCC005020..0xCC00502A, DoAramDma triggered by AR_DMA_CNT_L write, ARINT on completion; on Wii ARAM is MEM2/EXRAM)`<br>`tests/test_audio_ax.cpp (MRAM-&gt;ARAM and ARAM-&gt;MRAM transfers, register read-back, ARINT)` |
+| `done` | `03.024` Streaming AI | uscita AI a 32/48 kHz (AIDFR) con volume AI e ricampionamento host a 48 kHz | The host device always opens at 48 kHz; 32 kHz AI streams are linearly upsampled with persistent resampler state. AI volume 0 (never written) is treated as unity so titles that skip AISetVolume are not muted. | `include/audio_xaudio2.hpp (XAudio2Manager::Initialize/StreamSamples: host 48 kHz, linear resampling from the AI rate, AI buffer R,L channel swap, per-channel gain, SetMasterVolume)`<br>`include/wii_runtime.hpp (AiSampleRate from AI_CONTROL AIDFR bit 6, onAiDma with sample rate, AI DMA period scaled by rate)`<br>`src/runtime/native_main.cpp (g_Audio.Initialize(48000), SetMasterVolume from config, onAiDma -&gt; StreamSamples with AI volume gains)` |
 | `done` | `03.025` Altoparlante del Wiimote | stream di dati audio verso il controller | Decodes Wiimote 4-bit Yamaha ADPCM and signed 8-bit PCM streams (up to 48 kHz) into a dedicated XAudio2 source voice. Mute stops host playback cleanly. | `include/ios_ipc.hpp (DeviceUsbBt: 0x14 enable, 0x18 speaker stream, 0x19 mute, 0xA20001..0A config, Yamaha ADPCM-B &amp; signed 8-bit PCM DecodeSpeakerData)`<br>`include/audio_xaudio2.hpp + src/runtime/native_main.cpp (XAudio2Manager::StreamSpeakerSamples wired to onSpeakerSamples)`<br>`tests/test_wiimote_feedback.cpp (speaker enable/mute/config and ADPCM-B + PCM8 decode assertions)` |
 
 ## Librerie di sistema (SDK)

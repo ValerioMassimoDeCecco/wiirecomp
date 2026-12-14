@@ -87,7 +87,7 @@ public:
     uint64_t aiDmaStartTb = 0;
     uint64_t aiDmaReadyTb = 0;
     uint64_t aiDmaPeriodTb = 182250ULL;
-    std::function<void(const int16_t*, uint32_t)> onAiDma;
+    std::function<void(const int16_t*, uint32_t, uint32_t)> onAiDma; // campioni, conteggio, sample rate AI
     uint32_t ipcPpcMsg = 0;
     uint32_t ipcArmMsg = 0;
     uint32_t ipcCtrl = 0;
@@ -115,6 +115,17 @@ public:
     uint64_t cpBpReadyTb = 0;
     uint32_t aiCtrl = 0;
     uint32_t aiVol = 0;
+    // Stato mixer AX persistente tra command list (rampe volume, compressore)
+    uint16_t axLastMainVolume = 0x8000;
+    uint16_t axLastAuxVolumes[3] = {0x8000, 0x8000, 0x8000};
+    uint16_t axCompressorPos = 0;
+    // Registri DMA ARAM (0xCC005020..0xCC00502A)
+    uint32_t arDmaMm = 0;
+    uint32_t arDmaAr = 0;
+    uint32_t arDmaCnt = 0;
+    bool arDmaDir = false;
+    // AIDFR (bit 6 di AI_CONTROL): 0 = 48 kHz, 1 = 32 kHz
+    uint32_t AiSampleRate() const { return (aiCtrl & 0x40u) ? 32000u : 48000u; }
     uint32_t aiSampleCnt = 0;
     uint32_t aiItTarget = 0;
     SiPadInput siPadInput[4]{};
@@ -266,6 +277,11 @@ public:
         cpBpReadyTb = 0;
         aiCtrl = 0;
         aiVol = 0;
+        axLastMainVolume = 0x8000;
+        axLastAuxVolumes[0] = axLastAuxVolumes[1] = axLastAuxVolumes[2] = 0x8000;
+        axCompressorPos = 0;
+        arDmaMm = arDmaAr = arDmaCnt = 0;
+        arDmaDir = false;
         aiSampleCnt = 0;
         aiItTarget = 0;
         piIntSr = 0;
@@ -920,7 +936,13 @@ public:
             uint64_t rem = ((aiDmaReadyTb - nowTb) * blocks) / aiDmaPeriodTb;
             return (uint32_t)std::min<uint64_t>(blocks, rem);
         }
-        if (addr == 0xCC005012 || addr == 0xCC005020) return 0;
+        if (addr == 0xCC005012) return 0; // AR_INFO
+        if (addr == 0xCC005020) return (arDmaMm >> 16) & 0xFFFFu;
+        if (addr == 0xCC005022) return arDmaMm & 0xFFFFu;
+        if (addr == 0xCC005024) return (arDmaAr >> 16) & 0xFFFFu;
+        if (addr == 0xCC005026) return arDmaAr & 0xFFFFu;
+        if (addr == 0xCC005028) return ((arDmaDir ? 0x8000u : 0u) | ((arDmaCnt >> 16) & 0x03FFu));
+        if (addr == 0xCC00502A) return arDmaCnt & 0xFFFFu;
         if (addr == 0xCD8000C8 || addr == 0xCD8000C4 || addr == 0xCD8000C0 ||
             addr == 0xCD0000C8 || addr == 0xCD0000C4 || addr == 0xCD0000C0) return 0x00008000; // VI I2C ready/ACK
         if (addr == 0xCC006800 || (addr & 0xFFFFFF00) == 0xCD006800) return 0x00000000; // EXI channel ready
@@ -1089,10 +1111,39 @@ public:
         RecordWg();
     }
 
+    // DMA ARAM <-> MRAM (0xCC005020..0xCC00502A): su Wii ARAM = MEM2 (EXRAM).
+    // La scrittura su AR_DMA_CNT_L (0x...2A) avvia il trasferimento.
+    inline void DoAramDma() {
+        uint32_t count = arDmaCnt & 0x03FFFFFFu;
+        uint32_t mm = arDmaMm;
+        uint32_t ar = arDmaAr;
+        while (count > 0u) {
+            uint32_t chunk = std::min(count, 32u);
+            uint8_t* arPtr = mem2 + (ar & (uint32_t)(MEM2_SIZE - 1u));
+            uint8_t* mmPtr = const_cast<uint8_t*>(GuestToHost(mm, chunk));
+            if (!mmPtr) break;
+            if (arDmaDir) std::memcpy(mmPtr, arPtr, chunk);   // ARAM -> MRAM
+            else std::memcpy(arPtr, mmPtr, chunk);            // MRAM -> ARAM
+            mm += chunk;
+            ar += chunk;
+            count -= chunk;
+        }
+        dspDmaDone = true;
+        if (disc.isOpen) dspCsr |= 0x0020u; // ARINT
+    }
+
+    // Mixer AX Wii (ucode "new": PB senza campo updates, filtro biquad presente).
+    // Frame AX: 96 campioni @ 32 kHz (3 ms); buffer AI in memoria formato R,L.
+    // Layout PB (offset byte): 0 next_pb, 8 src_type, 12 mixer_control,
+    // 16 running, 20 mixer[12] vol/delta, 68 itd, 82 dpop[12],
+    // 106 vol_env, 110 audio_addr, 126 adpcm, 166 src, 180 loop_info,
+    // 186 lpf, 194 biquad, 214 remote, 216 remote_mixer_control,
+    // 218 remote_mixer[8], 250 remote_dpop, 266 remote_src, 276 remote_iir.
     inline void ProcessAxCommandList(uint32_t listAddr) {
         ++g_Prof.axCalls;
         struct AxScope { uint64_t t0; ~AxScope() { g_Prof.usAx += ProfUs() - t0; } } axScope{ ProfUs() };
         if (!disc.isOpen || listAddr == 0u) return;
+        if (!mem1 || !mem2) return;
 
         auto readU8P = [&](uint32_t phys) -> uint8_t {
             const uint8_t* p = GuestToHost(phys, 1u);
@@ -1101,10 +1152,6 @@ public:
         auto readU16P = [&](uint32_t phys) -> uint16_t {
             const uint8_t* p = GuestToHost(phys, 2u);
             return p ? (uint16_t)(((uint16_t)p[0] << 8) | p[1]) : 0u;
-        };
-        auto readU32P = [&](uint32_t phys) -> uint32_t {
-            const uint8_t* p = GuestToHost(phys, 4u);
-            return p ? (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) : 0u;
         };
         auto writeU16V = [&](uint32_t va, uint16_t v) {
             uint8_t* p = const_cast<uint8_t*>(GuestToHost(va & 0x1FFFFFFFu, 2u));
@@ -1116,239 +1163,464 @@ public:
         };
         auto readU8V  = [&](uint32_t va) -> uint8_t  { return readU8P(va & 0x1FFFFFFFu); };
         auto readU16V = [&](uint32_t va) -> uint16_t { return readU16P(va & 0x1FFFFFFFu); };
-        auto readU32V = [&](uint32_t va) -> uint32_t { return readU32P(va & 0x1FFFFFFFu); };
+        auto readU32V = [&](uint32_t va) -> uint32_t {
+            const uint8_t* p = GuestToHost(va & 0x1FFFFFFFu, 4u);
+            return p ? (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) : 0u;
+        };
+        auto readS32At = [&](uint32_t addr) -> int32_t {
+            const uint8_t* p = GuestToHost(addr & 0x1FFFFFFFu, 4u);
+            return p ? (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) : 0;
+        };
+        auto writeS32At = [&](uint32_t addr, int32_t v) {
+            uint8_t* p = const_cast<uint8_t*>(GuestToHost(addr & 0x1FFFFFFFu, 4u));
+            if (p) { uint32_t u = (uint32_t)v; p[0] = (uint8_t)(u >> 24); p[1] = (uint8_t)(u >> 16); p[2] = (uint8_t)(u >> 8); p[3] = (uint8_t)u; }
+        };
+        auto writeS16At = [&](uint32_t addr, int16_t v) {
+            uint8_t* p = const_cast<uint8_t*>(GuestToHost(addr & 0x1FFFFFFFu, 2u));
+            if (p) { uint16_t u = (uint16_t)v; p[0] = (uint8_t)(u >> 8); p[1] = (uint8_t)u; }
+        };
+        auto clampS16 = [](int32_t v) -> int16_t { return (int16_t)std::clamp(v, -32768, 32767); };
 
-        struct AuxCmd { uint16_t gain; uint32_t writeAddr; uint32_t readAddr; };
-        AuxCmd auxCmds[4]{};
-        int numAuxCmds = 0;
+        // Buffer di mixaggio: 0 mainL 1 mainR 2 mainS | 3 auxA L/R/S | 6 auxB |
+        // 9 auxC | 12..19 wiimote (main/aux x4, 18 campioni @ 6 kHz)
+        constexpr int NBUF = 20;
+        constexpr int NS = 96;
+        constexpr int NWM = 18;
+        int32_t buf[NBUF][NS]{};
+        auto bufCount = [](int b) -> int { return b >= 12 ? NWM : NS; };
 
-        uint32_t pbBase = 0u;
-        uint32_t outAddr = 0u;
+        auto volumeRamp = [](uint16_t from, uint16_t to, uint16_t* out, int n) {
+            float cur = (float)from;
+            for (int i = 0; i < n; ++i) {
+                cur += ((float)to - (float)from) / (float)n;
+                out[i] = (uint16_t)cur;
+            }
+        };
+
+        auto InitBuffers = [&](uint32_t initAddr) {
+            std::memset(buf, 0, sizeof(buf));
+            if (initAddr == 0u) return;
+            for (int b = 0; b < NBUF; ++b) {
+                uint32_t e = initAddr + (uint32_t)b * 6u;
+                int32_t value = (int32_t)readU32V(e);
+                int32_t delta = (int16_t)readU16V(e + 4u);
+                if (value != 0)
+                    for (int j = 0; j < bufCount(b); ++j) buf[b][j] = value + j * delta;
+            }
+        };
+
+        uint32_t activeVoices = 0u;
+
+        auto ProcessVoice = [&](uint32_t pb) {
+            if (readU16V(pb + 16u) != 1u) return;
+
+            uint16_t loopFlag = readU16V(pb + 110u);
+            uint16_t fmt      = readU16V(pb + 112u);
+            uint32_t loopAddr = readU32V(pb + 114u);
+            uint32_t endAddr  = readU32V(pb + 118u);
+            uint32_t curAddr  = readU32V(pb + 122u);
+            if (endAddr == 0u) return;
+
+            int16_t coefs[16]{};
+            if (fmt == 0u) {
+                for (int c = 0; c < 16; ++c) coefs[c] = (int16_t)readU16V(pb + 126u + (uint32_t)c * 2u);
+            }
+            uint8_t predScale = readU8V(pb + 161u);
+            int16_t yn1 = (int16_t)readU16V(pb + 162u);
+            int16_t yn2 = (int16_t)readU16V(pb + 164u);
+
+            uint32_t ratio = readU32V(pb + 166u);
+            if (ratio == 0u) ratio = 0x00010000u;
+            uint32_t frac = readU16V(pb + 170u);
+            int16_t prevSmp = (int16_t)readU16V(pb + 176u);
+            int16_t curSmp  = (int16_t)readU16V(pb + 178u);
+
+            int32_t veVol   = (int32_t)readU16V(pb + 106u);
+            int32_t veDelta = (int16_t)readU16V(pb + 108u);
+
+            auto nextSample = [&](bool& stopped) -> int16_t {
+                if (curAddr > endAddr) {
+                    if (loopFlag) {
+                        curAddr = loopAddr;
+                        if (fmt == 0u) {
+                            uint8_t lps = readU8V(pb + 181u);
+                            int16_t lyn1 = (int16_t)readU16V(pb + 182u);
+                            int16_t lyn2 = (int16_t)readU16V(pb + 184u);
+                            if (lps != 0u || lyn1 != 0 || lyn2 != 0) {
+                                predScale = lps;
+                                yn1 = lyn1;
+                                yn2 = lyn2;
+                            } else if ((curAddr & 0xFu) < 2u) {
+                                predScale = readU8P(((curAddr & ~0xFu) >> 1) & 0x1FFFFFFFu);
+                                curAddr = (curAddr & ~0xFu) + 2u;
+                            }
+                        }
+                    } else {
+                        stopped = true;
+                        return 0;
+                    }
+                }
+                if (fmt == 10u) {
+                    int16_t smp = (int16_t)readU16P((curAddr << 1) & 0x1FFFFFFFu);
+                    ++curAddr;
+                    return smp;
+                }
+                if (fmt == 25u) {
+                    int16_t smp = (int16_t)((int8_t)readU8P(curAddr & 0x1FFFFFFFu) << 8);
+                    ++curAddr;
+                    return smp;
+                }
+                if (fmt == 0u) {
+                    if ((curAddr & 0xFu) < 2u) {
+                        predScale = readU8P(((curAddr & ~0xFu) >> 1) & 0x1FFFFFFFu);
+                        curAddr = (curAddr & ~0xFu) + 2u;
+                    }
+                    uint8_t b = readU8P((curAddr >> 1) & 0x1FFFFFFFu);
+                    int32_t nib = (curAddr & 1u) ? (int32_t)(b & 0x0Fu) : (int32_t)((b >> 4) & 0x0Fu);
+                    if (nib >= 8) nib -= 16;
+                    int32_t scale = 1 << (predScale & 0x0Fu);
+                    int32_t pred  = (predScale >> 4) & 0x07u;
+                    int32_t c1 = coefs[pred * 2], c2 = coefs[pred * 2 + 1];
+                    int32_t val = nib * scale + ((0x400 + c1 * (int32_t)yn1 + c2 * (int32_t)yn2) >> 11);
+                    val = std::clamp(val, -32768, 32767);
+                    yn2 = yn1;
+                    yn1 = (int16_t)val;
+                    ++curAddr;
+                    if ((curAddr & 0xFu) == 0u) {
+                        predScale = readU8P((curAddr >> 1) & 0x1FFFFFFFu);
+                        curAddr += 2u;
+                    }
+                    return (int16_t)val;
+                }
+                return 0;
+            };
+
+            int16_t samples[NS]{};
+            bool stopped = false;
+            for (int s = 0; s < NS; ++s) {
+                uint32_t f = frac + ratio;
+                uint32_t adv = f >> 16;
+                frac = f & 0xFFFFu;
+                if (adv > 16u) adv = 16u;
+                for (uint32_t step = 0u; step < adv && !stopped; ++step) {
+                    prevSmp = curSmp;
+                    curSmp = nextSample(stopped);
+                }
+                if (stopped) break;
+                int32_t interp = (int32_t)prevSmp + ((((int32_t)curSmp - (int32_t)prevSmp) * (int32_t)frac) >> 16);
+                int32_t amp = (interp * veVol) >> 15;
+                samples[s] = clampS16(amp);
+                veVol += veDelta;
+                if (veVol < 0) veVol = 0;
+                else if (veVol > 0x8000) veVol = 0x8000;
+            }
+
+            // Low-pass a 1 polo (186 on, 188 yn1, 190 a0, 192 b0)
+            if (readU16V(pb + 186u) != 0u) {
+                int16_t fyn1 = (int16_t)readU16V(pb + 188u);
+                uint16_t a0 = readU16V(pb + 190u);
+                int16_t b0 = (int16_t)readU16V(pb + 192u);
+                for (int i = 0; i < NS; ++i) {
+                    fyn1 = clampS16((int32_t)(((int32_t)a0 * samples[i] + (int32_t)b0 * fyn1) >> 15));
+                    samples[i] = fyn1;
+                }
+                writeU16V(pb + 188u, (uint16_t)fyn1);
+            }
+
+            // Biquad IIR (194 on, 196 xn1, 198 xn2, 200 yn1, 202 yn2, 204 b0..212 a2)
+            if (readU16V(pb + 194u) != 0u) {
+                int16_t xn1 = (int16_t)readU16V(pb + 196u);
+                int16_t xn2 = (int16_t)readU16V(pb + 198u);
+                int16_t byn1 = (int16_t)readU16V(pb + 200u);
+                int16_t byn2 = (int16_t)readU16V(pb + 202u);
+                int16_t b0 = (int16_t)readU16V(pb + 204u);
+                int16_t b1 = (int16_t)readU16V(pb + 206u);
+                int16_t b2 = (int16_t)readU16V(pb + 208u);
+                int16_t a1 = (int16_t)readU16V(pb + 210u);
+                int16_t a2 = (int16_t)readU16V(pb + 212u);
+                for (int i = 0; i < NS; ++i) {
+                    int16_t xn0 = samples[i];
+                    int64_t tmp = (int64_t)b0 * xn0 + (int64_t)b1 * xn1 + (int64_t)b2 * xn2 +
+                                  (int64_t)a1 * byn1 + (int64_t)a2 * byn2;
+                    tmp <<= 2;
+                    tmp += (tmp & 0x10000) ? 0x8000 : 0x7FFF; // arrotondamento CLRL
+                    tmp >>= 16;
+                    int16_t yn0 = clampS16((int32_t)tmp);
+                    xn2 = xn1; byn2 = byn1; xn1 = xn0; byn1 = yn0;
+                    samples[i] = yn0;
+                }
+                writeU16V(pb + 196u, (uint16_t)xn1);
+                writeU16V(pb + 198u, (uint16_t)xn2);
+                writeU16V(pb + 200u, (uint16_t)byn1);
+                writeU16V(pb + 202u, (uint16_t)byn2);
+            }
+
+            // Mixer per-bus secondo mixer_control (u32 a 12)
+            uint32_t mc = readU32V(pb + 12u);
+            struct Bus { int bufIdx; uint32_t vdOff; bool on; bool ramp; uint32_t dpopOff; };
+            const Bus buses[12] = {
+                {0, 20, (mc & 0x00000001u) != 0, (mc & 0x00000004u) != 0, 82},
+                {1, 24, (mc & 0x00000002u) != 0, (mc & 0x00000004u) != 0, 90},
+                {3, 28, (mc & 0x00010000u) != 0, (mc & 0x00040000u) != 0, 84},
+                {4, 32, (mc & 0x00020000u) != 0, (mc & 0x00040000u) != 0, 92},
+                {6, 36, (mc & 0x00200000u) != 0, (mc & 0x00800000u) != 0, 86},
+                {7, 40, (mc & 0x00400000u) != 0, (mc & 0x00800000u) != 0, 94},
+                {9, 44, (mc & 0x04000000u) != 0, (mc & 0x10000000u) != 0, 88},
+                {10, 48, (mc & 0x08000000u) != 0, (mc & 0x10000000u) != 0, 96},
+                {2, 52, (mc & 0x00000008u) != 0, (mc & 0x00000010u) != 0, 98},
+                {5, 56, (mc & 0x00080000u) != 0, (mc & 0x00100000u) != 0, 100},
+                {8, 60, (mc & 0x01000000u) != 0, (mc & 0x02000000u) != 0, 102},
+                {11, 64, (mc & 0x20000000u) != 0, (mc & 0x40000000u) != 0, 104},
+            };
+            for (const Bus& bus : buses) writeU16V(pb + bus.dpopOff, 0u);
+            for (const Bus& bus : buses) {
+                if (!bus.on) continue;
+                uint16_t vol = readU16V(pb + bus.vdOff);
+                int32_t vdelta = bus.ramp ? (int16_t)readU16V(pb + bus.vdOff + 2u) : 0;
+                int16_t dpop = 0;
+                for (int j = 0; j < NS; ++j) {
+                    int16_t s16v = clampS16((samples[j] * (int32_t)vol) >> 15);
+                    buf[bus.bufIdx][j] += s16v;
+                    vol = (uint16_t)(vol + vdelta);
+                    dpop = s16v;
+                }
+                writeU16V(pb + bus.vdOff, vol);
+                writeU16V(pb + bus.dpopOff, (uint16_t)dpop);
+            }
+
+            // Voce remota (Wiimote): filtro IIR singolo, ricampionamento a 6 kHz
+            if (readU16V(pb + 214u) != 0u) {
+                int16_t rsamp[NS];
+                std::memcpy(rsamp, samples, sizeof(rsamp));
+                uint16_t ron = readU16V(pb + 276u);
+                if (ron == 2u) {
+                    int16_t xn1 = (int16_t)readU16V(pb + 278u);
+                    int16_t xn2 = (int16_t)readU16V(pb + 280u);
+                    int16_t byn1 = (int16_t)readU16V(pb + 282u);
+                    int16_t byn2 = (int16_t)readU16V(pb + 284u);
+                    int16_t b0 = (int16_t)readU16V(pb + 286u);
+                    int16_t b1 = (int16_t)readU16V(pb + 288u);
+                    int16_t b2 = (int16_t)readU16V(pb + 290u);
+                    int16_t a1 = (int16_t)readU16V(pb + 292u);
+                    int16_t a2 = (int16_t)readU16V(pb + 294u);
+                    for (int i = 0; i < NS; ++i) {
+                        int16_t xn0 = rsamp[i];
+                        int64_t tmp = (int64_t)b0 * xn0 + (int64_t)b1 * xn1 + (int64_t)b2 * xn2 +
+                                      (int64_t)a1 * byn1 + (int64_t)a2 * byn2;
+                        tmp <<= 2;
+                        tmp += (tmp & 0x10000) ? 0x8000 : 0x7FFF;
+                        tmp >>= 16;
+                        int16_t yn0 = clampS16((int32_t)tmp);
+                        xn2 = xn1; byn2 = byn1; xn1 = xn0; byn1 = yn0;
+                        rsamp[i] = yn0;
+                    }
+                    writeU16V(pb + 278u, (uint16_t)xn1);
+                    writeU16V(pb + 280u, (uint16_t)xn2);
+                    writeU16V(pb + 282u, (uint16_t)byn1);
+                    writeU16V(pb + 284u, (uint16_t)byn2);
+                } else if (ron != 0u) {
+                    int16_t fyn1 = (int16_t)readU16V(pb + 278u);
+                    uint16_t a0 = readU16V(pb + 280u);
+                    int16_t b0 = (int16_t)readU16V(pb + 282u);
+                    for (int i = 0; i < NS; ++i) {
+                        fyn1 = clampS16((int32_t)(((int32_t)a0 * rsamp[i] + (int32_t)b0 * fyn1) >> 15));
+                        rsamp[i] = fyn1;
+                    }
+                    writeU16V(pb + 278u, (uint16_t)fyn1);
+                }
+
+                uint32_t rfrac = readU16V(pb + 266u);
+                int16_t rprev = (int16_t)readU16V(pb + 272u);
+                int16_t rcur = (int16_t)readU16V(pb + 274u);
+                int16_t rout[NWM]{};
+                int ridx = 0;
+                for (int i = 0; i < NWM; ++i) {
+                    rfrac += 0x55555u;
+                    uint32_t adv = rfrac >> 16;
+                    rfrac &= 0xFFFFu;
+                    for (uint32_t st = 0; st < adv; ++st) {
+                        rprev = rcur;
+                        if (ridx < NS) rcur = rsamp[ridx++];
+                    }
+                    rout[i] = clampS16((int32_t)rprev + ((((int32_t)rcur - rprev) * (int32_t)rfrac) >> 16));
+                }
+                writeU16V(pb + 266u, (uint16_t)rfrac);
+                writeU16V(pb + 272u, (uint16_t)rprev);
+                writeU16V(pb + 274u, (uint16_t)rcur);
+
+                uint16_t rmc = readU16V(pb + 216u);
+                for (int n = 0; n < 8; ++n) {
+                    writeU16V(pb + 250u + (uint32_t)n * 2u, 0u);
+                    if (((rmc >> (2 * n)) & 3u) == 0u) continue;
+                    bool ramp = ((rmc >> (2 * n)) & 2u) != 0u;
+                    uint32_t vdOff = 218u + (uint32_t)n * 4u;
+                    uint16_t vol = readU16V(pb + vdOff);
+                    int32_t vdelta = ramp ? (int16_t)readU16V(pb + vdOff + 2u) : 0;
+                    int16_t dpop = 0;
+                    for (int j = 0; j < NWM; ++j) {
+                        int16_t s16v = clampS16((rout[j] * (int32_t)vol) >> 15);
+                        buf[12 + n][j] += s16v;
+                        vol = (uint16_t)(vol + vdelta);
+                        dpop = s16v;
+                    }
+                    writeU16V(pb + vdOff, vol);
+                    writeU16V(pb + 250u + (uint32_t)n * 2u, (uint16_t)dpop);
+                }
+            }
+
+            writeU32V(pb + 122u, curAddr);
+            writeU16V(pb + 160u, (uint16_t)((readU16V(pb + 160u) & 0xFF00u) | (predScale & 0xFFu)));
+            writeU16V(pb + 162u, (uint16_t)yn1);
+            writeU16V(pb + 164u, (uint16_t)yn2);
+            writeU16V(pb + 170u, (uint16_t)frac);
+            writeU16V(pb + 176u, (uint16_t)prevSmp);
+            writeU16V(pb + 178u, (uint16_t)curSmp);
+            writeU16V(pb + 106u, (uint16_t)veVol);
+            static uint32_t s_axVoiceLogs = 0;
+            if (s_axVoiceLogs < 4u) {
+                ++s_axVoiceLogs;
+                Log("[AX-VOICE #" + std::to_string(s_axVoiceLogs) + "] pb=" + HexStr(pb) +
+                    " fmt=" + std::to_string(fmt) + " mc=" + HexStr(mc) +
+                    " ve=" + HexStr((uint32_t)veVol) + " ratio=" + HexStr(ratio) +
+                    " cur=" + HexStr(curAddr) + " end=" + HexStr(endAddr));
+            }
+            if (stopped) writeU16V(pb + 16u, 0u);
+            ++activeVoices;
+        };
+
         uint32_t pos = listAddr;
-        for (int cmdIdx = 0; cmdIdx < 64; ++cmdIdx) {
+        for (int cmdIdx = 0; cmdIdx < 512; ++cmdIdx) {
             uint16_t op = readU16V(pos);
             pos += 2u;
             if (op == 0x000Eu) break;
-            if (op <= 0x0004u) {
-                uint32_t arg = readU32V(pos);
+            if (op == 0x0000u) {
+                uint32_t a = readU32V(pos);
                 pos += 4u;
-                if (op == 0x0004u) pbBase = arg;
-            } else if (op <= 0x0007u) {
-                if (numAuxCmds < 4) {
-                    auxCmds[numAuxCmds++] = { readU16V(pos), readU32V(pos + 2u), readU32V(pos + 6u) };
+                InitBuffers(a);
+            } else if (op >= 0x0001u && op <= 0x0003u) {
+                uint32_t a = readU32V(pos);
+                pos += 4u;
+                if (op == 0x0003u) {
+                    for (int j = 0; j < NS; ++j) buf[0][j] += readS32At(a + (uint32_t)j * 4u);
+                    for (int j = 0; j < NS; ++j) buf[1][j] -= readS32At(a + 384u + (uint32_t)j * 4u);
+                } else {
+                    for (int j = 0; j < NS; ++j) {
+                        int32_t v = readS32At(a + (uint32_t)j * 4u);
+                        if (op == 0x0001u) { buf[0][j] += v; buf[1][j] += v; }
+                        else { buf[0][j] -= v; buf[1][j] += v; }
+                    }
                 }
-                pos += 10u;
-            } else if (op == 0x0008u || op == 0x0009u) {
-                pos += 12u;
-            } else if (op == 0x000Au) {
-                pos += 8u;
-            } else if (op == 0x000Bu || op == 0x000Cu) {
-                pos += 6u;
-                outAddr = readU32V(pos);
+            } else if (op == 0x0004u) {
+                uint32_t pbAddr = readU32V(pos);
                 pos += 4u;
+                int guard = 0;
+                while (pbAddr != 0u && guard++ < 96) {
+                    uint32_t thisPb = pbAddr;
+                    pbAddr = readU32V(thisPb);
+                    ProcessVoice(thisPb);
+                }
+            } else if (op >= 0x0005u && op <= 0x0007u) {
+                uint16_t vol = readU16V(pos);
+                uint32_t wA = readU32V(pos + 2u);
+                uint32_t rA = readU32V(pos + 6u);
+                pos += 10u;
+                int aux = (int)op - 5;
+                int base = 3 + aux * 3;
+                uint16_t ramp[NS];
+                volumeRamp(axLastAuxVolumes[aux], vol, ramp, NS);
+                axLastAuxVolumes[aux] = vol;
+                if (wA != 0u)
+                    for (int ch = 0; ch < 3; ++ch)
+                        for (int j = 0; j < NS; ++j) writeS32At(wA + (uint32_t)ch * 384u + (uint32_t)j * 4u, buf[base + ch][j]);
+                if (rA != 0u)
+                    for (int ch = 0; ch < 3; ++ch)
+                        for (int j = 0; j < NS; ++j) {
+                            int32_t v = readS32At(rA + (uint32_t)ch * 384u + (uint32_t)j * 4u);
+                            buf[ch][j] += (int32_t)(((int64_t)v * ramp[j]) >> 15);
+                        }
+            } else if (op == 0x0008u || op == 0x0009u) {
+                uint16_t vol = readU16V(pos);
+                uint32_t addrs[6];
+                for (int k = 0; k < 6; ++k) addrs[k] = readU32V(pos + 2u + (uint32_t)k * 4u);
+                pos += 26u;
+                int auxL = (op == 0x0009u) ? 6 : 3;
+                int auxcBuf = (op == 0x0009u) ? 8 : 10;
+                int auxIdx = (int)op - 8;
+                uint16_t ramp[NS];
+                volumeRamp(axLastAuxVolumes[auxIdx], vol, ramp, NS);
+                axLastAuxVolumes[auxIdx] = vol;
+                if (addrs[0] != 0u)
+                    for (int ch = 0; ch < 3; ++ch)
+                        for (int j = 0; j < NS; ++j) writeS32At(addrs[0] + (uint32_t)ch * 384u + (uint32_t)j * 4u, buf[auxL + ch][j]);
+                if (addrs[1] != 0u)
+                    for (int j = 0; j < NS; ++j) writeS32At(addrs[1] + (uint32_t)j * 4u, buf[auxcBuf][j]);
+                const int dest[4] = {0, 1, 2, 9};
+                for (int mi = 0; mi < 4; ++mi) {
+                    if (addrs[2 + mi] != 0u)
+                        for (int j = 0; j < NS; ++j) buf[auxL][j] = readS32At(addrs[2 + mi] + (uint32_t)j * 4u);
+                    for (int j = 0; j < NS; ++j)
+                        buf[dest[mi]][j] += (int32_t)(((int64_t)buf[auxL][j] * ramp[j]) >> 15);
+                }
+            } else if (op == 0x000Au) {
+                uint16_t thr = readU16V(pos);
+                uint16_t frames = readU16V(pos + 2u);
+                uint32_t a = readU32V(pos + 4u);
+                pos += 8u;
+                bool triggered = false;
+                for (int j = 0; j < NS; ++j) {
+                    int64_t al = buf[0][j] < 0 ? -(int64_t)buf[0][j] : buf[0][j];
+                    int64_t ar = buf[1][j] < 0 ? -(int64_t)buf[1][j] : buf[1][j];
+                    if (al > thr || ar > thr) { triggered = true; break; }
+                }
+                int64_t tableOff = -1;
+                if (triggered) {
+                    tableOff = (int64_t)axCompressorPos * 192;
+                    axCompressorPos = frames;
+                } else if (axCompressorPos != 0u) {
+                    --axCompressorPos;
+                    tableOff = (11 + (int64_t)axCompressorPos) * 192;
+                }
+                if (tableOff >= 0 && a != 0u) {
+                    for (int j = 0; j < NS; ++j) {
+                        uint16_t coef = readU16V(a + (uint32_t)tableOff + (uint32_t)j * 2u);
+                        buf[0][j] = (int32_t)(((int64_t)buf[0][j] * coef) >> 15);
+                        buf[1][j] = (int32_t)(((int64_t)buf[1][j] * coef) >> 15);
+                    }
+                }
+            } else if (op == 0x000Bu || op == 0x000Cu) {
+                uint16_t vol = readU16V(pos);
+                uint32_t surroundAddr = readU32V(pos + 2u);
+                uint32_t lrAddr = readU32V(pos + 6u);
+                pos += 10u;
+                uint16_t ramp[NS];
+                volumeRamp(axLastMainVolume, vol, ramp, NS);
+                axLastMainVolume = vol;
+                if (surroundAddr != 0u) {
+                    for (int j = 0; j < NS; ++j) writeS32At(surroundAddr + (uint32_t)j * 4u, buf[2][j]);
+                    if (op == 0x000Cu)
+                        for (int j = 0; j < NS; ++j) writeS32At(surroundAddr + 384u + (uint32_t)j * 4u, buf[9][j]);
+                }
+                if (lrAddr != 0u) {
+                    for (int j = 0; j < NS; ++j) {
+                        int16_t l = clampS16((int32_t)(((int64_t)buf[0][j] * ramp[j]) >> 15));
+                        int16_t r = clampS16((int32_t)(((int64_t)buf[1][j] * ramp[j]) >> 15));
+                        writeS16At(lrAddr + (uint32_t)j * 4u, r);      // formato AI: R,L
+                        writeS16At(lrAddr + (uint32_t)j * 4u + 2u, l);
+                    }
+                }
             } else if (op == 0x000Du) {
+                uint32_t addrs[4];
+                for (int k = 0; k < 4; ++k) addrs[k] = readU32V(pos + (uint32_t)k * 4u);
                 pos += 16u;
+                for (int i = 0; i < 4; ++i) {
+                    if (addrs[i] == 0u) continue;
+                    for (int j = 0; j < NWM; ++j) writeS16At(addrs[i] + (uint32_t)j * 2u, clampS16(buf[12 + i][j]));
+                }
             } else {
                 break;
             }
         }
-        if (outAddr == 0u) return;
-
-        int32_t mixL[96]{};
-        int32_t mixR[96]{};
-        uint32_t activeVoices = 0u;
-
-        if (pbBase != 0u) {
-            for (uint32_t vi = 0u; vi < 96u; ++vi) {
-                uint32_t pb = pbBase + vi * 320u;
-                if (readU16V(pb + 16u) != 1u) continue;
-
-                uint16_t loopFlag = readU16V(pb + 110u);
-                uint16_t fmt      = readU16V(pb + 112u);
-                uint32_t loopAddr = readU32V(pb + 114u);
-                uint32_t endAddr  = readU32V(pb + 118u);
-                uint32_t curAddr  = readU32V(pb + 122u);
-                if (endAddr == 0u) continue;
-
-                uint16_t vL = readU16V(pb + 20u);
-                uint16_t vR = readU16V(pb + 24u);
-                uint16_t vAuxAL = readU16V(pb + 28u);
-                uint16_t vAuxAR = readU16V(pb + 32u);
-                uint16_t vS = readU16V(pb + 52u);
-                int32_t gL = (int32_t)vL + ((int32_t)vAuxAL >> 1) + ((int32_t)vS >> 1);
-                int32_t gR = (int32_t)vR + ((int32_t)vAuxAR >> 1) + ((int32_t)vS >> 1);
-                if (gL > 0x8000) gL = 0x8000;
-                if (gR > 0x8000) gR = 0x8000;
-
-                int32_t veVol   = (int32_t)readU16V(pb + 180u);
-                int32_t veDelta = (int16_t)readU16V(pb + 182u);
-                uint32_t ratio  = ((uint32_t)readU16V(pb + 166u) << 16) | readU16V(pb + 168u);
-                uint32_t frac   = readU16V(pb + 170u);
-                if (ratio > 0x00100000u) ratio = 0x00080000u;
-
-                int16_t prevSmp = (int16_t)readU16V(pb + 176u);
-                int16_t curSmp  = (int16_t)readU16V(pb + 178u);
-
-                int16_t coefs[16]{};
-                if (fmt == 0u) {
-                    for (int c = 0; c < 16; ++c) coefs[c] = (int16_t)readU16V(pb + 126u + (uint32_t)c * 2u);
-                }
-                uint8_t predScale = readU8V(pb + 161u);
-                int16_t yn1 = (int16_t)readU16V(pb + 162u);
-                int16_t yn2 = (int16_t)readU16V(pb + 164u);
-
-                auto nextSample = [&](bool& stopped) -> int16_t {
-                    if (curAddr > endAddr) {
-                        if (loopFlag) {
-                            curAddr = loopAddr;
-                            if (fmt == 0u) {
-                                uint8_t lps = readU8V(pb + 191u);
-                                int16_t lyn1 = (int16_t)readU16V(pb + 192u);
-                                int16_t lyn2 = (int16_t)readU16V(pb + 194u);
-                                if (lps != 0u || lyn1 != 0 || lyn2 != 0) {
-                                    predScale = lps;
-                                    yn1 = lyn1;
-                                    yn2 = lyn2;
-                                } else if ((curAddr & 0xFu) < 2u) {
-                                    predScale = readU8P(((curAddr & ~0xFu) >> 1) & 0x1FFFFFFFu);
-                                    curAddr = (curAddr & ~0xFu) + 2u;
-                                }
-                            }
-                        } else {
-                            stopped = true;
-                            return 0;
-                        }
-                    }
-                    if (fmt == 10u) {
-                        int16_t smp = (int16_t)readU16P((curAddr << 1) & 0x1FFFFFFFu);
-                        ++curAddr;
-                        return smp;
-                    }
-                    if (fmt == 25u) {
-                        int16_t smp = (int16_t)((int8_t)readU8P(curAddr & 0x1FFFFFFFu) << 8);
-                        ++curAddr;
-                        return smp;
-                    }
-                    if (fmt == 0u) {
-                        if ((curAddr & 0xFu) < 2u) {
-                            predScale = readU8P(((curAddr & ~0xFu) >> 1) & 0x1FFFFFFFu);
-                            curAddr = (curAddr & ~0xFu) + 2u;
-                        }
-                        uint8_t b = readU8P((curAddr >> 1) & 0x1FFFFFFFu);
-                        int32_t nib = (curAddr & 1u) ? (int32_t)(b & 0x0Fu) : (int32_t)((b >> 4) & 0x0Fu);
-                        if (nib >= 8) nib -= 16;
-                        int32_t scale = 1 << (predScale & 0x0Fu);
-                        int32_t pred  = (predScale >> 4) & 0x07u;
-                        int32_t c1 = coefs[pred * 2], c2 = coefs[pred * 2 + 1];
-                        int32_t val = (((nib * scale) << 11) + 1024 + (c1 * (int32_t)yn1 + c2 * (int32_t)yn2)) >> 11;
-                        if (val > 32767) val = 32767;
-                        else if (val < -32768) val = -32768;
-                        yn2 = yn1;
-                        yn1 = (int16_t)val;
-                        ++curAddr;
-                        if ((curAddr & 0xFu) == 0u) {
-                            predScale = readU8P((curAddr >> 1) & 0x1FFFFFFFu);
-                            curAddr += 2u;
-                        }
-                        return (int16_t)val;
-                    }
-                    return 0;
-                };
-
-                bool stopped = false;
-                for (int s = 0; s < 96; ++s) {
-                    uint32_t f = frac + ratio;
-                    uint32_t adv = f >> 16;
-                    frac = f & 0xFFFFu;
-                    if (adv > 16u) adv = 16u;
-                    for (uint32_t step = 0u; step < adv && !stopped; ++step) {
-                        prevSmp = curSmp;
-                        curSmp = nextSample(stopped);
-                    }
-                    if (stopped) break;
-                    int32_t interp = (int32_t)prevSmp + ((((int32_t)curSmp - (int32_t)prevSmp) * (int32_t)frac) >> 16);
-                    int32_t amp = (interp * veVol) >> 15;
-                    mixL[s] += (amp * gL) >> 15;
-                    mixR[s] += (amp * gR) >> 15;
-                    veVol += veDelta;
-                    if (veVol < 0) veVol = 0;
-                    else if (veVol > 0x8000) veVol = 0x8000;
-                }
-
-                writeU32V(pb + 122u, curAddr);
-                writeU16V(pb + 160u, (uint16_t)((readU16V(pb + 160u) & 0xFF00u) | predScale));
-                writeU16V(pb + 162u, (uint16_t)yn1);
-                writeU16V(pb + 164u, (uint16_t)yn2);
-                writeU16V(pb + 170u, (uint16_t)frac);
-                writeU16V(pb + 176u, (uint16_t)prevSmp);
-                writeU16V(pb + 178u, (uint16_t)curSmp);
-                writeU16V(pb + 180u, (uint16_t)veVol);
-                static uint32_t s_axVoiceLogs = 0;
-                if (s_axVoiceLogs < 4u) {
-                    ++s_axVoiceLogs;
-                    Log("[AX-VOICE #" + std::to_string(s_axVoiceLogs) + "] idx=" + std::to_string(vi) +
-                        " fmt=" + std::to_string(fmt) + " vL=" + HexStr(vL) + " vR=" + HexStr(vR) +
-                        " auxL=" + HexStr(vAuxAL) + " ve=" + HexStr(veVol) + " ratio=" + HexStr(ratio) +
-                        " cur=" + HexStr(curAddr) + " end=" + HexStr(endAddr));
-                }
-                if (stopped) writeU16V(pb + 16u, 0u);
-                ++activeVoices;
-            }
-        }
-
-        for (int a = 0; a < numAuxCmds; ++a) {
-            if (auxCmds[a].writeAddr != 0u) {
-                uint8_t* wPtr = const_cast<uint8_t*>(GuestToHost(auxCmds[a].writeAddr & 0x1FFFFFFFu, 1536u));
-                if (wPtr) std::memset(wPtr, 0, 1536u);
-            }
-            if (auxCmds[a].readAddr != 0u) {
-                const uint8_t* rPtr = GuestToHost(auxCmds[a].readAddr & 0x1FFFFFFFu, 1152u);
-                if (rPtr) {
-                    auto readS32At = [&](size_t byteOff) -> int32_t {
-                        uint32_t u = ((uint32_t)rPtr[byteOff] << 24) | ((uint32_t)rPtr[byteOff + 1] << 16) |
-                                     ((uint32_t)rPtr[byteOff + 2] << 8) | (uint32_t)rPtr[byteOff + 3];
-                        return (int32_t)u;
-                    };
-                    int32_t auxPeak = 0;
-                    for (int s = 0; s < 96; ++s) {
-                        int32_t vl = std::abs(readS32At((size_t)s * 4u));
-                        int32_t vr = std::abs(readS32At(384u + (size_t)s * 4u));
-                        int32_t vs = std::abs(readS32At(768u + (size_t)s * 4u));
-                        auxPeak = std::max(auxPeak, std::max(vl, std::max(vr, vs)));
-                    }
-                    if (auxPeak > 0) {
-                        int shift = (auxPeak > 0x00FFFFFF) ? 16 : ((auxPeak > 0x0001FFFF) ? 8 : 0);
-                        int32_t g = (int32_t)auxCmds[a].gain;
-                        if (g == 0) g = 0x8000;
-                        for (int s = 0; s < 96; ++s) {
-                            int32_t al = readS32At((size_t)s * 4u) >> shift;
-                            int32_t ar = readS32At(384u + (size_t)s * 4u) >> shift;
-                            int32_t as = readS32At(768u + (size_t)s * 4u) >> shift;
-                            int32_t sl = al + ((as * 2) / 3);
-                            int32_t sr = ar + ((as * 2) / 3);
-                            mixL[s] += (sl * g) >> 15;
-                            mixR[s] += (sr * g) >> 15;
-                        }
-                    }
-                }
-            }
-        }
-
-        uint8_t* outPtr = const_cast<uint8_t*>(GuestToHost(outAddr & 0x1FFFFFFFu, 384u));
-        if (outPtr) {
-            int32_t peak = 0;
-            for (int s = 0; s < 96; ++s) {
-                int32_t l = std::clamp(mixL[s], -32768, 32767);
-                int32_t r = std::clamp(mixR[s], -32768, 32767);
-                peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
-                uint16_t ul = (uint16_t)(int16_t)l;
-                uint16_t ur = (uint16_t)(int16_t)r;
-                outPtr[s * 4 + 0] = (uint8_t)(ul >> 8);
-                outPtr[s * 4 + 1] = (uint8_t)(ul & 0xFFu);
-                outPtr[s * 4 + 2] = (uint8_t)(ur >> 8);
-                outPtr[s * 4 + 3] = (uint8_t)(ur & 0xFFu);
-            }
-        }
+        (void)activeVoices;
     }
 
     WII_NOINLINE void HandleMMIO_Write(uint32_t addr, uint32_t val, uint8_t width = 4u) {
@@ -1396,10 +1668,32 @@ public:
             }
             return;
         }
-        if (addr == 0xCC005028) {
-            dspDmaDone = true;   // Segnala completamento DMA ARAM
-            dspMailReady = true; // Segnala mail di risposta DSP disponibile
-            if (disc.isOpen) dspCsr |= 0x0020u; // ARINT
+        if (addr == 0xCC005020u) {
+            if (width == 4u) arDmaMm = (((val >> 16) & 0x03FFu) << 16) | (val & 0xFFE0u);
+            else arDmaMm = (arDmaMm & 0xFFFFu) | ((val & 0x03FFu) << 16);
+            return;
+        }
+        if (addr == 0xCC005022u) { arDmaMm = (arDmaMm & 0xFFFF0000u) | (val & 0xFFE0u); return; }
+        if (addr == 0xCC005024u) {
+            if (width == 4u) arDmaAr = (((val >> 16) & 0x03FFu) << 16) | (val & 0xFFE0u);
+            else arDmaAr = (arDmaAr & 0xFFFFu) | ((val & 0x03FFu) << 16);
+            return;
+        }
+        if (addr == 0xCC005026u) { arDmaAr = (arDmaAr & 0xFFFF0000u) | (val & 0xFFE0u); return; }
+        if (addr == 0xCC005028u) {
+            if (width == 4u) {
+                arDmaDir = (val & 0x80000000u) != 0;
+                arDmaCnt = (val & 0x03FFFFFFu) & ~0x1Fu;
+                DoAramDma();
+            } else {
+                arDmaDir = (val & 0x8000u) != 0;
+                arDmaCnt = (arDmaCnt & 0xFFFFu) | ((val & 0x03FFu) << 16);
+            }
+            return;
+        }
+        if (addr == 0xCC00502Au) {
+            arDmaCnt = (arDmaCnt & 0xFFFF0000u) | (val & 0xFFE0u);
+            DoAramDma();
             return;
         }
         if (addr == 0xCC005004 || addr == 0xCC005000 || addr == 0xCC005002) {
@@ -1442,7 +1736,7 @@ public:
             mmioStore[0x5036u >> 1] = (uint16_t)val;
             if (val & 0x8000u) {
                 uint32_t dmaLen = (val & 0x7FFFu) << 5;
-                uint64_t ticks = std::max<uint64_t>(45000ULL, (uint64_t)dmaLen * 474ULL);
+                uint64_t ticks = std::max<uint64_t>(45000ULL, (uint64_t)dmaLen * ((AiSampleRate() >= 48000u) ? 316ULL : 474ULL));
                 aiDmaPeriodTb = ticks;
                 if (!aiDmaArmed) {
                     aiDmaArmed = true;
@@ -2212,7 +2506,9 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
                 uint16_t lenCtrl = (uint16_t)(mmioStore[0x5036u >> 1] & 0xFFFFu);
                 if (lenCtrl & 0x8000u) {
                     uint32_t dmaLen = (lenCtrl & 0x7FFFu) << 5;
-                    uint64_t ticks = std::max<uint64_t>(45000ULL, (uint64_t)dmaLen * 474ULL);
+                    const uint32_t aiRate = AiSampleRate();
+                    const uint64_t byteTicks = (aiRate >= 48000u) ? 316ULL : 474ULL;
+                    uint64_t ticks = std::max<uint64_t>(45000ULL, (uint64_t)dmaLen * byteTicks);
                     aiDmaPeriodTb = ticks;
                     aiDmaStartTb = nowTb;
                     aiDmaReadyTb = nowTb + ticks;
@@ -2222,7 +2518,7 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
                         uint32_t phys = ((hi << 16) | lo) & 0x1FFFFFFFu;
                         const uint8_t* ptr = GuestToHost(phys, dmaLen);
                         if (ptr) {
-                            onAiDma(reinterpret_cast<const int16_t*>(ptr), dmaLen / 2u);
+                            onAiDma(reinterpret_cast<const int16_t*>(ptr), dmaLen / 2u, aiRate);
                         }
                     }
                     dspCsr |= 0x0008u; // AIDINT
