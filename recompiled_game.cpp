@@ -4,6 +4,8 @@
 #endif
 #include <windows.h>
 #include <iostream>
+#include <string>
+#include <cstdlib>
 #include <thread>
 #include <chrono>
 #include <algorithm>
@@ -4236,7 +4238,7 @@ void Func_0x80006650(PPCContext* ctx) {
 loc_0x80006664:
     /* 0x80006664: 0x7C00286C */ /* sync/cache/tlb nop */;
     /* 0x80006668: 0x7C0004AC */ /* sync/cache/tlb nop */;
-    /* 0x8000666C: 0x7C002FAC */ /* sync/cache/tlb nop */;
+    /* 0x8000666C: 0x7C002FAC */ g_Memory.jit.InvalidateRange(ctx->r[5]);
     /* 0x80006670: 0x30A50008 */ { uint64_t res = (uint64_t)ctx->r[5] + (uint64_t)(uint32_t)(int32_t)8; ctx->xer = (ctx->xer & ~0x20000000u) | ((res >> 32) ? 0x20000000u : 0); ctx->r[5] = (uint32_t)res; }
     /* 0x80006674: 0x3484FFF8 */ { uint64_t res = (uint64_t)ctx->r[4] + (uint64_t)(uint32_t)(int32_t)-8; ctx->xer = (ctx->xer & ~0x20000000u) | ((res >> 32) ? 0x20000000u : 0); ctx->r[4] = (uint32_t)res; UpdateCR0(ctx, ctx->r[4]); }
     /* 0x80006678: 0x4080FFEC */ if (EvaluateCondition(ctx, 4, 0)) goto loc_0x80006664;
@@ -29547,7 +29549,7 @@ loc_0x8001b7e8:
     /* 0x8001B7E8: 0x7C00286C */ /* sync/cache/tlb nop */;
     /* 0x8001B7EC: 0x7C0028AC */ /* sync/cache/tlb nop */;
     /* 0x8001B7F0: 0x7C0004AC */ /* sync/cache/tlb nop */;
-    /* 0x8001B7F4: 0x7C002FAC */ /* sync/cache/tlb nop */;
+    /* 0x8001B7F4: 0x7C002FAC */ g_Memory.jit.InvalidateRange(ctx->r[5]);
     /* 0x8001B7F8: 0x30A50008 */ { uint64_t res = (uint64_t)ctx->r[5] + (uint64_t)(uint32_t)(int32_t)8; ctx->xer = (ctx->xer & ~0x20000000u) | ((res >> 32) ? 0x20000000u : 0); ctx->r[5] = (uint32_t)res; }
     /* 0x8001B7FC: 0x3484FFF8 */ { uint64_t res = (uint64_t)ctx->r[4] + (uint64_t)(uint32_t)(int32_t)-8; ctx->xer = (ctx->xer & ~0x20000000u) | ((res >> 32) ? 0x20000000u : 0); ctx->r[4] = (uint32_t)res; UpdateCR0(ctx, ctx->r[4]); }
     /* 0x8001B800: 0x4080FFE8 */ if (EvaluateCondition(ctx, 4, 0)) goto loc_0x8001b7e8;
@@ -44338,7 +44340,7 @@ void Func_0x800275F0(PPCContext* ctx) {
     /* 0x80027604: 0x5484D97E */ ctx->r[4] = PPC_rlwinm(ctx->r[4], 27, 5, 31);
     /* 0x80027608: 0x7C8903A6 */ PPC_SetSPR(ctx, 9, ctx->r[4]);
 loc_0x8002760c:
-    /* 0x8002760C: 0x7C001FAC */ /* sync/cache/tlb nop */;
+    /* 0x8002760C: 0x7C001FAC */ g_Memory.jit.InvalidateRange(ctx->r[3]);
     /* 0x80027610: 0x38630020 */ ctx->r[3] = ctx->r[3] + 32;
     /* 0x80027614: 0x4200FFF8 */ if (EvaluateCondition(ctx, 16, 0)) goto loc_0x8002760c;
     /* 0x80027618: 0x7C0004AC */ /* sync/cache/tlb nop */;
@@ -273549,7 +273551,17 @@ static void ApplyInitialSdaPatches(uint32_t r13) {
 }
 
 int StartRecompiledGame() {
-    g_Memory.LoadDol("C:/Users/Valerio/Desktop/wiirecomp/FIFA 15 - Legacy Edition (Europe) (De,Es,It).wbfs");
+    // Il percorso del gioco non e' cotto nel codice generato: argv[1], poi WII_GAME_PATH.
+    std::string gamePath;
+    if (__argc >= 2) gamePath = __argv[1];
+    if (gamePath.empty()) {
+        if (const char* env = std::getenv("WII_GAME_PATH")) gamePath = env;
+    }
+    // Se gamePath e' vuoto, LoadDol usa game_path.txt (scritto dalla GUI) o boot.dol.
+    if (!g_Memory.LoadDol(gamePath)) {
+        Log("[NATIVE] Nessun gioco caricato: passa il percorso come primo argomento, imposta WII_GAME_PATH o usa la GUI.");
+        return 1;
+    }
     InitializeGameDispatchTable();
     if (const char* relName = std::getenv("WII_REL_MODULE")) {
         if (relName[0]) LoadRelModuleFromDisc(relName);

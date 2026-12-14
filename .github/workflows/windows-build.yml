@@ -26,3 +26,20 @@ jobs:
           name: WiiRecomp-Studio-Windows
           path: build/Release/WiiRecomp_Studio.exe
           if-no-files-found: error
+
+  aot-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure recompiler
+        run: cmake -S . -B build-aot -A x64
+      - name: Build recompiler
+        run: cmake --build build-aot --config Release --target wiirecomp
+      - name: Generate synthetic DOL
+        run: python tools/generate_test_dol.py build-aot/test_game.dol
+      - name: Generate recompiled_game.cpp
+        run: build-aot/Release/wiirecomp.exe build-aot/test_game.dol recompiled_game.cpp
+      - name: Configure AOT target
+        run: cmake -S . -B build-native -A x64
+      - name: Build Game_Native
+        run: cmake --build build-native --config Release --target Game_Native

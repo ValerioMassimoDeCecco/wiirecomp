@@ -21,6 +21,7 @@ out/
 
 # Logs, Dumps & Temporary Test Files
 *.log
+!docs/evidence/*.log
 *.bin
 dolphin_out.txt
 test_recomp.cpp
@@ -39,6 +40,7 @@ Desktop.ini
 # Runtime Captures & Scratch Test Files
 *.png
 *.bmp
+*_output.txt
 nand/
 run_diag/
 run_out/

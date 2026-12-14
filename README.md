@@ -157,9 +157,10 @@ wiirecomp/
 │   ├── test_emu.py               # Framework per il test di emulazione istruzioni PPC
 │   ├── trace_fn.py               # Utilità di tracing chiamate di funzione
 │   ├── tracking_to_md.py         # Genera TRACKING.md da anywii-tracking.json
-│   └── generate_test_dol.py      # Generatore sintetico di file .DOL di test
+│   ├── generate_test_dol.py      # Generatore sintetico di file .DOL di test
+│   └── scratch/                  # Script di indagine one-off, fuori dalla toolchain
 ├── tests/                        # Test CTest (REL loader, Wiimote feedback, WiiPack, JIT+GX)
-├── docs/                         # Specifica, modello di esecuzione, compatibilità
+├── docs/                         # Specifica, modello di esecuzione, compatibilità, evidence/
 ├── CMakeLists.txt                # Configurazione di build CMake per MSVC / Visual Studio 2022
 ├── config.ini                    # Configurazione grafica e controlli (risoluzione, VSync, fullscreen)
 ├── .gitignore                    # Regole di esclusione file compilati, binari e log

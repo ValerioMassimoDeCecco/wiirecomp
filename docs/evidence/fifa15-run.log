@@ -1,0 +1,53 @@
+# Estratto redatto di native_runtime.log - FIFA 15 (EUR), build 2026-12-14
+#
+# Cosa e: estratto non integrale di una sessione reale del runtime AOT
+# (Game_Native.exe, schermata note legali + avvio menu). Il file completo
+# native_runtime.log non e versionato; qui restano solo le righe citate
+# dalle voci di TRACKING.md, con i percorsi personali sostituiti da <repo>.
+# Le righe ripetute (IPC, IRQ, BT-HID) sono ridotte a un campione:
+# "[...]" indica una ripetizione omessa.
+
+[MAIN] Avvio Wii Native Windows Runtime (WiiRecomp)...
+[CONFIG] Caricata configurazione: 1920x1080 ext=nunchuk
+[D3D12] Pipeline DirectX 12 inizializzata con successo (1920x1080)
+[DOL] Caricato (<repo>/FIFA 15 - Legacy Edition (Europe) (De,Es,It).wbfs): 10 sezioni, EntryPoint: 0x80006310
+[RUNTIME] Caricato SQVX69 in memoria... mem1=00000298623AD040
+[RUNTIME] Copia sezione @ 0x80004000 (size: 10048)
+[RUNTIME] Pronto in memoria! EntryPoint: 0x80006310
+[HOOKS] Funzioni libogc agganciate: 0/41
+[BT-STATE] acl=0 ctrl=0 intr=0 iDcid=0x0000 cDcid=0x0000 mode=0x35 pushes=0 reports=0 hciQ=0 intrQ=0 aclQ=0
+[IRQ] ExtInt pending=0x00000008 piSr=0x00000108 piMr=0x000000F8 peSr=0x00000000 hwFlag=0x00000000 hwMask=0x40000000 osMaskC4=0xF7FFF7F0 C8=0x00000000 ipcCtrl=0x00000000 curCtx=0x80113EB8
+[IPC] req=0x133E0020 cmd=1 fd=0 arg=0x000FA818 ret=10 [/dev/stm/immediate]
+[IPC] req=0x133E0020 cmd=1 fd=0 arg=0x000FA82C ret=11 [/dev/stm/eventhook]
+[IPC] req=0x133E0080 cmd=1 fd=0 arg=0x133E2000 ret=12 [/dev/fs]
+[IPC] req=0x133E0080 cmd=1 fd=0 arg=0x0017A498 ret=13 [/dev/es]
+[IPC] req=0x133E0080 cmd=1 fd=0 arg=0x133E2020 ret=14 [/shared2/sys/SYSCONF]
+[IPC] req=0x133E00E0 cmd=1 fd=0 arg=0x133E2180 ret=15 [/title/00000001/00000002/data/setting.txt]
+[IPC] req=0x133E0080 cmd=1 fd=0 arg=0x000FAA10 ret=16 [/dev/net/kd/request]
+[IPC] req=0x133E0080 cmd=1 fd=0 arg=0x000FAAA0 ret=18 [/dev/net/kd/time]
+[IPC] req=0x133E0080 cmd=1 fd=0 arg=0x133E35C0 ret=19 [/dev/di]
+[IPC] req=0x133E0080 cmd=1 fd=0 arg=0x133E2020 ret=-106 [/title/00000001/00000002/data/play_rec.dat]
+[IPC] req=0x133E0080 cmd=1 fd=0 arg=0x133E3640 ret=22 [/dev/usb/oh1/57e/305]
+[IRQ] DEC 0x80000900 fire, curThread=0x80113EB8
+[BT-HCI] op=0x0C13 plen=248
+[VI] XFB (registro VI) = 0x0172EE60 (norm 0x0172EE60)
+[BT-HID] LED=0x1 rumble=0
+[BT-HID] W flags=0x04 addr=0xA400F0 len=1 d=AA 36 E0 80 0A 14
+[BT-HID] W flags=0x04 addr=0xA400F0 len=1 d=55 00 00 00 00 00
+[BT-HID] W flags=0x04 addr=0xB00030 len=1 d=01 00 06 80 13 5E
+[BT-HID] W flags=0x04 addr=0xA400F0 len=1 d=AA 00 1D 00 00 00
+[BT-HID] W flags=0x04 addr=0xA40040 len=6 d=B7 74 C0 B9 B7 74
+[BT-HID] W flags=0x04 addr=0xA40046 len=6 d=C0 B9 B7 74 E3 EA
+[BT-HID] W flags=0x04 addr=0xA4004C len=4 d=D6 FB ED 01 E3 EA
+[BT-EXT] Crypto key ready=1
+[HEARTBEAT] PC=0x8002F180 FB=0x0172EE60 nonBlack=307200 curTh=0x00000000 fifoSz=0 peSr=0x00000003 stack=->0x8002FE50->0x8003DB18->0x80007D1C->0x80007B64->0x80009764->0x80006474->0x00000000
+[PROF dt=2.00s] xfb=200(100.0fps) steps=7379488781(jit=7377399029,int=2089752,comp=3221,inv=0,topOp=31:1348222) slpI=0.0ms gxProc=313.4ms gxRast=54.7ms(fl=199,tri=398,px=57057280,sTev=0,psp=0) gxTex=0.6ms(hit=198,miss=1) gxCp=257.1ms
+[PROF2] jitRaw=0.0ms wg=0.0ms(28912) step=0.0ms(x31=467:641848,x63=0:0) ax=0.0ms(0) irqP=0.0ms disp=365114/338789 ui=463.4ms(327) | par=54.6ms(main=39.4ms,fl=199) seq=0.0ms(fl=0) peTri=0/0/398/0 pePx=0M/0M/114M/0M tg=0(0M)
+[PROF3] cpu%: gx=173774924.0% wg=404669.6% jitPure=1574427769.2% dispStatic=34924826.8% step=8022688.3% topStatic=0.0%
+[BT-HID] W flags=0x04 addr=0xB00033 len=1 d=03 BD 10 80 0E BD
+[BT-HID] W flags=0x04 addr=0xA400F0 len=1 d=AA 39 40 80 0A 14
+[BT-HID] W flags=0x04 addr=0xA40040 len=6 d=18 65 62 A9 18 65
+[BT-HID] W flags=0x04 addr=0xA40046 len=6 d=62 A9 18 65 8C 2A
+[BT-HID] W flags=0x04 addr=0xA4004C len=4 d=60 49 5C 10 8C 2A
+[IRQ] ExtInt pending=0x00004000 piSr=0x00004100 piMr=0x000040F8 peSr=0x00000000 hwFlag=0x40000000 hwMask=0x40000000 osMaskC4=0xF7FFF7E0 C8=0x00000000 ipcCtrl=0x00000036 curCtx=0x801142D0
+[PROF dt=2.00s] xfb=120(60.0fps) steps=4463444310(jit=4463322622,int=121688,comp=0,inv=0,topOp=31:59535) slpI=0.0ms gxProc=185.6ms gxRast=31.9ms(fl=120,tri=240,px=34406400,sTev=0,psp=0) gxTex=0.0ms(hit=120,miss=0) gxCp=153.2ms

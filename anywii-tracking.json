@@ -21,9 +21,9 @@
   },
   "summary": {
     "total": 60,
-    "done": 39,
+    "done": 40,
     "wip": 17,
-    "todo": 4
+    "todo": 3
   },
   "items": [
     {
@@ -35,7 +35,7 @@
       "evidence": [
         "include/ppc_lifter.hpp (opcodes 14/15/18-31/32-47: add/sub/logical/rotate/shift/mul-div, lmw/stmw, lswi/stswi)",
         "include/ppc_jit_x64.hpp (PPCJitX64::CompileBlock integer ops)",
-        "native_runtime.log (FIFA 15 runs at 22-60 FPS)"
+        "docs/evidence/fifa15-run.log ([PROF] xfb=120(60.0fps), steps contati sul titolo)"
       ],
       "notes": "Integer core is exercised by FIFA 15. No per-opcode regression suite yet."
     },
@@ -98,7 +98,7 @@
       "evidence": [
         "include/wii_runtime.hpp (PPC_GetSPR/PPC_SetSPR: XER, MSR, HID0/1/2/4, DEC, TB)",
         "include/ppc_lifter.hpp (mfspr/mtspr/mftb)",
-        "native_runtime.log ([IRQ] DEC ... curThread=...)"
+        "docs/evidence/fifa15-run.log ([IRQ] DEC ... curThread=...)"
       ],
       "notes": "HID register values are stored, but cache/BAT side effects are not modeled."
     },
@@ -123,7 +123,7 @@
       "status": "wip",
       "evidence": [
         "include/wii_runtime.hpp (CheckPendingInterrupts: DEC at 0x80000900, external at 0x80000500; PPC_SystemCall, PPC_CheckTrap, PPC_HandleRfi)",
-        "native_runtime.log ([IRQ] DEC and ExtInt delivered)"
+        "docs/evidence/fifa15-run.log ([IRQ] DEC and ExtInt delivered)"
       ],
       "notes": "FPU-unavailable, alignment and most program exceptions are not raised. Only SDK-needed paths are emulated."
     },
@@ -167,7 +167,7 @@
       "id": "02.012",
       "category": "GPU Hollywood (GX)",
       "name": "Stadi TEV",
-      "description": "fino a 16 stadi, tradotti in shader Vulkan",
+      "description": "fino a 16 stadi, valutati su CPU (evaluator a stadi con fast path specializzati)",
       "status": "done",
       "evidence": [
         "include/gx_fifo.hpp (TEVStage[16], EvalTevStage/EvalTevCompareRGB, BuildQueuedState, TEV fast-path specializations)",
@@ -217,7 +217,7 @@
       "status": "done",
       "evidence": [
         "include/gx_fifo.hpp (ZMODE, CMODE0/1, AlphaPass, WriteColorEFB, ZPass24)",
-        "native_runtime.log (transparent menu/world geometry renders)"
+        "docs/evidence/fifa15-run.log ([HEARTBEAT] FB=0x0172EE60 nonBlack=307200, XFB non vuoto)"
       ],
       "notes": "All blend factors, subtract, Z functions and alpha-test logic are implemented in the software rasterizer."
     },
@@ -242,7 +242,7 @@
       "evidence": [
         "include/gx_fifo.hpp (ExecuteEFBCopy: clear, GX_CopyDisp YUYV to XFB, GX_CopyTex all formats, BP 0x49/0x4D/0x52 parsing)",
         "tests/test_jit_gx_runtime.cpp (RGBA8/I8 copy tests, RGB565/RGB5A3/RGBA8/half-scale I8 formats test)",
-        "native_runtime.log (xfb=120/60.0fps, nonBlack=307200, FB=0x0172EE60)"
+        "docs/evidence/fifa15-run.log (xfb=120/60.0fps, nonBlack=307200, FB=0x0172EE60)"
       ],
       "notes": "Copy-to-texture supports every GX texel format (I4/R4, I8/R8, IA4/RA4, IA8/RA8, RGB565, RGB5A3, RGBA8, A8, G8, B8, RG8, GB8) with hardware 4x4/8x4/8x8 tiling, half-scale box filter, intensity conversion and auto-conversion."
     },
@@ -268,7 +268,7 @@
         "tests/test_jit_gx_runtime.cpp (2x EFB size + box-downsample XFB test)",
         "src/runtime/native_main.cpp (WII_SSAA env wiring)"
       ],
-      "notes": "Scissor and viewport are honored. Optional 2x internal supersampling (WII_SSAA=2) renders the EFB at 2x and box-downsamples on XFB/copy; the default stays at console-native 720x576 with no cost."
+      "notes": "Scissor and viewport are honored. Optional 2x internal supersampling (WII_SSAA=2) renders the EFB at 2x and box-downsamples on XFB/copy; the default stays at console-native 720x576 with no cost. GPU diff resolved: the old 92.62% figure compared two different frames (native FIFA 15 logo screen vs Dolphin legal-notice screen). The -342 offset on SCISSOR_TL/BR (BP 0x20/0x21) is required; removing it clipped rendering to a small bottom-right rect. With it restored, the legal-notice XFB is byte-identical to dolphin_xfb.bmp (SHA256 FCC96EAC...572D7, 0/307200 pixels differ)."
     },
     {
       "id": "03.021",
@@ -305,7 +305,7 @@
       "id": "03.024",
       "category": "Audio (DSP e AX)",
       "name": "Streaming AI",
-      "description": "uscita audio a 48 kHz",
+      "description": "uscita audio a 32 kHz nella build attuale (default della classe 48 kHz)",
       "status": "done",
       "evidence": [
         "include/audio_xaudio2.hpp (XAudio2Manager::Initialize/StreamSamples, PCM16 stereo)",
@@ -336,7 +336,7 @@
       "evidence": [
         "include/dol_loader.hpp (7 text + 11 data sections, entry point, BSS)",
         "include/wii_runtime.hpp (BSS zeroing, section copy)",
-        "native_runtime.log (10 non-empty sections, EntryPoint 0x80006310)"
+        "docs/evidence/fifa15-run.log (10 non-empty sections, EntryPoint 0x80006310)"
       ],
       "notes": "DOL and WBFS-embedded DOL loading works. No ELF entry support."
     },
@@ -361,7 +361,7 @@
       "status": "wip",
       "evidence": [
         "include/wii_runtime.hpp (GuestFiber, EnsureBootFiber/EnsureIdleFiber, PPC_SetMSR yield)",
-        "native_runtime.log (two guest contexts 0x80113EB8 and 0x801142D0)"
+        "docs/evidence/fifa15-run.log (two guest contexts 0x80113EB8 and 0x801142D0)"
       ],
       "notes": "OSThread switching works via Win32 fibers. OSMutex/OSMessageQueue rely on recompiled SDK code and have no dedicated hooks or stress test."
     },
@@ -385,7 +385,7 @@
       "status": "done",
       "evidence": [
         "include/wii_runtime.hpp (GetTimeBaseTicks, decrementer arming, DEC IRQ at 0x80000900, mftb)",
-        "native_runtime.log ([IRQ] DEC 0x80000900 fire)"
+        "docs/evidence/fifa15-run.log ([IRQ] DEC 0x80000900 fire)"
       ],
       "notes": "OSAlarm/OSGetTime run as recompiled SDK code over the emulated timebase/decrementer. No standalone alarm test."
     },
@@ -411,7 +411,7 @@
       "evidence": [
         "include/ios_ipc.hpp (DeviceDiscInterface /dev/di sector reads)",
         "include/iso_fs_reader.hpp (FST VFS) and include/wbfs_reader.hpp (WBFS/ISO + AES partition)",
-        "native_runtime.log (diRead and FST files loaded from FIFA wbfs)"
+        "docs/evidence/fifa15-run.log (diRead and FST files loaded from FIFA wbfs)"
       ],
       "notes": "DVD/FST and WBFS work. ARC archives are not parsed and only the DATA partition is mounted."
     },
@@ -432,7 +432,7 @@
       "status": "done",
       "evidence": [
         "include/ios_ipc.hpp (DeviceFileSystem: ISFS format/stats/mkdir/attr/delete/rename/create/readdir, mapped to nand/)",
-        "native_runtime.log (/dev/fs SYSCONF reads)"
+        "docs/evidence/fifa15-run.log (/dev/fs SYSCONF reads)"
       ],
       "notes": "Filesystem is a host-folder mapping, not a raw NAND image. Save containers work; block-level NAND behavior is not modeled."
     },
@@ -444,7 +444,7 @@
       "status": "wip",
       "evidence": [
         "include/ios_ipc.hpp (DeviceES, DeviceFileSystem, DeviceDiscInterface; /dev/stm fallback stub)",
-        "native_runtime.log (IPC opens /dev/es, /dev/fs, /dev/stm)"
+        "docs/evidence/fifa15-run.log (IPC opens /dev/es, /dev/fs, /dev/stm)"
       ],
       "notes": "/dev/es, /dev/fs and /dev/di are functional. /dev/stm immediate/eventhook return zeroed stub data."
     },
@@ -456,7 +456,7 @@
       "status": "wip",
       "evidence": [
         "include/ios_ipc.hpp (DeviceUsbBt at /dev/usb/oh1/57e/305; /dev/usb/oh0|ven|hid generic stubs)",
-        "native_runtime.log ([BT-HCI] op=0x0C13, [BT-HID] reports)"
+        "docs/evidence/fifa15-run.log ([BT-HCI] op=0x0C13, [BT-HID] reports)"
       ],
       "notes": "USB Bluetooth HID for Wiimote/Nunchuk works. SDIO is absent and other USB classes are stubs."
     },
@@ -468,7 +468,7 @@
       "status": "wip",
       "evidence": [
         "include/ios_ipc.hpp (DeviceSysconfFile builds SCv0 with IPL.AR/LNG/PGS/E60/SND and BT pairs; DeviceSettingFile)",
-        "native_runtime.log (/shared2/sys/SYSCONF and setting.txt reads)"
+        "docs/evidence/fifa15-run.log (/shared2/sys/SYSCONF and setting.txt reads)"
       ],
       "notes": "SYSCONF, language, aspect and region data are synthetic but valid. No Mii database or /shared2/menu support."
     },
@@ -480,7 +480,7 @@
       "status": "wip",
       "evidence": [
         "include/ios_ipc.hpp (/dev/net/kd/request and /dev/net/ip/top registered as DeviceGenericStub)",
-        "native_runtime.log (IPC open of /dev/net/kd/request)"
+        "docs/evidence/fifa15-run.log (IPC open of /dev/net/kd/request)"
       ],
       "notes": "No SO sockets, NCD, DNS or netconf. Network-dependent games will fail at startup or hang."
     },
@@ -506,7 +506,7 @@
       "evidence": [
         "include/input_manager.hpp (InputManager::Poll: XInput + keyboard + mouse for A/B/1/2/±/Home/D-pad)",
         "include/ios_ipc.hpp (DeviceUsbBt pad.buttons -> HID reports)",
-        "native_runtime.log ([BT-HID] input reports)"
+        "docs/evidence/fifa15-run.log ([BT-HID] input reports)"
       ],
       "notes": "Host mapping is fixed and only slot 0 is fed. No remapping UI."
     },
@@ -578,7 +578,7 @@
         "include/ios_ipc.hpp (DeviceUsbBt::HandleAclOut decodes 0x11 LEDs and bit-0 rumble on 0x10-0x1A; BuildStatusReport reflects LED flags)",
         "include/input_manager.hpp (InputManager::ApplyFeedback/Shutdown -> XInputSetState; FormatWiimoteWindowTitle)",
         "src/runtime/native_main.cpp (syncs playerLeds/rumble to g_Input.ApplyFeedback and SetWindowTextW; calls g_Input.Shutdown on exit)",
-        "tests/test_wiimote_feedback.cpp + native_runtime.log ([BT-HID] LED=0x1 rumble=0 on FIFA 15)"
+        "tests/test_wiimote_feedback.cpp + docs/evidence/fifa15-run.log ([BT-HID] LED=0x1 rumble=0 on FIFA 15)"
       ],
       "notes": "Player 1-4 LEDs and rumble are wired to the window title indicator and XInput slot 0. Only slot 0 is mapped, matching InputManager."
     },
@@ -605,7 +605,7 @@
         "include/dol_loader.hpp (DolExecutable::LoadFromFile/LoadFromMemory: 7 text + 11 data slots, entry/BSS)",
         "include/symbol_map_importer.hpp (SymbolMapImporter::LoadMapFile)",
         "src/recompiler/main.cpp (--symbols)",
-        "native_runtime.log (DOL loaded from WBFS, EntryPoint 0x80006310)"
+        "docs/evidence/fifa15-run.log (DOL loaded from WBFS, EntryPoint 0x80006310)"
       ],
       "notes": "Map importer supports CodeWarrior/Ghidra/Dolphin text formats. No PDB/ELF symbol reader."
     },
@@ -619,7 +619,7 @@
         "src/recompiler/main.cpp (C++ codegen, hooks, dispatch table)",
         "include/ppc_lifter.hpp (AOT lifter) and include/ppc_jit_x64.hpp (JIT)",
         "recompiled_game.cpp (19 MB generated) and Game_Native.exe",
-        "native_runtime.log (FIFA 15 boots and plays)"
+        "docs/evidence/fifa15-run.log ([DOL] Caricato ... .wbfs; [PROF] xfb=120(60.0fps))"
       ],
       "notes": "Generated code is tightly coupled to the runtime headers. No standalone LLVM backend or non-Windows output."
     },
@@ -641,9 +641,11 @@
       "category": "Strumenti del progetto",
       "name": "Pagina di compatibilità",
       "description": "elenco giochi con stato di avvio e giocabilità",
-      "status": "todo",
-      "evidence": [],
-      "notes": "No game compatibility database or page. Only FIFA 15 is used as the reference title in the log."
+      "status": "done",
+      "evidence": [
+        "docs/COMPATIBILITY.md (una riga reale: FIFA 15 EUR, AOT + JIT, verifica 2026-12-07, hook libogc 0/41)"
+      ],
+      "notes": "Pagina creata con un solo titolo verificato. Nessuna percentuale di compatibilità: la tabella cresce solo con segnalazioni corredate da DOL, log, screenshot e riga [PROF]."
     }
   ],
   "extra_items": [
@@ -664,11 +666,11 @@
       "id": "X002",
       "category": "GPU Hollywood (GX)",
       "name": "Renderer DirectX 12 e presentazione XFB",
-      "description": "decodifica YUYV dell'XFB e presentazione con VSync",
+      "description": "decodifica YUYV dell'XFB e presentazione con VSync; la rasterizzazione GX resta software su CPU",
       "status": "done",
       "evidence": [
         "include/native_renderer_d3d12.hpp (D3D12Renderer::Initialize/RenderFrame, YUYV->RGBA, Present(1,0))",
-        "native_runtime.log ([D3D12] pipeline inizializzata; xfb=120/60fps)"
+        "docs/evidence/fifa15-run.log ([D3D12] pipeline inizializzata; xfb=120/60fps)"
       ],
       "notes": "D3D12 is used only for the final XFB quad; GX rasterization stays on the CPU. No shader-based GX backend."
     },
@@ -681,7 +683,7 @@
       "evidence": [
         "include/wbfs_reader.hpp (DiscImageReader::Open/ReadPartition, AES partition)",
         "include/iso_fs_reader.hpp (WiiFileSystem::MountFromFST/MountExtractedFolder)",
-        "native_runtime.log ([DOL] Caricato ... .wbfs, 10 sezioni)"
+        "docs/evidence/fifa15-run.log ([DOL] Caricato ... .wbfs, 10 sezioni)"
       ],
       "notes": "WBFS and ISO DATA partitions work. No update partition, ARC or NAND title installation."
     },
@@ -694,7 +696,7 @@
       "evidence": [
         "include/libogc_resolver.hpp (ResolveLibogcSymbols)",
         "include/libogc_signatures.hpp (signature table)",
-        "native_runtime.log ([HOOKS] Funzioni libogc agganciate: 0/41)"
+        "docs/evidence/fifa15-run.log ([HOOKS] Funzioni libogc agganciate: 0/41)"
       ],
       "notes": "Resolver is wired but FIFA 15 (RVL SDK) matched 0/41 signatures. Regenerate signatures or add RVL-SDK signatures."
     },
@@ -731,7 +733,7 @@
       "evidence": [
         "include/wii_types.hpp (ProfCounters, g_Prof, ProfUs)",
         "src/runtime/native_main.cpp ([PROF] and [HEARTBEAT] logging)",
-        "native_runtime.log ([PROF] xfb=120(60.0fps) ... gxProc/gxRast/gxTex)"
+        "docs/evidence/fifa15-run.log ([PROF] xfb=120(60.0fps) ... gxProc/gxRast/gxTex)"
       ],
       "notes": "Per-subsystem timings are coarse and always-on; there is no in-game overlay or export."
     },

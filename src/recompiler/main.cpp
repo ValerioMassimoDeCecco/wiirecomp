@@ -285,6 +285,8 @@ int main(int argc, char* argv[]) {
     out << "#endif\n";
     out << "#include <windows.h>\n";
     out << "#include <iostream>\n";
+    out << "#include <string>\n";
+    out << "#include <cstdlib>\n";
     out << "#include <thread>\n";
     out << "#include <chrono>\n";
     out << "#include <algorithm>\n";
@@ -369,13 +371,18 @@ int main(int argc, char* argv[]) {
     }
     out << "}\n\n";
 
-    std::string safeDolPath = dolPath;
-    for (char& c : safeDolPath) {
-        if (c == '\\') c = '/';
-    }
-
     out << "int StartRecompiledGame() {\n";
-    out << "    g_Memory.LoadDol(\"" << safeDolPath << "\");\n";
+    out << "    // Il percorso del gioco non e' cotto nel codice generato: argv[1], poi WII_GAME_PATH.\n";
+    out << "    std::string gamePath;\n";
+    out << "    if (__argc >= 2) gamePath = __argv[1];\n";
+    out << "    if (gamePath.empty()) {\n";
+    out << "        if (const char* env = std::getenv(\"WII_GAME_PATH\")) gamePath = env;\n";
+    out << "    }\n";
+    out << "    // Se gamePath e' vuoto, LoadDol usa game_path.txt (scritto dalla GUI) o boot.dol.\n";
+    out << "    if (!g_Memory.LoadDol(gamePath)) {\n";
+    out << "        Log(\"[NATIVE] Nessun gioco caricato: passa il percorso come primo argomento, imposta WII_GAME_PATH o usa la GUI.\");\n";
+    out << "        return 1;\n";
+    out << "    }\n";
     out << "    InitializeGameDispatchTable();\n";
     out << "    if (const char* relName = std::getenv(\"WII_REL_MODULE\")) {\n";
     out << "        if (relName[0]) LoadRelModuleFromDisc(relName);\n";

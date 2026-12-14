@@ -157,6 +157,9 @@ def render(data: dict) -> str:
         "",
         f"**Progress:** `[{bar}]` {percent}%",
         "",
+        "> Copertura della checklist hardware/software: non è una percentuale di giochi funzionanti",
+        "> né una stima di completezza del porting. Vedi \"Limiti noti\" nel README.",
+        "",
     ]
 
     for category, items in grouped_by_category(data["items"]):
