@@ -179,8 +179,8 @@ void TestAramDma() {
     ClearRegion();
     for (int i = 0; i < 32; ++i) g_Memory.mem1[0x60000 + i] = (uint8_t)(0xA0 + i);
     auto& rt = g_Memory;
-    rt.HandleMMIO_Write(0xCC005020, 0x0000, 2u); // MMAddr hi = 0
-    rt.HandleMMIO_Write(0xCC005022, 0x6000, 2u); // MMAddr lo = 0x6000 (phys MEM1)
+    rt.HandleMMIO_Write(0xCC005020, 0x0006, 2u); // MMAddr hi = 6
+    rt.HandleMMIO_Write(0xCC005022, 0x0000, 2u); // MMAddr lo = 0 -> phys 0x60000
     rt.HandleMMIO_Write(0xCC005024, 0x0001, 2u); // ARAddr hi = 1 -> 0x10000
     rt.HandleMMIO_Write(0xCC005026, 0x0000, 2u);
     rt.HandleMMIO_Write(0xCC005028, 0x0000, 2u); // dir = MRAM -> ARAM, count hi = 0
