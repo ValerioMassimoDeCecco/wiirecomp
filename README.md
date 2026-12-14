@@ -1,10 +1,80 @@
 # Wii Native Windows Porting System (WiiRecomp)
 
-Un sistema professionale a **Ricompilazione Statica AOT (Ahead-of-Time)** e **Runtime Nativo Windows (DirectX 12 / XAudio2 / XInput)** per convertire ed eseguire file eseguibili per Nintendo Wii (`.dol`) direttamente su Windows come binari x86_64 nativi, con zero overhead di emulazione della CPU.
+> **Stato: sperimentale.** WiiRecomp traduce il codice macchina PowerPC 750CL di un eseguibile
+> Wii (`.dol`) in C++ e lo esegue su Windows dentro un runtime che reimplementa memoria, GPU,
+> audio, IOS e input. Le istruzioni del gioco girano come codice x86-64 nativo: non c'è un
+> emulatore di istruzioni PowerPC nel percorso caldo. **GPU, DSP audio e IOS non sono nativi**:
+> sono reimplementati ad alto livello (HLE) o emulati in software
+> ([Che cosa viene eseguito davvero](#-che-cosa-viene-eseguito-davvero)).
+> Un solo titolo commerciale (FIFA 15) è stato portato fino al gameplay; il percorso usato
+> dall'utente finale ("Converti in EXE Windows", senza compilatore) è un **runtime JIT**, non una
+> ricompilazione statica. Limiti: [Limiti noti](#-limiti-noti) ·
+> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+
+Obiettivo dichiarato: giochi basati su RVL SDK; il supporto è oggi limitato al titolo di riferimento.
 
 Il progetto include anche **WiiRecomp Studio**, un'interfaccia grafica desktop moderna per Windows con supporto Drag & Drop e console delle operazioni in tempo reale.
 
 **Progress:** [TRACKING.md](TRACKING.md)
+
+---
+
+## ⚖️ "Nativo", "ricompilato", "emulato": cosa significa in questo progetto
+
+Nel mondo delle recomp questi tre termini vengono usati in modo intercambiabile, e quasi tutte
+le discussioni accese nascono da lì. Qui sono usati con questo significato puntuale:
+
+| Termine | Significato in WiiRecomp | Esempio nel codice |
+| :--- | :--- | :--- |
+| **Ricompilazione statica (AOT)** | Le istruzioni PowerPC di un `.dol` vengono tradotte una volta sola in C++; MSVC produce un binario x86-64 che esegue quelle istruzioni senza fetch/decode a runtime | `include/ppc_lifter.hpp` → `src/recompiler/main.cpp` → `recompiled_game.cpp` |
+| **Ricompilazione dinamica (JIT)** | I blocchi PowerPC vengono tradotti in x86-64 mentre il gioco gira, e messi in cache | `include/ppc_jit_x64.hpp` |
+| **HLE (High-Level Emulation)** | Un sottosistema hardware non viene emulato: la sua *interfaccia* viene reimplementata in C++ con comportamento equivalente | `include/ios_ipc.hpp` (IOS/Starlet), `ProcessAxCommandList` (DSP/AX) |
+| **Emulazione software** | Il comportamento hardware viene riprodotto in software ma senza accelerazione dedicata | `include/gx_fifo.hpp` (rasterizer GX su CPU) |
+| **Nativo (in questo README)** | Codice macchina della CPU del gioco eseguito direttamente dalla CPU host, senza un ciclo interpretativo per istruzione | `Game_Native.exe` |
+
+**Cosa questo progetto è:** un ricompilatore PowerPC→C++ sperimentale con un runtime Windows
+che reimplementa le periferiche della console. La CPU del gioco è nativa; la piattaforma no.
+
+**Cosa questo progetto non è:**
+
+* non è un **port sorgente**: non esiste codice originale del gioco, non c'è reverse engineering
+  manuale della logica di gioco, e nessuna parte del gioco è stata riscritta a mano;
+* non è un **emulatore generalista**: non emula la CPU (la traduce), non emula lo Starlet
+  (lo reimplementa), non ha una lista di compatibilità;
+* non è **completo**: vedi [Limiti noti](#-limiti-noti).
+
+## 🧩 Che cosa viene eseguito davvero
+
+| Sottosistema | Implementazione | Codice guest nativo? |
+| :--- | :--- | :--- |
+| **CPU Broadway (PPC 750CL)** | Tre motori: AOT C++ (target `Game_Native`), JIT x86-64 (fallback per salti indiretti non registrati e motore del runtime standalone), interprete (fallback diagnostico) | **Sì** |
+| **Memoria MEM1/MEM2 + MMIO** | Buffer host (128 MB / 64 MB) con layout big-endian del guest; ogni accesso passa da `Read32`/`Write32` con `byteswap` e intercetto MMIO | Sì l'esecuzione, no il modello di memoria |
+| **GPU Hollywood (GX)** | FIFO/CP decodificato in C++; **rasterizer software multi-thread su CPU** (binnato per bande, 2–16 worker); TEV valutato su CPU; copie EFB→XFB emulate | **No** (emulazione software) |
+| **Presentazione video** | Direct3D 12: solo quad fullscreen che converte l'XFB YUYV 4:2:2 in RGBA, con VSync e scaling | n/a — è l'unico pezzo "nativo" della grafica |
+| **Audio (DSP/AX)** | HLE: mixer AX software (fino a 96 voci, ADPCM/PCM) + uscita XAudio2 | **No** (HLE) |
+| **IOS / Starlet (ARM)** | HLE: nessun core ARM emulato; `/dev/di`, `/dev/fs`, `/dev/usb/oh1` (stack BT HID virtuale), `/dev/stm` reimplementati in C++ | **No** (HLE) |
+| **SDK / libogc / newlib** | Patch e hook selettivi (allocatore, LWP, unwinding frame, bypass bit-banging I2C verso gli encoder TV) | **Parziale**: parti sostituite da codice host |
+| **Input** | XInput/tastiera/mouse → stato Wiimote, Nunchuk, Classic Controller, porte GameCube; HID virtuale via BT emulato | n/a |
+
+**Conseguenza pratica:** il carico pesante non sta nella CPU del gioco ma nei sottosistemi
+emulati. Se un gioco non regge il frame rate, la causa tipica è il rasterizer software GX o il
+mixer AX, non il codice ricompilato — ed è la ragione per cui un backend GX su GPU è la voce
+più richiesta e più utile nella roadmap.
+
+## 🛤️ Due percorsi di esecuzione (e perché la differenza conta)
+
+| | **A. Build AOT (sviluppatore)** | **B. Conversione 2-click (utente)** |
+| :--- | :--- | :--- |
+| Cosa produce | `recompiled_game.cpp` (C++ generato) → `Game_Native.exe` | `*.exe` singolo con stub `WiiRuntimeStub` + payload `.dol`/`.wbfs` incorporato |
+| Motore CPU | **AOT** (con JIT per i salti indiretti non risolti staticamente) | **JIT x86-64** |
+| Richiede MSVC/CMake | Sì | No |
+| Tipo di conversione | statica, offline | dinamica, a runtime |
+| Target CMake | `Game_Native` | `WiiRuntimeStub` (`WII_STANDALONE_RUNTIME`) |
+
+Entrambi i percorsi usano lo stesso runtime (`wii_runtime.hpp`, `gx_fifo.hpp`, `ios_ipc.hpp`):
+cambia solo chi traduce il codice PowerPC. Quando il README dice "ricompilazione" si riferisce
+al percorso A; il percorso B è, a tutti gli effetti, **compilazione dinamica**, la stessa
+famiglia tecnica di un emulatore con dynarec — senza però emulazione della CPU a runtime.
 
 ---
 
@@ -93,9 +163,14 @@ cmake --build build --config Release
 ```
 
 Al termine della compilazione, nella directory `build/Release/` troverai:
-1. `WiiRecomp_Studio.exe`: Interfaccia grafica completa per l'utente.
-2. `wiirecomp.exe`: Eseguibile da riga di comando per la ricompilazione statica.
-3. `Game_Native.exe`: Il gioco ricompilato ed eseguito nativamente con DirectX 12.
+
+1. `WiiRecomp_Studio.exe`: interfaccia grafica (contiene già lo stub incorporato).
+2. `wiirecomp.exe`: CLI del ricompilatore statico (`.dol` → C++).
+3. `WiiRuntimeStub.exe`: runtime standalone **JIT** usato dalla conversione 2-click.
+4. `Game_Native.exe`: eseguibile del gioco **ricompilato in C++** (percorso A, richiede MSVC).
+
+`Game_Native.exe` esiste solo se `recompiled_game.cpp` è presente e viene generato per il `.dol`
+in uso: un file generato da un altro gioco contiene funzioni e hook che non esistono in questo.
 
 ---
 
@@ -110,6 +185,9 @@ Al termine della compilazione, nella directory `build/Release/` troverai:
    - Verrà richiamato il compilatore MSVC per generare il binario nativo Windows.
    - Tutti i passaggi e l'output della compilazione appariranno in tempo reale nel box console inferiore.
 4. Una volta completata la procedura, clicca sul pulsante **"Avvia Gioco Ricompilato"** per eseguire direttamente il gioco.
+
+Il pulsante **"Converti in EXE Windows"** è invece il percorso B descritto in *🛤️ Due percorsi di
+esecuzione*: produce un singolo `.exe` con stub JIT e payload `.dol` incorporato, senza MSVC.
 
 ---
 
@@ -169,6 +247,69 @@ InvertPitch=false
 ## 📄 Note Legali e Licenza
 
 Questo progetto è rilasciato per scopi di ricerca, preservazione e compatibilità software. Il repository include esclusivamente il codice sorgente del ricompilatore e del runtime; non sono inclusi binari o risorse coperte da copyright di Nintendo o di editori terzi.
+
+---
+
+## 🚩 Limiti noti
+
+* **Un titolo di riferimento.** FIFA 15 è l'unico gioco portato fino al gameplay; non esiste
+  ancora una lista di compatibilità (voce 07.051, `todo`).
+* **GPU emulata su CPU.** Non c'è un backend GX su Direct3D 12/Vulkan: la rasterizzazione è
+  software (`gx_fifo.hpp`). È il collo di bottiglia principale.
+* **Hook libogc non agganciati sul titolo di riferimento:** `[HOOKS] Funzioni libogc
+  riconosciute: 0/41` sul log di FIFA 15 (RVL SDK). Il resolver funziona ma le firme di
+  riferimento provengono da un'altra toolchain (X004, `wip`).
+* **Audio incompleto:** mancano filtri AX/IIR, surround, ARAM (03.021 `wip`, 03.023 `todo`);
+  il device è aperto a 32 kHz invece di 48 kHz.
+* **Eccezioni e cache parziali:** FPU-unavailable, alignment e la maggior parte delle
+  program exception non vengono sollevate; `dcbf`/`dcbst`/`dcbt` sono NOP e la locked cache
+  manca (01.007, 01.008 `wip`). Le flag di eccezione FPSCR non sono modellate.
+* **VI a path fisso** 720x576/60 Hz; niente cambio modalità, interlace/progressive o
+  letterbox 4:3 (04.031 `wip`).
+* **MotionPlus assente** (06.045 `todo`); accelerometro statico (06.042 `wip`).
+* **NAND/update partition non supportati:** nessuna installazione di titoli, ARC o canali
+  (X003); i salvataggi vanno nella cartella locale `nand/`.
+* **Nessuna suite di regressione per sottosistema:** esistono harness (`tools/test_emu.py`,
+  `test_ctest` su REL/Wiimote/WiiPack/JIT-GX) ma non una suite homebrew completa (07.050 `wip`).
+
+Dettaglio per voce, con evidenze nel codice: [TRACKING.md](TRACKING.md).
+
+## ❓ FAQ
+
+**"Quindi è nativo o no?"**
+Il codice del gioco sì: viene ricompilato in C++ e compilato in un binario x86-64 che esegue le
+sue istruzioni senza un emulatore di CPU. La piattaforma no: GPU, audio e IOS sono reimplementati
+(HLE/software). "Nativo" senza qualificare *cosa* è ambiguo, e nella documentazione di questo
+progetto si usa solo con il significato della tabella in
+[⚖️ "Nativo", "ricompilato", "emulato"](#-nativo-ricompilato-emulato-cosa-significa-in-questo-progetto).
+
+**"È una ricompilazione completa?"**
+La CPU sì (nel percorso AOT: 7.282 funzioni generate per il titolo di riferimento). Il resto no:
+rasterizzazione GX su CPU, mixer AX software, IOS reimplementato senza core ARM. Nessun progetto
+di recomp conosciuto è "completo" in senso stretto: la parte che resta emulata è, quasi sempre,
+la GPU.
+
+**"La GPU è emulata?"**
+Sì, in software, su CPU multithread. Direct3D 12 presenta solo il framebuffer finale. Non c'è
+traduzione di display list GX in draw call o in shader.
+
+**"Perché prima si parlava di 'zero overhead'?"**
+Perché la formulazione era imprecisa: l'assenza di un emulatore di CPU non implica assenza di
+overhead. Il codice generato passa da `Read32`/`Write32` per ogni accesso a memoria
+(range check + MMIO + `byteswap`) e da `DispatchIndirectBranch` per i salti indiretti. Oggi la
+documentazione dice questo, e il profiler lo misura.
+
+**"Quanti giochi funzionano?"**
+Uno, portato fino al gameplay (FIFA 15). Il resto è non testato. Non c'è una pagina di
+compatibilità perché non ci sono ancora dati sufficienti: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)
+spiega cosa serve per aggiungerne uno.
+
+**"Il codice è scritto dall'AI?"**
+Trasparenza sullo sviluppo: sezione in preparazione. La risposta sarà pubblicata qui con i fatti
+verificabili (test, log, commit) che la sostengono.
+
+**"Come faccio a verificare invece di fidarmi?"**
+[Come verificare da soli](#-come-verificare-da-soli).
 
 ---
 
