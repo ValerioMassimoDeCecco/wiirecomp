@@ -80,20 +80,39 @@ famiglia tecnica di un emulatore con dynarec — senza però emulazione della CP
 
 ## 🌟 Caratteristiche Principali
 
-* **Zero Overhead CPU (Ricompilazione Statica AOT):** Il bytecode PowerPC 750CL (Broadway) viene disassemblato, analizzato per flussi di controllo (CFG) e ricompilato direttamente in codice sorgente C++ altamente ottimizzato, compilato successivamente da MSVC con registri x86_64 fisici e istruzioni vettoriali AVX/SSE.
+* **Esecuzione CPU senza emulazione di istruzioni (AOT):** il bytecode PowerPC 750CL viene
+  disassemblato, analizzato per flussi di controllo (CFG) e tradotto in C++ compilato da MSVC.
+  Il codice generato opera su un register file esplicito (`PPCContext`: `r0-r31`, `f0-f31`,
+  `cr`, `lr`, `ctr`, `xer`, `gqr0-7`) e su memoria big-endian accessibile tramite
+  `g_Memory.Read32`/`Write32`; il costo per accesso (controllo di range, intercetto MMIO,
+  `byteswap`) è il prezzo pagato per avere un modello di memoria fedele al guest. Non è
+  "zero overhead": è **nessuna emulazione della CPU**, con overhead misurabile su memoria e
+  dispatch dei salti indiretti. I numeri reali sono nel profiler (`[PROF]`, vedi
+  [Come verificare da soli](#-come-verificare-da-soli)).
 * **Interfaccia Grafica Dedicata (WiiRecomp Studio):**
   * Selezione del file `.dol` con esplora file o **Drag & Drop** diretto nella finestra.
   * Console di logging streaming in tempo reale integrata con visualizzazione a colori e avanzamento dettagliato.
   * Pipeline automatizzata completa: ricompilazione statica, setup dell'ambiente, build MSVC e pulsante di avvio immediato a 1 clic.
-* **Pipeline Grafica DirectX 12 Nativa:**
-  * Supporto nativo per **XFB (External FrameBuffer)** a risoluzione originale o scalata a risoluzioni arbitrarie (1080p, 1440p, 4K, Ultrawide 21:9 / 32:9).
-  * Conversione hardware in pixel shader da spazio colore **YUYV 4:2:2** a **RGBA32** a 60 FPS con VSync.
-  * Emulazione hardware dei registri del Video Interface (`VI_TFBL`, `VI_BFBL`) e pipeline di rendering geometrico GX FIFO (`WGPIPE` a `0xCC008000`).
+* **Grafica: rasterizzazione GX su CPU + presentazione DirectX 12**
+  * **GX (Hollywood) emulato in software:** command processor FIFO (`WGPIPE` a `0xCC008000`),
+    trasformazioni XF, illuminazione, TEV a 16 stadi, texturing (incluse palette CI4/CI8/CI14X2
+    e stadi indiretti), blend/Z/alpha test, fog e copie EFB→XFB sono implementati in C++ e
+    rasterizzati **su CPU** in multithreading. Non esiste un backend GX su shader.
+  * **Presentazione nativa in Direct3D 12:** l'XFB viene convertito in pixel shader da
+    **YUYV 4:2:2** a **RGBA32** e presentato come quad fullscreen, con VSync e scaling
+    (1080p, 1440p, 4K, Ultrawide 21:9 / 32:9). Lo shader TEV presente in
+    `native_renderer_d3d12.hpp` è un prototipo non collegato alla pipeline attiva.
+  * **Video Interface:** emulazione dei registri `VI_TFBL`/`VI_BFBL` con path fisso 720x576
+    (vedi `wip` 04.031 in TRACKING.md).
 * **Sottosistemi Hardware Wii Emulati & Bypass:**
   * **Memory Management:** Spazio di memoria continuo per MEM1 (24 MB fisici estendibili fino a 128 MB) e MEM2 (64 MB).
   * **Video Interface & I2C Bypass:** Emulazione dei registri video e bypass dei loop di bit-banging I2C verso gli encoder TV.
   * **Bootstrap & Subsys:** Bypass automatico delle routine di unwinding frame GCC e threading LWP non native su Windows.
-  * **Audio XAudio2:** Streaming audio PCM 16-bit stereo a 48 kHz con buffer circolare a bassa latenza.
+  * **Audio: mixer DSP/AX in software (HLE) + uscita XAudio2.** Il microcodice DSP non viene
+    eseguito: la lista comandi AX viene interpretata in C++ (fino a 96 voci, sorgenti DSP-ADPCM /
+    PCM8 / PCM16, pan e volumi) e inviata a XAudio2 in PCM 16-bit stereo. La build attuale apre
+    il device a **32 kHz** (`src/runtime/native_main.cpp`), mentre il formato nativo Wii è 48 kHz:
+    la differenza è tracciata come `wip` (03.021, 03.024). Mancano filtri AX/IIR, surround e ARAM.
   * **Controlli (XInput & Mouse IR):** Mappatura immediata per controller Xbox e puntatore IR del telecomando Wii pilotabile via mouse.
 
 ---
@@ -106,17 +125,23 @@ wiirecomp/
 │   ├── wii_types.hpp             # Registri CPU PowerPC (r0-r31, f0-f31, gqr0-gqr7, cr, lr, ctr, xer)
 │   ├── ppc_bitops.hpp            # Istruzioni bitfield e maschere PowerPC (rlwinm, rlwimi, rlwnm)
 │   ├── ppc_lifter.hpp            # Analizzatore CFG e Traduttore AOT da bytecode Broadway a C++
+│   ├── ppc_jit_x64.hpp           # JIT x86-64 dei blocchi PowerPC (fallback dei salti indiretti, runtime 2-click)
 │   ├── dol_loader.hpp            # Parser del formato eseguibile Nintendo (.DOL)
 │   ├── rel_loader.hpp            # Parser e linker a runtime per moduli rilocabili (.REL)
-│   ├── gx_fifo.hpp               # Command processor FIFO per la GPU Hollywood (WGPIPE 0xCC008000)
+│   ├── rel_runtime.hpp           # Runtime dei moduli REL caricati a runtime
+│   ├── gx_fifo.hpp               # CP/GX FIFO, XF/TEV/texture e rasterizer software su CPU
 │   ├── ios_ipc.hpp               # Gestore richieste IPC verso Starlet/IOS (/dev/di, /dev/fs)
 │   ├── iso_fs_reader.hpp         # Virtual File System (VFS) e parser delle immagini disco Wii
+│   ├── wbfs_reader.hpp           # Lettore di immagini disco .wbfs
 │   ├── symbol_map_importer.hpp   # Importatore mappe di simboli (.map da Ghidra, IDA Pro, Dolphin)
+│   ├── libogc_resolver.hpp       # Riconoscimento delle funzioni libogc per firma
+│   ├── libogc_signatures.hpp     # Firme di riferimento delle funzioni libogc
 │   ├── mod_engine.hpp            # Sistema di hooking C++ per patch a runtime, ultrawide e modding
 │   ├── config_manager.hpp        # Gestione configurazione runtime (config.ini)
-│   ├── native_renderer_d3d12.hpp # Backend grafico DirectX 12 con shader fullscreen quad e TEV HLSL
-│   ├── audio_xaudio2.hpp         # Backend audio streaming XAudio2 a 48 kHz
+│   ├── native_renderer_d3d12.hpp # Presentazione DirectX 12 dell'XFB (quad fullscreen YUYV->RGBA); shader TEV non collegato
+│   ├── audio_xaudio2.hpp         # Uscita audio XAudio2 (default 48 kHz; build attuale 32 kHz)
 │   ├── input_manager.hpp         # Mappatura controller XInput e puntatore mouse IR
+│   ├── wiipack.hpp               # Payload .dol incorporato nell'exe della conversione 2-click
 │   └── wii_runtime.hpp           # Memory Manager globale (MEM1, MEM2, MMIO e Dispatch Table)
 ├── src/
 │   ├── gui/
@@ -124,17 +149,21 @@ wiirecomp/
 │   ├── recompiler/
 │   │   └── main.cpp              # Tool CLI per la ricompilazione statica AOT (.DOL -> C++)
 │   └── runtime/
-│       └── native_main.cpp       # Entry point nativo Windows (WinMain) e thread di rendering D3D12
+│       ├── native_main.cpp       # Entry point nativo Windows (WinMain) e thread di rendering D3D12
+│       └── standalone_entry.cpp  # Runtime JIT standalone della conversione 2-click
 ├── tools/
 │   ├── disasm.py                 # Disassemblatore rapido per istruzioni e funzioni PowerPC
 │   ├── check_win.py              # Script di diagnostica finestre e thread
 │   ├── test_emu.py               # Framework per il test di emulazione istruzioni PPC
 │   ├── trace_fn.py               # Utilità di tracing chiamate di funzione
+│   ├── tracking_to_md.py         # Genera TRACKING.md da anywii-tracking.json
 │   └── generate_test_dol.py      # Generatore sintetico di file .DOL di test
+├── tests/                        # Test CTest (REL loader, Wiimote feedback, WiiPack, JIT+GX)
+├── docs/                         # Specifica, modello di esecuzione, compatibilità
 ├── CMakeLists.txt                # Configurazione di build CMake per MSVC / Visual Studio 2022
 ├── config.ini                    # Configurazione grafica e controlli (risoluzione, VSync, fullscreen)
 ├── .gitignore                    # Regole di esclusione file compilati, binari e log
-├── recompiled_game.cpp           # File C++ sorgente ricompilato di riferimento
+├── recompiled_game.cpp           # Artefatto generato (19 MB, da FIFA 15): non è codice scritto a mano
 └── README.md                     # Documentazione ufficiale del progetto
 ```
 
@@ -246,7 +275,11 @@ InvertPitch=false
 
 ## 📄 Note Legali e Licenza
 
-Questo progetto è rilasciato per scopi di ricerca, preservazione e compatibilità software. Il repository include esclusivamente il codice sorgente del ricompilatore e del runtime; non sono inclusi binari o risorse coperte da copyright di Nintendo o di editori terzi.
+Questo progetto è pubblicato per scopi di ricerca e preservazione software. Il repository
+contiene esclusivamente il sorgente del ricompilatore e del runtime: nessun binario, firmware,
+chiave o risorsa coperta da copyright Nintendo o di terzi. Per eseguirlo servono una copia
+legittima del gioco e l'immagine disco originale. La licenza del codice non è ancora stata
+scelta: sarà indicata in un file `LICENSE`.
 
 ---
 
@@ -310,6 +343,26 @@ verificabili (test, log, commit) che la sostengono.
 
 **"Come faccio a verificare invece di fidarmi?"**
 [Come verificare da soli](#-come-verificare-da-soli).
+
+---
+
+## 🔬 Come verificare da soli
+
+Le affermazioni di questo README sono verificabili con tre comandi e un log.
+
+1. **Composizione dell'esecuzione** — lancia `Game_Native.exe` e leggi la riga `[PROF]` ogni
+   2 secondi: contiene `steps` (istruzioni eseguite), `jit=`, `int=` (passi JIT vs interprete),
+   `comp=` (blocchi compilati), `inv=` (invalidazioni), oltre a `gxProc/gxRast/gxTex/gxCp`.
+   Se il codice fosse interamente AOT, `jit=` sarebbe ~0: non lo è (vedi *🛤️ Due percorsi di
+   esecuzione* e X001 in TRACKING.md).
+2. **Dove sta il tempo** — nella stessa riga, `gxRast` (rasterizer software) e `gxTex` spiegano
+   perché la GPU emulata domina: è la prova che il rendering non è nativo.
+3. **Hook e sottosistemi** — le righe `[HOOKS]`, `[VI]`, `[BT-HID]`, `[REL]`, `[D3D12]`
+   mostrano quali parti sono reimplementate e quali agganciate.
+
+Riproducibilità: `native_runtime.log` **non** è versionato (è in `.gitignore`), quindi i
+riferimenti a quel file non sono verificabili da un lettore esterno. Le voci di TRACKING.md
+puntano a file e simboli del repository.
 
 ---
 
