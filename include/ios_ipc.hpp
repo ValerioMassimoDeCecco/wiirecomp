@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <map>
 #include <mutex>
 #include "wii_types.hpp"
 #include "wbfs_reader.hpp"
