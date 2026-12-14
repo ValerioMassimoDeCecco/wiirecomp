@@ -2789,13 +2789,19 @@ private:
         int part = 0;
         uint32_t cur = 0;
         bool anyDigit = false;
-        for (size_t i = 0; i <= s.size(); ++i) {
-            char c = i < s.size() ? s[i] : '.';
-            if (c >= '0' && c <= '9') { cur = cur * 10 + (uint32_t)(c - '0'); anyDigit = true; if (cur > 255) return false; }
-            else if (c == '.' && anyDigit && part < 3) { oct[part++] = (uint8_t)cur; cur = 0; anyDigit = false; }
-            else return false;
+        for (char c : s) {
+            if (c >= '0' && c <= '9') {
+                cur = cur * 10 + (uint32_t)(c - '0');
+                if (cur > 255) return false;
+                anyDigit = true;
+            } else if (c == '.') {
+                if (!anyDigit || part >= 3) return false;
+                oct[part++] = (uint8_t)cur;
+                cur = 0;
+                anyDigit = false;
+            } else return false;
         }
-        if (part != 3 || !anyDigit) return false;
+        if (!anyDigit || part != 3) return false;
         oct[3] = (uint8_t)cur;
         std::memcpy(&ipNetOrderVal, oct, 4);
         return true;
