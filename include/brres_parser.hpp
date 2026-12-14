@@ -171,9 +171,9 @@ private:
             c.dataOffset = off + 16;
             if (c.size < 8 || (uint64_t)off + c.size > limit) return false;
             out.push_back(c);
-            uint32_t adv = (c.size + 31u) & ~31u;
-            if (adv == 0) return false;
-            off += adv;
+            uint32_t next = (off + c.size + 31u) & ~31u; // i chunk sono allineati a 32 byte assoluti
+            if (next <= off) return false;
+            off = next;
         }
         return true;
     }
