@@ -310,8 +310,8 @@ void TestTplBrres() {
     // props @0x4C
     Put32(m, 0x4C, 0x40);
     Put32(m, 0x50, (uint32_t)-0x4C);
-    Put32(m, 0x60, 3); Put32(m, 0x64, 1); Put32(m, 0x6C, 1);
-    m[0x72] = 1; // enableExtents
+    Put32(m, 0x5C, 3); Put32(m, 0x60, 1); Put32(m, 0x68, 1); // numVerts@+0x10, numFaces@+0x14, numNodes@+0x1C
+    m[0x6E] = 1; // enableExtents (props+0x22)
     Put32(m, 0x70, 0x40); // boneTableOffset relativo a props
     putF32(m, 0x74, -1.0f); putF32(m, 0x78, -1.0f); putF32(m, 0x7C, -1.0f);
     putF32(m, 0x80, 1.0f); putF32(m, 0x84, 1.0f); putF32(m, 0x88, 1.0f);
