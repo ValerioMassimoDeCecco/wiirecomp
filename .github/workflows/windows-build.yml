@@ -38,22 +38,34 @@ jobs:
         run: cmake -S . -B build-aot -A x64
       - name: Build recompiler
         run: cmake --build build-aot --config Release --target wiirecomp
-      - name: Generate synthetic DOL
-        run: python tools/generate_test_dol.py build-aot/test_game.dol
-      - name: Generate recompiled_game.cpp
-        run: build-aot/Release/wiirecomp.exe build-aot/test_game.dol recompiled_game.cpp
+      - name: Upload CLI recompiler
+        uses: actions/upload-artifact@v4
+        with:
+          name: WiiRecomp-CLI
+          path: build-aot/Release/wiirecomp.exe
+          if-no-files-found: error
+      # Il runtime pubblicato si costruisce dal recompiled_game.cpp versionato nel repo
+      # (quello del gioco): lo smoke test con il DOL sintetico lo sovrascrive, quindi
+      # questa build deve venire prima.
       - name: Configure AOT target
         run: cmake -S . -B build-native -A x64
       - name: Build Game_Native
         run: cmake --build build-native --config Release --target Game_Native
-      - name: Upload CLI recompiler and AOT runtime
+      - name: Upload AOT runtime
         uses: actions/upload-artifact@v4
         with:
-          name: WiiRecomp-CLI-and-Runtime-Windows
-          path: |
-            build-aot/Release/wiirecomp.exe
-            build-native/Release/Game_Native.exe
+          name: WiiRecomp-Runtime
+          path: build-native/Release/Game_Native.exe
           if-no-files-found: error
+      # Smoke test del ricompilatore: DOL sintetico -> codice C++ -> build del runtime.
+      - name: Generate synthetic DOL
+        run: python tools/generate_test_dol.py build-aot/test_game.dol
+      - name: Generate recompiled_game.cpp from the synthetic DOL
+        run: build-aot/Release/wiirecomp.exe build-aot/test_game.dol recompiled_game.cpp
+      - name: Configure synthetic AOT target
+        run: cmake -S . -B build-synth -A x64
+      - name: Build synthetic Game_Native
+        run: cmake --build build-synth --config Release --target Game_Native
 
   # Allega i tre eseguibili alla release del tag (la release viene creata prima,
   # con le note; qui si caricano solo i binari costruiti da questo run).
@@ -69,6 +81,22 @@ jobs:
           path: dist
           pattern: WiiRecomp-*
           merge-multiple: true
+      - name: Collect and check the binaries
+        shell: pwsh
+        run: |
+          # Gli artifact possono conservare la struttura di cartelle del repo:
+          # si raccolgono gli .exe ovunque siano e si verifica che ci siano tutti.
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Get-ChildItem dist -Recurse -Filter *.exe | ForEach-Object {
+            Write-Host "$($_.FullName) $($_.Length) byte"
+            Copy-Item $_.FullName (Join-Path out $_.Name) -Force
+          }
+          $expected = @('WiiRecomp_Studio.exe', 'Game_Native.exe', 'wiirecomp.exe')
+          foreach ($name in $expected) {
+            $path = Join-Path out $name
+            if (-not (Test-Path $path)) { throw "manca $name tra gli artifact" }
+            if ((Get-Item $path).Length -lt 100KB) { throw "$name sospetto: $((Get-Item $path).Length) byte" }
+          }
       - name: Upload binaries to the release
         shell: pwsh
         env:
@@ -76,9 +104,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          Get-ChildItem dist | Select-Object Name, Length
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG --title $env:TAG --generate-notes
           }
-          gh release upload $env:TAG (Get-ChildItem dist\*.exe | ForEach-Object { $_.FullName }) --clobber
+          $files = Get-ChildItem out\*.exe | ForEach-Object { $_.FullName }
+          gh release upload $env:TAG @files --clobber
+          gh release view $env:TAG --json assets --jq '.assets[] | "\(.name) \(.size)"'
