@@ -11,6 +11,7 @@
 #include <queue>
 #include <sstream>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include "recompiler_api.hpp"
 
@@ -68,22 +69,142 @@ void AppendConsoleLog(const std::wstring& line) {
     }
 }
 
-// Trova la root del progetto cercando CMakeLists.txt
+static std::filesystem::path ExeDirectory() {
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0) return std::filesystem::current_path();
+    return std::filesystem::path(buf).parent_path();
+}
+
+// Cartella di lavoro accanto all'exe quando i sorgenti del repo non ci sono:
+// contiene il runtime nativo estratto dalle risorse incorporate (RCDATA).
+static std::filesystem::path WorkspacePath() {
+    return ExeDirectory() / L"WiiRecomp_Workspace";
+}
+
+// Trova la root del progetto cercando CMakeLists.txt:
+// 1) cartella corrente e antenati (repo usato da terminale/IDE)
+// 2) cartella dell'exe e antenati (exe lanciato dentro il repo)
+// 3) workspace con runtime integrato accanto all'exe (exe scaricato da solo)
 std::filesystem::path FindProjectRoot(bool& outHasRepo) {
-    std::filesystem::path cur = std::filesystem::current_path();
-    for (int i = 0; i < 4; ++i) {
-        if (std::filesystem::exists(cur / "CMakeLists.txt")) {
-            outHasRepo = true;
-            return cur;
+    auto searchUp = [](std::filesystem::path cur) {
+        for (int i = 0; i < 5; ++i) {
+            if (std::filesystem::exists(cur / "CMakeLists.txt")) return cur;
+            if (cur.has_parent_path() && cur.parent_path() != cur) cur = cur.parent_path();
+            else break;
         }
-        if (cur.has_parent_path() && cur.parent_path() != cur) {
-            cur = cur.parent_path();
-        } else {
-            break;
-        }
-    }
+        return std::filesystem::path();
+    };
+    std::filesystem::path found = searchUp(std::filesystem::current_path());
+    if (found.empty()) found = searchUp(ExeDirectory());
+    if (!found.empty()) { outHasRepo = true; return found; }
+    std::filesystem::path ws = WorkspacePath();
+    if (std::filesystem::exists(ws / "CMakeLists.txt")) { outHasRepo = true; return ws; }
     outHasRepo = false;
     return std::filesystem::current_path();
+}
+
+// --- Runtime incorporato -------------------------------------------------
+// CMake genera embedded_runtime.rc con include/*.hpp e
+// src/runtime/native_main.cpp come risorse RCDATA numeriche: la risorsa 1 e'
+// il manifesto (un percorso relativo per riga), la 1001+i contiene l'i-esimo
+// file. Se i sorgenti del repo non sono presenti, l'exe li estrae in
+// WiiRecomp_Workspace e lavora li'.
+
+static bool ExtractEmbeddedRuntime(const std::filesystem::path& baseDir) {
+    const wchar_t* kRcData = MAKEINTRESOURCEW(10); // RT_RCDATA
+    HRSRC hm = FindResourceW(g_hInstance, MAKEINTRESOURCEW(1), kRcData);
+    if (!hm) return false;
+    HGLOBAL hg = LoadResource(g_hInstance, hm);
+    if (!hg) return false;
+    const char* mdata = static_cast<const char*>(LockResource(hg));
+    DWORD msize = SizeofResource(g_hInstance, hm);
+    if (!mdata || msize == 0) return false;
+    std::string manifest(mdata, msize);
+
+    bool any = false;
+    std::istringstream lines(manifest);
+    std::string rel;
+    int idx = 0;
+    while (std::getline(lines, rel)) {
+        if (!rel.empty() && rel.back() == '\r') rel.pop_back();
+        if (rel.empty()) continue;
+        HRSRC res = FindResourceW(g_hInstance, MAKEINTRESOURCEW(1001 + idx), kRcData);
+        ++idx;
+        if (!res) continue;
+        HGLOBAL h = LoadResource(g_hInstance, res);
+        if (!h) continue;
+        const void* data = LockResource(h);
+        DWORD size = SizeofResource(g_hInstance, res);
+        if (!data || size == 0) continue;
+        std::filesystem::path out = baseDir / std::filesystem::path(rel);
+        std::error_code ec;
+        std::filesystem::create_directories(out.parent_path(), ec);
+        std::ofstream f(out, std::ios::binary | std::ios::trunc);
+        if (f) {
+            f.write(static_cast<const char*>(data), size);
+            if (f) any = true;
+        }
+    }
+    return any;
+}
+
+static bool WriteWorkspaceCMakeLists(const std::filesystem::path& ws) {
+    static const char* kCMake = R"CMAKE(cmake_minimum_required(VERSION 3.20)
+project(WiiRecompWorkspace CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT MSVC)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release")
+endif()
+include_directories(include)
+if(MINGW)
+    add_link_options(-static -static-libgcc -static-libstdc++)
+    set(WII_XINPUT xinput1_4)
+    set(WII_XAUDIO2 xaudio2_8)
+else()
+    set(WII_XINPUT xinput)
+    set(WII_XAUDIO2 xaudio2)
+endif()
+add_executable(Game_Native WIN32 src/runtime/native_main.cpp recompiled_game.cpp)
+if(MSVC)
+    target_compile_options(Game_Native PRIVATE /bigobj /MP)
+endif()
+target_link_libraries(Game_Native PRIVATE d3d12 dxgi d3dcompiler ${WII_XAUDIO2} ${WII_XINPUT} bcrypt winmm)
+)CMAKE";
+    std::ofstream f(ws / "CMakeLists.txt", std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f << kCMake;
+    return static_cast<bool>(f);
+}
+
+// Percorso completo di cmake.exe: PATH, poi gli shim di scoop come fallback.
+static std::wstring FindCMakeExe() {
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = SearchPathW(nullptr, L"cmake.exe", nullptr, MAX_PATH, buf, nullptr);
+    if (n > 0 && n < MAX_PATH) return buf;
+    wchar_t prof[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH) > 0) {
+        std::filesystem::path scoop = std::filesystem::path(prof) / L"scoop" / L"shims" / L"cmake.exe";
+        if (std::filesystem::exists(scoop)) return scoop.wstring();
+    }
+    return L"cmake.exe";
+}
+
+// Abilita "2. Ricompila" solo quando il progetto e' pronto (repo o workspace
+// con runtime integrato) e il file selezionato esiste.
+static void UpdateCompileButtonState() {
+    if (!g_hBtnCompile) return;
+    bool fileOk = !g_SelectedDolPath.empty() && std::filesystem::exists(g_SelectedDolPath);
+    EnableWindow(g_hBtnCompile, (g_HasRepoSources && fileOk) ? TRUE : FALSE);
+    if (!g_hStaticStatus) return;
+    if (!g_HasRepoSources) {
+        SetWindowTextW(g_hStaticStatus, L"Runtime non disponibile: impossibile creare la cartella di lavoro.");
+    } else if (fileOk) {
+        SetWindowTextW(g_hStaticStatus, L"File pronto: clicca '2. Ricompila in EXE (AOT)'.");
+    } else {
+        SetWindowTextW(g_hStaticStatus, L"Pronto: scegli il file (1) e ricompila (2).");
+    }
 }
 
 static void FlushConsoleQueueNow() {
@@ -307,10 +428,38 @@ void CompilationTask(std::wstring dolPathStr) {
         AppendConsoleLog(L"[ATTENZIONE] Preparazione percorso gioco: " + std::wstring(e.what(), e.what() + strlen(e.what())));
     }
 
-    // 4. Compilazione C++ con CMake / MSBuild in Release
+    // 4. Configurazione CMake se la build non e' mai stata generata (workspace integrato o repo vergine)
+    std::wstring cmakeExe = FindCMakeExe();
+    if (!std::filesystem::exists(root / "build" / "CMakeCache.txt")) {
+        AppendConsoleLog(L"");
+        AppendConsoleLog(L"[STEP 0] Configurazione CMake del progetto (una tantum, richiede CMake + compilatore)...");
+        bool configured = false;
+        const wchar_t* generators[] = { L"Ninja", L"MinGW Makefiles", nullptr };
+        for (int gi = 0; generators[gi] && !configured; ++gi) {
+            std::error_code ec;
+            std::filesystem::remove(root / "build" / "CMakeCache.txt", ec);
+            std::filesystem::remove_all(root / "build" / "CMakeFiles", ec);
+            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build -G \"" + generators[gi] + L"\" -DCMAKE_BUILD_TYPE=Release";
+            configured = RunProcessCapture(cmdCfg, root);
+        }
+        if (!configured) {
+            std::error_code ec;
+            std::filesystem::remove(root / "build" / "CMakeCache.txt", ec);
+            std::filesystem::remove_all(root / "build" / "CMakeFiles", ec);
+            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build -DCMAKE_BUILD_TYPE=Release";
+            configured = RunProcessCapture(cmdCfg, root);
+        }
+        if (!configured) {
+            AppendConsoleLog(L"[FATALE] Configurazione CMake fallita! Installa CMake 3.20+ e un compilatore C++ (Visual Studio 2022 oppure MinGW-w64 GCC), poi riprova.");
+            PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
+            return;
+        }
+    }
+
+    // 5. Compilazione C++ con CMake / MSBuild in Release
     AppendConsoleLog(L"");
     AppendConsoleLog(L"[STEP 3/3] Compilazione eseguibile nativo Game_Native.exe con CMake / DirectX 12...");
-    std::wstring cmdBuildGame = L"cmake --build build --config Release --target Game_Native";
+    std::wstring cmdBuildGame = L"\"" + cmakeExe + L"\" --build build --config Release --target Game_Native";
 
     if (!RunProcessCapture(cmdBuildGame, root)) {
         AppendConsoleLog(L"[FATALE] Compilazione C++ di Game_Native.exe fallita!");
@@ -392,6 +541,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Abilita Drag and Drop
             DragAcceptFiles(hwnd, TRUE);
 
+            // Nessun repo trovato: estrai il runtime incorporato nella cartella di lavoro
+            if (!g_HasRepoSources) {
+                AppendConsoleLog(L"[INFO] Cartella sorgenti del progetto non trovata: uso il runtime integrato nell'exe.");
+                std::filesystem::path ws = WorkspacePath();
+                if (ExtractEmbeddedRuntime(ws) && WriteWorkspaceCMakeLists(ws)) {
+                    g_ProjectRoot = ws;
+                    g_HasRepoSources = true;
+                    AppendConsoleLog(L"[INFO] Runtime estratto in: " + ws.wstring());
+                    AppendConsoleLog(L"[INFO] Per compilare servono CMake 3.20+ e un compilatore C++ (Visual Studio 2022 o MinGW-w64 GCC).");
+                } else {
+                    AppendConsoleLog(L"[ATTENZIONE] Impossibile estrarre il runtime integrato in '" + ws.wstring() + L"'. La ricompilazione non e' disponibile.");
+                }
+            }
+
             // Se passato da riga di comando (es. trascinando un .wbfs/.dol sull'icona dell'exe), precompila il campo
             int argc = 0;
             LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -428,6 +591,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
+            UpdateCompileButtonState();
+
             return 0;
         }
 
@@ -453,7 +618,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 } else {
                     g_SelectedDolPath = filePath;
                     SetWindowTextW(g_hEditDol, filePath);
-                    SetWindowTextW(g_hStaticStatus, L"Stato: File caricato con successo!");
+                    UpdateCompileButtonState();
                 }
             }
             DragFinish(hDrop);
@@ -473,6 +638,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
+            if (id == IDC_EDIT_DOL_PATH && HIWORD(wParam) == EN_CHANGE) {
+                wchar_t curPath[MAX_PATH] = L"";
+                GetWindowTextW(g_hEditDol, curPath, MAX_PATH);
+                g_SelectedDolPath = curPath;
+                UpdateCompileButtonState();
+                return 0;
+            }
             if (id == IDC_BTN_BROWSE) {
                 wchar_t szFile[MAX_PATH] = L"";
                 OPENFILENAMEW ofn = {};
@@ -486,11 +658,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (GetOpenFileNameW(&ofn)) {
                     g_SelectedDolPath = szFile;
                     SetWindowTextW(g_hEditDol, szFile);
-                    SetWindowTextW(g_hStaticStatus, L"File pronto: clicca '2. Ricompila in EXE (AOT)'.");
+                    UpdateCompileButtonState();
                 }
             } else if (id == IDC_BTN_COMPILE) {
                 if (!g_HasRepoSources) {
-                    MessageBoxW(hwnd, L"La ricompilazione statica richiede la cartella sorgenti con CMake e Visual Studio.", L"Build non disponibile", MB_OK | MB_ICONINFORMATION);
+                    MessageBoxW(hwnd, L"Runtime non disponibile: la cartella sorgenti non e' stata trovata e il runtime integrato non puo' essere estratto.", L"Build non disponibile", MB_OK | MB_ICONINFORMATION);
                     return 0;
                 }
                 wchar_t curPath[MAX_PATH] = L"";
@@ -546,7 +718,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_APP_BUILD_DONE: {
             BOOL ok = (BOOL)wParam;
-            EnableWindow(g_hBtnCompile, g_HasRepoSources ? TRUE : FALSE);
+            UpdateCompileButtonState();
             EnableWindow(g_hBtnBrowse, TRUE);
             if (ok) {
                 g_LastBuiltExe = g_ProjectRoot / "build" / "Release" / "Game_Native.exe";
@@ -577,6 +749,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     g_hInstance = hInstance;
     g_ProjectRoot = FindProjectRoot(g_HasRepoSources);
+
+    // Rendi visibili gli strumenti del percorso tipico (scoop/MinGW) anche quando
+    // l'exe viene lanciato da Explorer con un PATH minimo: servono a CMake e al compilatore.
+    {
+        wchar_t prof[MAX_PATH] = {};
+        if (GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH) > 0) {
+            std::wstring prefix;
+            std::filesystem::path mingwBin = std::filesystem::path(prof) / L"scoop" / L"apps" / L"mingw" / L"current" / L"bin";
+            std::filesystem::path shims = std::filesystem::path(prof) / L"scoop" / L"shims";
+            if (std::filesystem::exists(mingwBin)) prefix += mingwBin.wstring() + L";";
+            if (std::filesystem::exists(shims)) prefix += shims.wstring() + L";";
+            if (!prefix.empty()) {
+                wchar_t curPath[32768] = {};
+                DWORD n = GetEnvironmentVariableW(L"PATH", curPath, 32768);
+                std::wstring updated = prefix + (n > 0 ? curPath : L"");
+                SetEnvironmentVariableW(L"PATH", updated.c_str());
+            }
+        }
+    }
 
     INITCOMMONCONTROLSEX icex = {};
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);

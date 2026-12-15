@@ -71,6 +71,28 @@ if(MSVC)
     target_compile_options(WiiRecomp_Studio PRIVATE /MP /bigobj)
     set_property(TARGET WiiRecomp_Studio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
+# Incorpora i sorgenti del runtime nativo come risorse RCDATA numeriche (gli ID
+# stringa vengono uniti da windres): la risorsa 1 e' un manifesto con i percorsi
+# relativi, la 1001+i contiene l'i-esimo file. Senza la cartella del repo, la
+# GUI li estrae in WiiRecomp_Workspace accanto all'exe e compila li'.
+file(GLOB WII_RUNTIME_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp")
+list(APPEND WII_RUNTIME_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/native_main.cpp")
+set(_wii_rc "${CMAKE_CURRENT_BINARY_DIR}/embedded_runtime.rc")
+set(_wii_manifest "${CMAKE_CURRENT_BINARY_DIR}/embedded_runtime_manifest.txt")
+set(_wii_rc_lines "1 RCDATA \"${_wii_manifest}\"\n")
+set(_wii_manifest_lines "")
+set(_wii_id 1001)
+foreach(_h ${WII_RUNTIME_HEADERS})
+    file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_h}")
+    string(REPLACE "\\" "/" _rel "${_rel}")
+    string(APPEND _wii_manifest_lines "${_rel}\n")
+    string(APPEND _wii_rc_lines "${_wii_id} RCDATA \"${_h}\"\n")
+    math(EXPR _wii_id "${_wii_id} + 1")
+endforeach()
+file(WRITE "${_wii_manifest}" "${_wii_manifest_lines}")
+file(WRITE "${_wii_rc}" "${_wii_rc_lines}")
+target_sources(WiiRecomp_Studio PRIVATE "${_wii_rc}")
+
 target_link_libraries(WiiRecomp_Studio PRIVATE
     bcrypt
     comctl32
