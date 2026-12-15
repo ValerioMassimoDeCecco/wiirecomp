@@ -3,6 +3,7 @@ name: Windows build
 on:
   push:
     branches: ['**']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -45,3 +46,11 @@ jobs:
         run: cmake -S . -B build-native -A x64
       - name: Build Game_Native
         run: cmake --build build-native --config Release --target Game_Native
+      - name: Upload CLI recompiler and AOT runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: WiiRecomp-CLI-and-Runtime-Windows
+          path: |
+            build-aot/Release/wiirecomp.exe
+            build-native/Release/Game_Native.exe
+          if-no-files-found: error
