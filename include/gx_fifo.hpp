@@ -135,6 +135,10 @@ public:
     uint8_t  fogColor[3] = {0, 0, 0}; // R, G, B
     uint8_t  efbPixelFormat = 1;     // BP 0x43: 0=RGB8, 1=RGBA6, 2=RGB565
     bool     ditherEnabled = false;  // BP 0x41 bit 2 (only meaningful in RGBA6)
+    // WII_TEX_FILTER=nearest: ignora i bit di filtro e torna al point sampling, utile per
+    // separare un problema di filtro da un problema di contenuto.
+    bool     bilinearFilterEnabled = true;
+    void SetTextureFilterEnabled(bool enabled) { bilinearFilterEnabled = enabled; }
     // Fog range adjustment (BP 0xE8..0xED)
     int32_t  fogRangeCenterReg = 342;
     bool     fogRangeEnabled = false;
@@ -2787,7 +2791,7 @@ private:
                 st.hasAnyTex = true; st.texStageIdx[st.texStageCount++] = s;
                 const uint8_t tc = ts.texCoord & 7; st.usedTcMask |= (uint8_t)(1u << tc);
                 const auto& tx = textures[ts.texMap & 7];
-                const bool txBilinear = (tx.magFilter != 0) || (tx.minFilter != 0);
+                const bool txBilinear = bilinearFilterEnabled && ((tx.magFilter != 0) || (tx.minFilter != 0));
                 if (!st.singleTexPtr) { st.singleTexPtr = st.stageTex[s]; st.singleTexCoord = tc; st.singleTexWrapS = tx.wrapS; st.singleTexWrapT = tx.wrapT; st.singleTexBilinear = txBilinear; }
                 else if (st.singleTexPtr != st.stageTex[s] || st.singleTexCoord != tc || st.singleTexWrapS != tx.wrapS || st.singleTexWrapT != tx.wrapT || st.singleTexBilinear != txBilinear) singleTexOk = false;
             } else if (st.hasIndirect && (ts.texEnable || StageUsesIndirect(ts))) {

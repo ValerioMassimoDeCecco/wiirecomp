@@ -15,7 +15,7 @@ struct GameConfig {
     uint32_t windowHeight = 1080;
     bool     fullscreen   = false;
     bool     vsync        = true;
-    float    aspectRatio  = -1.0f; // Modalita' presenter stile Dolphin: 0=Auto (aspect VI), -1=ForceWide (VI x 4:3, come Dolphin), -2=Stretch (finestra), >0 = aspect assoluto
+    float    aspectRatio  = 0.0f;  // Modalita' presenter stile Dolphin: 0=Auto (aspect VI, default: nessuna deformazione), -1=ForceWide (VI x 4:3, riempie il 16:9 deformando), -2=Stretch (finestra), >0 = aspect assoluto
     std::string deinterlace = "weave"; // "weave" = frame interlacciato intero (default, come Dolphin), "bob" = raddoppia le righe del campo corrente
     uint32_t targetFps    = 60;          // 60, 120, 144, 240
 

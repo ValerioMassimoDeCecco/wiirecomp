@@ -103,6 +103,18 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         std::cout << "\n";
         for (const auto& k : libogc.missing)   std::cout << "[LIBOGC]   non trovata : " << k << "\n";
         for (const auto& k : libogc.ambiguous) std::cout << "[LIBOGC]   ambigua     : " << k << " (hook non applicato)\n";
+        for (const auto& kv : libogc.optionalImports) {
+            std::cout << "[LIBOGC]   opzionale   : " << kv.first << " (" << kv.second << ")\n";
+        }
+        if (libogc.libcHeapMode == "hle") {
+            std::cout << "[LIBOGC] allocatore libc: HLE (malloc/free/calloc/sbrk_r agganciate)\n";
+        } else if (!libogc.libcHeapMissing.empty()) {
+            std::cout << "[LIBOGC] allocatore libc: originale del DOL (cluster incompleto:";
+            for (const auto& m : libogc.libcHeapMissing) std::cout << " " << m;
+            std::cout << ")\n"
+                         "         Nessun hook sull'heap: malloc/free restano quelli del gioco, quindi\n"
+                         "         non possono incrociarsi con l'allocatore nativo.\n";
+        }
         if (!libogc.Has("video_setnextfb")) {
             std::cout << "[LIBOGC] ATTENZIONE: VIDEO_SetNextFramebuffer non trovata. Il framebuffer potra' essere\n"
                          "         rilevato solo dai registri VI; se lo schermo resta scuro questo DOL usa una\n"
