@@ -350,6 +350,13 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   --align 3 --json report.json` compares two frames (see `--selftest` and the tool's docstring).
   A dump is a comparison aid, not evidence of parity: see
   [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
+* **Presenter upscaling:** the XFB (640×480 or 640×576) is scaled to the window with a bilinear
+  filter, so upscaling a console-native frame smears 1-pixel detail — most visibly the 8×16 font
+  the libogc console writes straight into the framebuffer. `WII_PRESENT_FILTER=sharp` samples at
+  texel centres instead (crisp pixels, blockier 3D) and is the setting to try when text is hard to
+  read. The default `aspectRatio` in `config.ini` is now `0` (Auto, the aspect from the VI timing
+  registers, no distortion, like Dolphin's default); `-1` (ForceWide) stretches a 4:3 frame to
+  fill a 16:9 window, which widens every glyph by ~33%.
 * **Texture filtering:** GX `TexMode0` is decoded for the wrap modes and for the
   magnification/minification filter bits; with `GX_LINEAR` the sampler does a 4-tap bilinear
   fetch (half-texel offset, hardware wrap rules), covered by `tests/test_gx_visual.cpp`. Mip
@@ -358,7 +365,8 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   filtering. The bilinear path covers the single-texture case (what HUD and text use); a TEV
   configuration that samples two different textures in one draw is still point-sampled. Text and
   small glyphs drawn through GX therefore still differ from Dolphin where a mip level would be
-  picked (02.013).
+  picked (02.013). `WII_TEX_FILTER=nearest` ignores the filter bits and restores point sampling,
+  which is the quick way to tell a filtering problem from a content problem.
 * **EFB dithering and pixel format:** `CMODE0` bit 2 (dither) is decoded and applied on the EFB
   write as the hardware 2x2 Bayer matrix followed by RGBA6 quantisation. Quantisation runs only
   together with dithering, so with dithering off the EFB keeps 8 bits and `RGBA6`/`RGB565` targets
@@ -455,7 +463,13 @@ wrong, you see "noise". Typical causes and checks:
 2. **Unrecognized libogc functions.** The recompiler finds functions to hook *by signature* (not
    by address) and prints `[LIBOGC] Funzioni libogc riconosciute: N/M`. If
    `VIDEO_SetNextFramebuffer` is not found, the DOL uses a libogc version different from the
-   reference one. Signatures are regenerated with
+   reference one. Two kinds of line follow, and neither means the build is broken:
+   * `opzionale : <nome>` — the function is not hooked (its output stays inside the game, e.g.
+     `printf` when the console write is not redirected), which is harmless;
+   * `allocatore libc: originale del DOL (cluster incompleto: ...)` — `malloc`/`free`/`calloc`/
+     `sbrk_r` must be hooked *all together or not at all*: a native `malloc` freed by the game's
+     `free` (or the reverse) would corrupt the heap. When a single one cannot be resolved, every
+     heap hook is dropped on purpose and the game keeps its own allocator. Signatures are regenerated with
    `python tools/gen_signatures.py recompiled_game.cpp include/libogc_signatures.hpp`, starting
    from a `recompiled_game.cpp` generated from the reference DOL.
 3. **Game console.** At startup the `[HOOKS] ...` and `[VI] XFB (...) = 0x...` lines are printed:

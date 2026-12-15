@@ -159,6 +159,11 @@ if(WII_BUILD_TESTS)
     target_include_directories(test_gx_visual PRIVATE include)
     add_test(NAME gx_visual COMMAND test_gx_visual)
 
+    # Coerenza degli hook libc risolti per firma (cluster heap tutto HLE o tutto guest).
+    add_executable(test_libogc_resolver tests/test_libogc_resolver.cpp)
+    target_include_directories(test_libogc_resolver PRIVATE include)
+    add_test(NAME libogc_resolver COMMAND test_libogc_resolver)
+
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.
     add_library(rel_runtime_compile_check OBJECT tests/rel_runtime_compile.cpp)
     target_include_directories(rel_runtime_compile_check PRIVATE include)

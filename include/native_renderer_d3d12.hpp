@@ -80,6 +80,9 @@ public:
     // Dump BMP del frame *presentato* (post conversione YUYV->RGBA, quindi cio' che
     // l'utente vede a meno del solo rescale D3D12): serve a confrontare il presenter
     // con uno screenshot di Dolphin senza salvarsi il solo XFB grezzo.
+    bool presentSharp = false;   // WII_PRESENT_FILTER=sharp: upscale al centro del texel
+    void SetPresentSharp(bool enabled) { presentSharp = enabled; }
+
     bool dumpPresentedFrame = false;
     bool dumpPresentedOnce = false; // una sola scrittura: cattura deterministica per frame
     std::string dumpPresentedPath = "native_present.bmp";
@@ -175,7 +178,8 @@ public:
         const char* xfbShaderCode = R"(
             cbuffer XfbScale : register(b0) {
                 float2 u_UvScale;
-                float2 u_Pad;
+                float  u_Snap;   // 1 = campiona al centro del texel (upscale nitido)
+                float  u_Pad;
             };
             struct PS_INPUT {
                 float4 pos : SV_POSITION;
@@ -190,7 +194,17 @@ public:
             Texture2D    g_Texture : register(t0);
             SamplerState g_Sampler : register(s0);
             float4 PSMain(PS_INPUT i) : SV_Target {
-                return g_Texture.Sample(g_Sampler, i.uv * u_UvScale);
+                float2 uv = i.uv * u_UvScale;
+                if (u_Snap > 0.5f) {
+                    // Centro del texel: con il sampler lineare il risultato coincide con il
+                    // pixel piu' vicino, quindi il testo della console resta leggibile
+                    // invece di essere sfumato dall'ingrandimento.
+                    uint tw, th;
+                    g_Texture.GetDimensions(tw, th);
+                    float2 size = float2(max(tw, 1u), max(th, 1u));
+                    uv = (floor(uv * size) + 0.5f) / size;
+                }
+                return g_Texture.Sample(g_Sampler, uv);
             }
         )";
 
@@ -556,7 +570,8 @@ public:
             commandList->SetDescriptorHeaps(1, ppHeaps);
             commandList->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
             float uvConsts[4] = { (float)fbWidth / (float)MAX_XFB_TEX_W,
-                                  (float)rowsToCopy / (float)MAX_XFB_TEX_H, 0.0f, 0.0f };
+                                  (float)rowsToCopy / (float)MAX_XFB_TEX_H,
+                                  presentSharp ? 1.0f : 0.0f, 0.0f };
             commandList->SetGraphicsRoot32BitConstants(1, 4, uvConsts, 0);
 
             float lbX = 0, lbY = 0, lbW = (float)width, lbH = (float)height;
