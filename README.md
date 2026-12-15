@@ -355,8 +355,10 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   fetch (half-texel offset, hardware wrap rules), covered by `tests/test_gx_visual.cpp`. Mip
   selection is still missing: `TX_SETMODE1` (min/max LOD) and the LOD bias are ignored, so
   minification filters the base level instead of choosing a mip, and there is no anisotropic
-  filtering. Text and small glyphs drawn through GX therefore still differ from Dolphin where a
-  mip level would be picked (02.013).
+  filtering. The bilinear path covers the single-texture case (what HUD and text use); a TEV
+  configuration that samples two different textures in one draw is still point-sampled. Text and
+  small glyphs drawn through GX therefore still differ from Dolphin where a mip level would be
+  picked (02.013).
 * **EFB dithering and pixel format:** `CMODE0` bit 2 (dither) is decoded and applied on the EFB
   write as the hardware 2x2 Bayer matrix followed by RGBA6 quantisation. Quantisation runs only
   together with dithering, so with dithering off the EFB keeps 8 bits and `RGBA6`/`RGB565` targets
