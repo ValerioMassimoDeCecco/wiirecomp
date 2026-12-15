@@ -2,9 +2,9 @@
 
 **Analyzed:** 2026-12-07
 
-**Summary:** 60 total, 49 done, 11 wip, 0 todo
+**Summary:** 59 total, 48 done, 11 wip, 0 todo
 
-**Progress:** `[####################----]` 82%
+**Progress:** `[####################----]` 81%
 
 > Copertura della checklist hardware/software: non è una percentuale di giochi funzionanti
 > né una stima di completezza del porting. Vedi "Limiti noti" nel README.
@@ -17,7 +17,7 @@
 | `done` | `01.002` Istruzioni floating point | fadd, fmul, fmadd, conversioni | FPSCR exception flags are not fully modeled. Denormal/NaN behavior is approximate. | `include/ppc_lifter.hpp (opcodes 59/63: fadd/fsub/fmul/fdiv/fmadd/fmsub/fres/frsqrte/fctiw/frsp/fcmp)`<br>`include/wii_runtime.hpp (single-precision ops computed in double then rounded)` |
 | `done` | `01.003` Paired singles | ps_add, ps_mul, ps_merge, ps_madd | Used heavily by the FIFA 15 vertex path. Paired-single exception flags are stubs. | `include/ppc_lifter.hpp (opcode 4: ps_add/ps_sub/ps_mul/ps_madd/ps_merge/ps_sum/ps_sel/ps_neg/ps_abs/ps_cmp)`<br>`include/wii_types.hpp (paired-single register bank and helpers)` |
 | `done` | `01.004` Load/store quantizzati | psq_l, psq_st e registri GQR | GQR scale/type handling is implemented. No dedicated quantized load/store tests. | `include/ppc_lifter.hpp (psq_l/psq_st/psq_lx/psq_stx/psq_lu/psq_stu)`<br>`include/wii_types.hpp (GQR banks)` |
-| `done` | `01.005` Branch, link register e CTR | bl, blr, bctr, salti indiretti e tabelle di salto | Computed jumps, dispatch-table lookups, and RFI unwinding work in FIFA 15 and regression tests. Exception-return edge cases remain lightly tested. | `include/ppc_lifter.hpp (b/bl/bc/bclr/bcctr cases; emits DispatchIndirectBranch)`<br>`include/wii_runtime.hpp (dispatchTable, DispatchIndirectBranch -> interprete, PPC_HandleRfi)`<br>`tests/test_rel_loader.cpp (REL branch/relocation handling)` |
+| `done` | `01.005` Branch, link register e CTR | bl, blr, bctr, salti indiretti e tabelle di salto | Computed jumps, dispatch-table lookups, and RFI unwinding work in FIFA 15 and regression tests. Exception-return edge cases remain lightly tested. | `include/ppc_lifter.hpp (b/bl/bc/bclr/bcctr cases; emits DispatchIndirectBranch)`<br>`include/wii_runtime.hpp (dispatchTable, DispatchIndirectBranch -&gt; interprete, PPC_HandleRfi)`<br>`tests/test_rel_loader.cpp (REL branch/relocation handling)` |
 | `done` | `01.006` Registri speciali (SPR) | XER, MSR, HID, timebase | HID register values are stored, but cache/BAT side effects are not modeled. | `include/wii_runtime.hpp (PPC_GetSPR/PPC_SetSPR: XER, MSR, HID0/1/2/4, DEC, TB)`<br>`include/ppc_lifter.hpp (mfspr/mtspr/mftb)`<br>`docs/evidence/fifa15-run.log ([IRQ] DEC ... curThread=...)` |
 | `done` | `01.007` Cache e locked cache | dcbz, dcbz_l, dcbf, icbi | dcbf/dcbst/dcbt compile to NOPs and locked-cache (LC) DMA is absent. `icbi` invalidates the AOT code cache, which is a no-op because code is never generated at runtime. Correct for current games, not hardware-complete. | `include/wii_runtime.hpp (PPC_Dcbz, PPCCodeCache::InvalidateRange)`<br>`include/ppc_lifter.hpp (dcbz/dcbz_l; icbi calls jit.InvalidateRange)` |
 | `done` | `01.008` Eccezioni e interrupt | decrementer, external, FPU unavailable | FPU-unavailable, alignment and most program exceptions are not raised. Only SDK-needed paths are emulated. | `include/wii_runtime.hpp (CheckPendingInterrupts: DEC at 0x80000900, external at 0x80000500; PPC_SystemCall, PPC_CheckTrap, PPC_HandleRfi)`<br>`docs/evidence/fifa15-run.log ([IRQ] DEC and ExtInt delivered)` |
@@ -97,10 +97,6 @@
 
 ## Extra items
 
-### CPU Broadway (PowerPC 750CL)
-
-| Status | Name | Description | Notes | Evidence |
-| --- | --- | --- | --- | --- |
 ### GPU Hollywood (GX)
 
 | Status | Name | Description | Notes | Evidence |
@@ -127,4 +123,4 @@
 | --- | --- | --- | --- | --- |
 | `wip` | `X006` Motore mod (widescreen/FPS/FOV) | hook C++ e patch di aspect ratio, framerate e FOV | Hooks are used for diagnostics. PatchProjectionMatrix and framerate/FOV patches are not wired into the GX pipeline. | `include/mod_engine.hpp (ModEngine::RegisterPreHook/RegisterPostHook, PatchProjectionMatrix)`<br>`src/runtime/native_main.cpp (g_ModEngine.RegisterPreHook(0x80024C60))` |
 | `done` | `X007` Profiler runtime | contatori FPS, passi CPU, tempi GX/AX e heartbeat | Per-subsystem timings are coarse and always-on; there is no in-game overlay or export. | `include/wii_types.hpp (ProfCounters, g_Prof, ProfUs)`<br>`src/runtime/native_main.cpp ([PROF] and [HEARTBEAT] logging)`<br>`docs/evidence/fifa15-run.log ([PROF] xfb=120(60.0fps) ... gxProc/gxRast/gxTex)` |
-| `done` | `X008` WiiRecomp Studio (GUI) | GUI Win32 per selezionare il DOL, ricompilare e avviare il gioco | Single flow: browse the `.dol`/`.wbfs`/`.iso`, run the static AOT build with CMake, launch `Game_Native.exe`. No compiler-free export path. No per-game profile editor yet. | `src/gui/main_gui.cpp (browse, CompilationTask: wiirecomp -> CMake -> Game_Native, launch)` |
+| `done` | `X008` WiiRecomp Studio (GUI) | GUI Win32 per selezionare il DOL, ricompilare e avviare il gioco | Single flow: browse the .dol/.wbfs/.iso, run the static AOT build with CMake, launch Game_Native.exe. No compiler-free export path. No per-game profile editor yet. | `src/gui/main_gui.cpp (browse, CompilationTask: wiirecomp -&gt; CMake -&gt; Game_Native, launch)` |
