@@ -202,11 +202,17 @@ public:
                 if (u_Snap > 0.5f) {
                     // Centro del texel: con il sampler lineare il risultato coincide con il
                     // pixel piu' vicino, quindi il testo della console resta leggibile
-                    // invece di essere sfumato dall'ingrandimento.
+                    // invece di essere sfumato dall'ingrandimento. Vale solo se stiamo
+                    // ingrandendo: in riduzione (finestra piu' piccola dell'XFB) il nearest
+                    // salterebbe intere colonne/righe e spezzerebbe i tratti dei glifi.
                     uint tw, th;
                     g_Texture.GetDimensions(tw, th);
                     float2 size = float2(max(tw, 1u), max(th, 1u));
-                    uv = (floor(uv * size) + 0.5f) / size;
+                    float2 texel = uv * size;
+                    float2 step = float2(length(ddx(texel)), length(ddy(texel)));
+                    if (step.x <= 1.02f && step.y <= 1.02f) {
+                        uv = (floor(texel) + 0.5f) / size;
+                    }
                 }
                 return g_Texture.Sample(g_Sampler, uv);
             }
