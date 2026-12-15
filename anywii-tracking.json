@@ -175,13 +175,15 @@
     {
       "id": "02.013",
       "category": "GPU Hollywood (GX)",
-      "name": "Formati texture",
-      "description": "I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, CMPR",
+      "name": "Formati e filtro texture",
+      "description": "I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, CMPR; filtro mag/min",
       "status": "done",
       "evidence": [
-        "include/gx_fifo.hpp (ComputeTextureByteLen and decoders for I4/I8/IA4/IA8/RGB565/RGB5A3/RGBA8/CMPR)"
+        "include/gx_fifo.hpp (ComputeTextureByteLen and decoders for I4/I8/IA4/IA8/RGB565/RGB5A3/RGBA8/CMPR)",
+        "include/gx_fifo.hpp (TX_SETMODE0 mag_filter/min_filter, SampleBilinearFp 4-tap with half-texel offset)",
+        "tests/test_gx_visual.cpp (bilinear at texel centres, midpoints, clamp/repeat wrap)"
       ],
-      "notes": "All listed formats decode with correct tiling. No sRGB/linear conversion."
+      "notes": "All listed formats decode with correct tiling. No sRGB/linear conversion. GX_LINEAR now samples 4-tap bilinear (mag and min); minification filters level 0 because mip selection/LOD bias are not implemented yet (no TX_SETMODE1 decode)."
     },
     {
       "id": "02.014",
@@ -214,9 +216,11 @@
       "status": "done",
       "evidence": [
         "include/gx_fifo.hpp (ZMODE, CMODE0/1, AlphaPass, WriteColorEFB, ZPass24)",
+        "include/gx_fifo.hpp (CMODE0 dither bit 2, ApplyEfbDither 2x2 Bayer + RGBA6 quantisation)",
+        "tests/test_gx_visual.cpp (dither matrix pattern, per-channel independence, quantisation)",
         "docs/evidence/fifa15-run.log ([HEARTBEAT] FB=0x0172EE60 nonBlack=307200, XFB non vuoto)"
       ],
-      "notes": "All blend factors, subtract, Z functions and alpha-test logic are implemented in the software rasterizer."
+      "notes": "All blend factors, subtract, Z functions and alpha-test logic are implemented in the software rasterizer. Dithering follows the hardware 2x2 Bayer matrix and is applied only in RGBA6; EFB quantisation outside dithering is still open (docs/visual-parity-plan.md, G6)."
     },
     {
       "id": "02.017",

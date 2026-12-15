@@ -313,6 +313,14 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
 
 ## 🚩 Known limitations
 
+* **1:1 visual parity with the Wii has not been reached.** The GX rasterizer is a
+  reimplementation, not a hardware clone. Bilinear texture filtering (`GX_LINEAR` for both
+  magnification and minification) and EFB dithering are implemented; mip selection/LOD, EFB
+  pixel-format quantisation when dithering is off, the copy filter/deflicker, VI gamma and the
+  1-pixel behaviour of shared triangle edges are not. The error has **never been measured**:
+  the comparison tool (`tools/frame_diff.py`) and the deterministic capture switches exist, the
+  baseline numbers do not, so the gap is known qualitatively, not numerically. Gap list with code
+  locations, measurement plan and priorities: [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
 * **One reference title.** FIFA 15 is the only game brought to gameplay; the compatibility list
   ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md), item 07.051) contains only that title.
 * **GPU emulated on the CPU.** There is no GX backend on Direct3D 12/Vulkan: rasterization is
@@ -334,12 +342,25 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   at 30 Hz and made 1-pixel glyph strokes look broken; `WII_DEINTERLACE=bob` (or
   `deinterlace=bob` in `config.ini`) switches to line doubling of the current field. The D3D12
   presenter applies letterboxing to the configured aspect ratio, and `WII_PRESENT_DUMP=<file.bmp>`
-  saves the presented frame (post YUYV→RGBA) for 1:1 comparisons with Dolphin (04.031 `done`).
-* **Texture filtering:** GX `TexMode0` is decoded for wrap modes only; magnification and
-  minification filters are not applied, so sampling is point-sampled at texel centres. A
-  `GX_LINEAR` texture (most HUD atlases and antialiased glyphs) loses the hardware bilinear
-  blend, and `min_filter` mip modes / LOD bias select no mip level. Text and small glyphs drawn
-  through GX therefore differ from Dolphin when scaled (02.013, 02.015).
+  saves the presented frame (post YUYV→RGBA, at XFB resolution, before the D3D12 rescale) as an
+  input for frame comparisons with Dolphin (04.031 `done`). For repeatable captures:
+  `WII_DUMP_FRAME=<N>` writes that single presented frame (to the `WII_PRESENT_DUMP` path),
+  `WII_XFB_DUMP=<path>` writes the raw YUYV XFB next to a `.txt` with its dimensions, and
+  `WII_QUIT_AFTER=<N>` exits after N presented frames; `python tools/frame_diff.py a.bmp b.png
+  --align 3 --json report.json` compares two frames (see `--selftest` and the tool's docstring).
+  A dump is a comparison aid, not evidence of parity: see
+  [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
+* **Texture filtering:** GX `TexMode0` is decoded for the wrap modes and for the
+  magnification/minification filter bits; with `GX_LINEAR` the sampler does a 4-tap bilinear
+  fetch (half-texel offset, hardware wrap rules), covered by `tests/test_gx_visual.cpp`. Mip
+  selection is still missing: `TX_SETMODE1` (min/max LOD) and the LOD bias are ignored, so
+  minification filters the base level instead of choosing a mip, and there is no anisotropic
+  filtering. Text and small glyphs drawn through GX therefore still differ from Dolphin where a
+  mip level would be picked (02.013).
+* **EFB dithering and pixel format:** `CMODE0` bit 2 (dither) is decoded and applied on the EFB
+  write as the hardware 2x2 Bayer matrix followed by RGBA6 quantisation. Quantisation runs only
+  together with dithering, so with dithering off the EFB keeps 8 bits and `RGBA6`/`RGB565` targets
+  are not quantised (02.016, gap G6 in the parity plan).
 * **Networking and SD with limits:** SO sockets, KD boot and NCD configuration
   (`/dev/net/ncd/manage`, persisted in `nand/shared2/sys/net/02/config.dat`) are routed to host
   Winsock and `/dev/sdio` uses a local `sd.img` image; for mail and WiiConnect24 downloads, the

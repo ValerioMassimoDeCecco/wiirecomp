@@ -154,6 +154,11 @@ if(WII_BUILD_TESTS)
     target_link_libraries(test_audio_ax PRIVATE bcrypt ${WII_XINPUT})
     add_test(NAME audio_ax COMMAND test_audio_ax)
 
+    # Fedelta' visiva GX: dithering RGBA6 e filtro texture bilineare.
+    add_executable(test_gx_visual tests/test_gx_visual.cpp)
+    target_include_directories(test_gx_visual PRIVATE include)
+    add_test(NAME gx_visual COMMAND test_gx_visual)
+
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.
     add_library(rel_runtime_compile_check OBJECT tests/rel_runtime_compile.cpp)
     target_include_directories(rel_runtime_compile_check PRIVATE include)

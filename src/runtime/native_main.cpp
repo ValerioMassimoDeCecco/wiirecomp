@@ -97,6 +97,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     }
 }
 
+// Dump dell'XFB grezzo (YUYV) per confronti a monte del presenter; il .txt affiancato
+// riporta le dimensioni, cosi' i tool non devono indovinarle.
+static bool SaveXfbRaw(const uint8_t* xfb, const std::string& path, uint32_t width, uint32_t height) {
+    if (!xfb || path.empty() || width < 2 || height == 0) return false;
+    std::ofstream out(path, std::ios::binary);
+    if (!out.is_open()) return false;
+    out.write(reinterpret_cast<const char*>(xfb), (std::streamsize)((size_t)width * height * 2u));
+    out.close();
+    std::ofstream meta(path + ".txt");
+    if (meta.is_open()) meta << width << " " << height << "\n";
+    return true;
+}
+
 static bool SaveXfbBmp(const uint8_t* xfb, const std::string& filename, uint32_t width = 640, uint32_t height = 480) {
     if (!xfb) return false;
     std::ofstream out(filename, std::ios::binary);
@@ -223,12 +236,28 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         g_Renderer.SetDeinterlace(dm);
         Log(std::string("[VI] Presentazione interlacciato: ") + (dm == WiiPort::XfbDeinterlace::Bob ? "bob (righe del campo raddoppiate)" : "weave (frame intero)"));
     }
-    // 0d. Dump opzionale del frame presentato (post YUYV->RGBA), per confronti 1:1 con Dolphin.
+    // 0d. Dump opzionale del frame presentato (post YUYV->RGBA), per confronti con Dolphin.
     if (const char* dumpPath = std::getenv("WII_PRESENT_DUMP")) {
         if (dumpPath[0] != '\0') {
             g_Renderer.SetPresentedFrameDump(true, dumpPath);
             Log(std::string("[VI] Dump del frame presentato su ") + dumpPath);
         }
+    }
+    // 0e. Cattura deterministica per il confronto frame (vedi docs/visual-parity-plan.md):
+    //     WII_DUMP_FRAME=N cattura una volta sola il frame N, WII_XFB_DUMP=<path> ne salva
+    //     l'XFB grezzo, WII_QUIT_AFTER=N esce dopo N frame presentati.
+    static uint64_t s_DumpFrameAt = 0;
+    static uint64_t s_QuitAfterFrames = 0;
+    static bool s_DumpFrameDone = false;
+    static std::string s_DumpPresentPath;
+    static std::string s_XfbDumpPath;
+    if (const char* env = std::getenv("WII_DUMP_FRAME")) s_DumpFrameAt = std::strtoull(env, nullptr, 10);
+    if (const char* env = std::getenv("WII_QUIT_AFTER")) s_QuitAfterFrames = std::strtoull(env, nullptr, 10);
+    if (const char* env = std::getenv("WII_PRESENT_DUMP")) s_DumpPresentPath = env;
+    if (const char* env = std::getenv("WII_XFB_DUMP")) s_XfbDumpPath = env;
+    if (s_DumpFrameAt != 0) {
+        Log("[VI] Cattura deterministica: frame " + std::to_string(s_DumpFrameAt) +
+            (s_XfbDumpPath.empty() ? "" : " (XFB su " + s_XfbDumpPath + ")"));
     }
 
     // 1. Creazione Finestra Win32 Nativa
@@ -557,6 +586,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             g_Renderer.SetDisplayAspect(dispAspect);
             g_Renderer.SetInterlaced(g_Memory.ViInterlaced() && !fieldMode);
             s_LastFieldSeq = curFieldSeq;
+            // Cattura deterministica: aggancia il frame N prima di presentarlo, e esce dopo N.
+            if (!s_DumpFrameDone && s_DumpFrameAt != 0 && curXfbSeq >= s_DumpFrameAt) {
+                s_DumpFrameDone = true;
+                if (!s_DumpPresentPath.empty()) g_Renderer.DumpNextPresentedFrame(s_DumpPresentPath);
+                if (!s_XfbDumpPath.empty() &&
+                    SaveXfbRaw(fieldMode ? g_Memory.GetFieldHost() : g_Memory.GetXfbHost(),
+                               s_XfbDumpPath, g_Memory.xfbWidth, g_Memory.xfbHeight)) {
+                    Log("[VI] XFB grezzo salvato su " + s_XfbDumpPath);
+                }
+            }
             uint64_t ur0 = ProfUs();
             g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer,
                                    fieldMode ? g_Memory.GetFieldHost() : g_Memory.GetXfbHost(),
@@ -574,6 +613,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         static ULONGLONG s_StartTick = GetTickCount64();
         static ULONGLONG s_LastProfTick = s_StartTick;
         static ULONGLONG s_LastBmpTick = s_StartTick;
+        if (s_QuitAfterFrames != 0 && g_Prof.xfbCount.load(std::memory_order_relaxed) >= s_QuitAfterFrames) {
+            g_IsRunning = false;
+        }
         if (const char* exMs = std::getenv("WII_EXIT_MS")) {
             ULONGLONG lim = std::strtoull(exMs, nullptr, 10);
             if (lim > 0 && (nowTick - s_StartTick) >= lim) {
