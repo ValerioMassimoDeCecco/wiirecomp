@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpeg" alt="WiiRecomp — Static Recompilation for Windows" width="420">
+</p>
+
 # Wii Native Windows Porting System (WiiRecomp)
 
 > **Status: experimental.** WiiRecomp translates the PowerPC 750CL machine code of a Wii
