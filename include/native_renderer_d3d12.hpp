@@ -81,10 +81,17 @@ public:
     // l'utente vede a meno del solo rescale D3D12): serve a confrontare il presenter
     // con uno screenshot di Dolphin senza salvarsi il solo XFB grezzo.
     bool dumpPresentedFrame = false;
+    bool dumpPresentedOnce = false; // una sola scrittura: cattura deterministica per frame
     std::string dumpPresentedPath = "native_present.bmp";
-    uint64_t lastDumpTick = 0; // il dump e' throttled: non si riscrive il BMP a ogni frame
+    uint64_t lastDumpTick = 0; // il dump periodico e' throttled: non si riscrive il BMP a ogni frame
     void SetPresentedFrameDump(bool enabled, const std::string& path = std::string()) {
         dumpPresentedFrame = enabled;
+        if (!path.empty()) dumpPresentedPath = path;
+    }
+    // Scrive il prossimo frame presentato e poi smette (WII_DUMP_FRAME=<N>).
+    void DumpNextPresentedFrame(const std::string& path) {
+        dumpPresentedFrame = true;
+        dumpPresentedOnce = true;
         if (!path.empty()) dumpPresentedPath = path;
     }
 
@@ -483,10 +490,11 @@ public:
                         fieldParity == 0u);
                     if (dumpPresentedFrame) {
                         const uint64_t nowMs = GetTickCount64();
-                        if (nowMs - lastDumpTick >= 500u) {
+                        if (dumpPresentedOnce || nowMs - lastDumpTick >= 500u) {
                             lastDumpTick = nowMs;
                             SaveRgbaBmp(reinterpret_cast<const uint8_t*>(pUpload), fbWidth, rowsToCopy,
                                         MAX_XFB_ROW_PITCH, dumpPresentedPath);
+                            if (dumpPresentedOnce) { dumpPresentedOnce = false; dumpPresentedFrame = false; }
                         }
                     }
                     xfbUpload->Unmap(0, nullptr);

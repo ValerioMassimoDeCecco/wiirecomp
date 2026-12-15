@@ -17,9 +17,11 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -A x64 -DWII_BUILD_TESTS=ON
       - name: Build Studio and regression tests
-        run: cmake --build build --config Release --target WiiRecomp_Studio test_rel_loader test_wiimote_feedback test_audio_ax test_system_ios test_asset_formats
+        run: cmake --build build --config Release --target WiiRecomp_Studio test_rel_loader test_wiimote_feedback test_audio_ax test_system_ios test_asset_formats test_gx_visual
       - name: Run regression tests
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Check the frame comparison tool
+        run: python tools/frame_diff.py --selftest
       - name: Upload Studio
         uses: actions/upload-artifact@v4
         with:
