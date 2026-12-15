@@ -46,13 +46,17 @@ jobs:
         run: cmake -S . -B build-native -A x64
       - name: Build Game_Native
         run: cmake --build build-native --config Release --target Game_Native
-      - name: Upload CLI recompiler and AOT runtime
+      - name: Upload CLI recompiler
         uses: actions/upload-artifact@v4
         with:
-          name: WiiRecomp-CLI-and-Runtime-Windows
-          path: |
-            build-aot/Release/wiirecomp.exe
-            build-native/Release/Game_Native.exe
+          name: WiiRecomp-CLI
+          path: build-aot/Release/wiirecomp.exe
+          if-no-files-found: error
+      - name: Upload AOT runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: WiiRecomp-Runtime
+          path: build-native/Release/Game_Native.exe
           if-no-files-found: error
 
   # Allega i tre eseguibili alla release del tag (la release viene creata prima,
@@ -69,6 +73,22 @@ jobs:
           path: dist
           pattern: WiiRecomp-*
           merge-multiple: true
+      - name: Collect and check the binaries
+        shell: pwsh
+        run: |
+          # Gli artifact possono conservare la struttura di cartelle del repo:
+          # si raccolgono gli .exe ovunque siano e si verifica che ci siano tutti.
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Get-ChildItem dist -Recurse -Filter *.exe | ForEach-Object {
+            Write-Host "$($_.FullName) $($_.Length) byte"
+            Copy-Item $_.FullName (Join-Path out $_.Name) -Force
+          }
+          $expected = @('WiiRecomp_Studio.exe', 'Game_Native.exe', 'wiirecomp.exe')
+          foreach ($name in $expected) {
+            $path = Join-Path out $name
+            if (-not (Test-Path $path)) { throw "manca $name tra gli artifact" }
+            if ((Get-Item $path).Length -lt 100KB) { throw "$name sospetto: $((Get-Item $path).Length) byte" }
+          }
       - name: Upload binaries to the release
         shell: pwsh
         env:
@@ -76,9 +96,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          Get-ChildItem dist | Select-Object Name, Length
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG --title $env:TAG --generate-notes
           }
-          gh release upload $env:TAG (Get-ChildItem dist\*.exe | ForEach-Object { $_.FullName }) --clobber
+          $files = Get-ChildItem out\*.exe | ForEach-Object { $_.FullName }
+          gh release upload $env:TAG @files --clobber
+          gh release view $env:TAG --json assets --jq '.assets[] | "\(.name) \(.size)"'
