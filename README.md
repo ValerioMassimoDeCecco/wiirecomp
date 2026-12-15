@@ -335,8 +335,13 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   not raised; `dcbf`/`dcbst`/`dcbt` are NOPs and the locked cache is missing (01.007, 01.008).
   FPSCR exception flags are not modeled.
 * **VI:** the TV format (VI_DCR) selects refresh rate (PAL 50 Hz / NTSC 60 Hz), beam lines and
-  XFB height (576/480); TFBL/BFBL are decoded separately and, when interlaced with distinct field
-  buffers, fields are presented at half-frame (only the current field's rows). A single-buffer
+  XFB height (576/480); TFBL/BFBL are decoded separately. `TFBL != BFBL` is **not** treated as
+  "two half-frames" by default: titles (libogc among them) often rewrite only TFBL, using it as a
+  double buffer while BFBL keeps an older address, so both pointers differ while every buffer holds
+  a full frame. Presenting only the current field's rows ("one row on, one row off") halved the
+  vertical resolution and cut the console font's glyphs in half — their 1-pixel horizontal strokes
+  disappeared entirely; the runtime now presents the whole current buffer and `WII_FIELDS=separate`
+  restores the old half-frame path for titles with genuinely separate field buffers. A single-buffer
   interlaced XFB (`TFBL == BFBL`, the normal case) is presented **woven**: the whole frame, no
   row is ever blanked — the previous "one row on, one row off" scan halved vertical resolution
   at 30 Hz and made 1-pixel glyph strokes look broken; `WII_DEINTERLACE=bob` (or
@@ -356,7 +361,9 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   bilinear upscale smears each 1-pixel glyph row over 2–3 rows, and the baseline row (the last
   inked row of every glyph) ends up at half brightness, so the text looked cut off at the bottom.
   Pixels are crisp and 3D edges are blockier; `WII_PRESENT_FILTER=linear` restores the old bilinear
-  filter. The default `aspectRatio` in `config.ini` is now `0` (Auto, the aspect from the VI timing
+  filter. The texel-centre snap is applied only while upscaling: when the window is smaller than
+  the XFB (a 720-pixel frame in a ~700-pixel viewport, for instance) nearest sampling would skip
+  whole columns and break the glyph strokes, so the bilinear filter is kept in that case. The default `aspectRatio` in `config.ini` is now `0` (Auto, the aspect from the VI timing
   registers, no distortion, like Dolphin's default); `-1` (ForceWide) stretches a 4:3 frame to
   fill a 16:9 window, which widens every glyph by ~33%.
 * **Texture filtering:** GX `TexMode0` is decoded for the wrap modes and for the

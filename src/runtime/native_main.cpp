@@ -578,7 +578,28 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         const uint64_t curXfbSeq = g_Memory.xfbSeq.load(std::memory_order_acquire);
         const ULONGLONG nowTick = GetTickCount64();
         const bool xfbChanged = (curXfbSeq != s_LastRenderedXfbSeq);
-        const bool fieldMode = g_Memory.ViInterlaced() && g_Memory.FieldSeparated();
+        // Campi separati (TFBL != BFBL): NON e' il caso normale. Molti titoli, libogc compreso,
+        // usano TFBL come doppio buffer e riscrivono solo quello, lasciando BFBL al valore
+        // precedente: i due puntatori risultano diversi pur essendo ogni buffer un frame INTERO.
+        // Presentare "una riga si' e una no" dimezzava la risoluzione verticale e tagliava a
+        // meta' i glifi del font della console (le righe dispari non venivano mai mostrate).
+        // Default: si presenta il buffer corrente intero. WII_FIELDS=separate riporta al
+        // comportamento a campo singolo per i rari titoli con campi davvero distinti.
+        static const bool s_FieldsSeparate = []() {
+            const char* env = std::getenv("WII_FIELDS");
+            if (!env) return false;
+            const std::string v = env;
+            return v == "separate" || v == "fields" || v == "half" || v == "1";
+        }();
+        static bool s_FieldLogged = false;
+        const bool fieldSeparated = g_Memory.ViInterlaced() && g_Memory.FieldSeparated();
+        if (fieldSeparated && !s_FieldLogged) {
+            s_FieldLogged = true;
+            Log(std::string("[VI] TFBL != BFBL: ") + (s_FieldsSeparate
+                ? "presento il solo campo corrente (WII_FIELDS=separate)"
+                : "presento il frame intero del buffer corrente (default)"));
+        }
+        const bool fieldMode = fieldSeparated && s_FieldsSeparate;
         const uint64_t curFieldSeq = fieldMode ? g_Memory.viFieldSeq.load(std::memory_order_acquire) : 0;
         const bool fieldChanged = fieldMode && curFieldSeq != s_LastFieldSeq;
         if (g_Renderer.device && (xfbChanged || fieldChanged || (nowTick - s_LastPresentMs) >= 16ULL)) {

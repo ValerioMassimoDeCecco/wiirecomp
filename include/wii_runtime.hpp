@@ -175,8 +175,11 @@ public:
     }
     // Interlacciato solo se VI_DCR e' stato scritto e NIN (bit2) e' 0
     bool ViInterlaced() const { return viConfigured && (viDisplayControl & 0x0004u) == 0; }
-    // Indirizzamento campi VI: TFBL/BFBL decodificati separatamente; in
-    // interlacciato i campi sono presentati a meta' frame (top/bottom alternati).
+    // Indirizzamento campi VI: TFBL/BFBL decodificati separatamente. Attenzione: TFBL != BFBL
+    // non significa "due campi": molti titoli riscrivono solo TFBL come doppio buffer e BFBL
+    // resta all'indirizzo precedente, pur contenendo ogni buffer un frame intero. Il presenter
+    // quindi presenta di default il buffer corrente INTERO (WII_FIELDS=separate attiva la
+    // vecchia presentazione a meta' frame, che dimezza la risoluzione verticale).
     uint32_t viTopFb = 0, viBottomFb = 0;
     bool viNextFieldTop = true;
     bool viCurrentFieldTop = true;
