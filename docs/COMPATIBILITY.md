@@ -7,7 +7,7 @@ il modello di esecuzione in [EXECUTION_MODEL.md](EXECUTION_MODEL.md).
 
 | Gioco | Regione/versione | Stato | Motore usato | Ultima verifica | Note |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| FIFA 15 – Legacy Edition | EUR (De,Es,It) | giocabile | AOT + JIT | 2026-12-07 | titolo di riferimento; hook libogc 0/41 |
+| FIFA 15 – Legacy Edition | EUR (De,Es,It) | giocabile | AOT | 2026-12-07 | titolo di riferimento; hook libogc 0/41 |
 
 "Giocabile" significa: supera le schermate legali, arriva al gameplay e resta sopra i 30 FPS
 sulla macchina di sviluppo. Non significa che ogni modalità sia stata provata.

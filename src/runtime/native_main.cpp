@@ -174,12 +174,8 @@ static bool SaveXfbBmp(const uint8_t* xfb, const std::string& filename, uint32_t
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     timeBeginPeriod(1);
-    // Aggancia la console del processo genitore oppure alloca una nuova console companion (disattivabile in standalone)
-#ifdef WII_STANDALONE_RUNTIME
-    if (AttachConsole(ATTACH_PARENT_PROCESS) || (std::getenv("WII_CONSOLE") != nullptr && AllocConsole())) {
-#else
+    // Aggancia la console del processo genitore oppure alloca una nuova console companion
     if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
-#endif
         FILE* fp = nullptr;
         freopen_s(&fp, "CONOUT$", "w", stdout);
         freopen_s(&fp, "CONOUT$", "w", stderr);

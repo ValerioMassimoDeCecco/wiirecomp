@@ -289,8 +289,8 @@ enum RelType : uint8_t {
 Ecco il codice C++ fondamentale del **Controller di Memoria e della Global Dispatch Table** che costituisce la colonna portante del runtime:
 
 > **Esempio didattico semplificato.** Nel runtime reale (`include/wii_runtime.hpp`,
-> `DispatchIndirectBranch`) un salto indiretto non registrato **non** aborta: passa al JIT
-> (`include/ppc_jit_x64.hpp`, `RunOrCompile`) e solo se anche il JIT recede usa l'interprete.
+> `DispatchIndirectBranch`) un salto indiretto non registrato **non** aborta: passa
+> all'interprete (`NativeWiiRuntime::Step`). Non esiste un JIT.
 > Il ramo `abort()` qui sotto descrive un caso limite, non il comportamento attuale.
 
 ```cpp

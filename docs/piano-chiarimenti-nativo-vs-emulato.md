@@ -1,5 +1,9 @@
 # Piano di chiarimento: "nativo" vs "emulato" (esito discussione Reddit)
 
+> **Documento storico.** Descrive lo stato del repository prima della rimozione del percorso
+> JIT/standalone: i riferimenti a `ppc_jit_x64.hpp`, `wiipack.hpp` e `standalone_entry.cpp` non
+> corrispondono più al codice attuale, che fa solo ricompilazione statica.
+>
 > **Stato del documento:** è un *piano*, non una modifica applicata. Nessun file del
 > repository è stato toccato per produrlo. Ogni voce indica file, righe, testo attuale
 > e testo proposto, così che le modifiche possano essere applicate (o scartate) una per una.

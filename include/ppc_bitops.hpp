@@ -1,6 +1,11 @@
 #pragma once
 #include <cstdint>
 
+// MinGW's winnt.h maps RotateLeft32 to _rotl; keep the PowerPC helper name free.
+#ifdef RotateLeft32
+#undef RotateLeft32
+#endif
+
 #if defined(_MSC_VER)
     #define PPC_BITOPS_INLINE __forceinline
 #else

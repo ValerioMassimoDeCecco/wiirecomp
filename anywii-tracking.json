@@ -34,7 +34,6 @@
       "status": "done",
       "evidence": [
         "include/ppc_lifter.hpp (opcodes 14/15/18-31/32-47: add/sub/logical/rotate/shift/mul-div, lmw/stmw, lswi/stswi)",
-        "include/ppc_jit_x64.hpp (PPCJitX64::CompileBlock integer ops)",
         "docs/evidence/fifa15-run.log ([PROF] xfb=120(60.0fps), steps contati sul titolo)"
       ],
       "notes": "Integer core is exercised by FIFA 15. No per-opcode regression suite yet."
@@ -83,11 +82,10 @@
       "status": "done",
       "evidence": [
         "include/ppc_lifter.hpp (b/bl/bc/bclr/bcctr cases; emits DispatchIndirectBranch)",
-        "include/ppc_jit_x64.hpp (direct x64 block-to-block chaining with callDepth tracking)",
-        "include/wii_runtime.hpp (dispatchTable, PPC_HandleRfi)",
-        "tests/test_jit_gx_runtime.cpp (b/bl/blr/bctr chaining and InvalidateRange tests)"
+        "include/wii_runtime.hpp (dispatchTable, DispatchIndirectBranch -> interprete, PPC_HandleRfi)",
+        "tests/test_rel_loader.cpp (REL branch/relocation handling)"
       ],
-      "notes": "Computed jumps, block-to-block chaining, and RFI unwinding work in FIFA 15 and regression tests. Exception-return edge cases remain lightly tested."
+      "notes": "Computed jumps, dispatch-table lookups, and RFI unwinding work in FIFA 15 and regression tests. Exception-return edge cases remain lightly tested."
     },
     {
       "id": "01.006",
@@ -109,11 +107,10 @@
       "description": "dcbz, dcbz_l, dcbf, icbi",
       "status": "done",
       "evidence": [
-        "include/wii_runtime.hpp (PPC_Dcbz)",
-        "include/ppc_lifter.hpp (dcbz/dcbz_l; icbi calls jit.InvalidateRange)",
-        "include/ppc_jit_x64.hpp (InvalidateRange)"
+        "include/wii_runtime.hpp (PPC_Dcbz, PPCCodeCache::InvalidateRange)",
+        "include/ppc_lifter.hpp (dcbz/dcbz_l; icbi calls jit.InvalidateRange)"
       ],
-      "notes": "dcbf/dcbst/dcbt compile to NOPs and locked-cache (LC) DMA is absent. Correct for current games, not hardware-complete."
+      "notes": "dcbf/dcbst/dcbt compile to NOPs and locked-cache (LC) DMA is absent. `icbi` invalidates the AOT code cache, which is a no-op because code is never generated at runtime. Correct for current games, not hardware-complete."
     },
     {
       "id": "01.008",
@@ -660,11 +657,11 @@
       "status": "done",
       "evidence": [
         "src/recompiler/main.cpp (C++ codegen, hooks, dispatch table)",
-        "include/ppc_lifter.hpp (AOT lifter) and include/ppc_jit_x64.hpp (JIT)",
+        "include/ppc_lifter.hpp (AOT lifter)",
         "recompiled_game.cpp (19 MB generated) and Game_Native.exe",
         "docs/evidence/fifa15-run.log ([DOL] Caricato ... .wbfs; [PROF] xfb=120(60.0fps))"
       ],
-      "notes": "Generated code is tightly coupled to the runtime headers. No standalone LLVM backend or non-Windows output."
+      "notes": "Generated code is tightly coupled to the runtime headers. No standalone LLVM backend or non-Windows output. Only static (AOT) recompilation exists: no JIT."
     },
     {
       "id": "07.050",
@@ -686,25 +683,12 @@
       "description": "elenco giochi con stato di avvio e giocabilità",
       "status": "done",
       "evidence": [
-        "docs/COMPATIBILITY.md (una riga reale: FIFA 15 EUR, AOT + JIT, verifica 2026-12-07, hook libogc 0/41)"
+        "docs/COMPATIBILITY.md (una riga reale: FIFA 15 EUR, AOT, verifica 2026-12-07, hook libogc 0/41)"
       ],
       "notes": "Pagina creata con un solo titolo verificato. Nessuna percentuale di compatibilità: la tabella cresce solo con segnalazioni corredate da DOL, log, screenshot e riga [PROF]."
     }
   ],
   "extra_items": [
-    {
-      "id": "X001",
-      "category": "CPU Broadway (PowerPC 750CL)",
-      "name": "JIT x86-64 di fallback",
-      "description": "compilazione dinamica dei blocchi non coperti dal lifter AOT",
-      "status": "done",
-      "evidence": [
-        "include/ppc_jit_x64.hpp (PPCJitX64::RunOrCompile/CompileBlock, 4-way block chaining, fctiwz/cntlzw/mulhw/divw, InvalidateRange)",
-        "include/wii_runtime.hpp (DispatchIndirectBranch fallback)",
-        "tests/test_jit_gx_runtime.cpp (opcode, block chaining, invalidation and MMIO bail tests)"
-      ],
-      "notes": "JIT with direct block-to-block chaining is the primary execution path in FIFA 15. Register allocation stays lightweight per block."
-    },
     {
       "id": "X002",
       "category": "GPU Hollywood (GX)",
@@ -772,7 +756,7 @@
       "id": "X007",
       "category": "Strumenti del progetto",
       "name": "Profiler runtime",
-      "description": "contatori FPS, passi JIT, tempi GX/AX e heartbeat",
+      "description": "contatori FPS, passi CPU, tempi GX/AX e heartbeat",
       "status": "done",
       "evidence": [
         "include/wii_types.hpp (ProfCounters, g_Prof, ProfUs)",
@@ -788,11 +772,9 @@
       "description": "GUI Win32 per selezionare il DOL, ricompilare e avviare il gioco",
       "status": "done",
       "evidence": [
-        "src/gui/main_gui.cpp + src/gui/studio.rc (standalone 2-click converter embedding WiiRuntimeStub, plus AOT CMake pipeline)",
-        "include/wiipack.hpp + src/runtime/standalone_entry.cpp (self-contained .dol/.wbfs/.iso packing and JIT runtime)",
-        "tests/test_wiipack.cpp (round-trip pack/unpack regression test)"
+        "src/gui/main_gui.cpp (browse, CompilationTask: wiirecomp -> CMake -> Game_Native, launch)"
       ],
-      "notes": "Supports 2-click standalone Windows .exe export without a compiler as well as developer AOT C++/MSVC builds. No per-game profile editor yet."
+      "notes": "Single flow: browse the .dol/.wbfs/.iso, run the static AOT build with CMake, launch Game_Native.exe. No compiler-free export path. No per-game profile editor yet."
     },
     {
       "id": "X009",

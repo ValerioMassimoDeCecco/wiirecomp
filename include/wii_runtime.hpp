@@ -20,9 +20,18 @@
 #include "dol_loader.hpp"
 #include "wbfs_reader.hpp"
 #include "ppc_bitops.hpp"
-#include "ppc_jit_x64.hpp"
 
 namespace WiiPort {
+
+// Placeholder for the invalidation calls emitted by icbi and store paths.
+// Static code is never generated at runtime, so there is no cache to flush.
+class PPCCodeCache {
+public:
+    void Reset() {}
+    void InvalidateRange(uint32_t) {}
+    void InvalidateMem1OffsetFast(uint32_t) {}
+    void InvalidateMem2OffsetFast(uint32_t) {}
+};
 
 constexpr size_t MEM1_SIZE = 128 * 1024 * 1024; // 128 MB (espanso per grandi homebrew e buffer XFB)
 constexpr size_t MEM2_SIZE = 64 * 1024 * 1024; // 64 MB
@@ -51,7 +60,7 @@ public:
     uint8_t* mem1;
     uint8_t* mem2;
     void (**dispatchTable)(PPCContext*);
-    PPCJitX64 jit;
+    PPCCodeCache jit; // historical name: generated code still calls g_Memory.jit.InvalidateRange
 
     GXCommandProcessor gx;
     IOSIPCServer ios;
@@ -340,9 +349,6 @@ public:
         gx.onDebugLog = [](const char* msg) {
             if (msg) Log(msg);
         };
-        jit.SetWgPipeHandler(this, [](void* o, uint32_t sz, uint32_t v) {
-            static_cast<NativeWiiRuntime*>(o)->HandleWgPipeWrite(sz, v);
-        });
         Reset();
     }
 
@@ -2049,35 +2055,21 @@ public:
         // 1024 covers it with room to spare while still bounding runaway recursion.
         static constexpr size_t CAPACITY = 1024;
         uint32_t data[CAPACITY];
-        int32_t  depths[CAPACITY];
         size_t   cnt = 0;
-        int32_t* jitDepthPtr = nullptr;
         bool empty() const { return cnt == 0; }
         size_t size() const { return cnt; }
         uint32_t back() const { return data[cnt - 1]; }
         void push_back(uint32_t v) {
-            if (cnt < CAPACITY) {
-                data[cnt] = v;
-                depths[cnt] = jitDepthPtr ? *jitDepthPtr : 0;
-                ++cnt;
-                if (jitDepthPtr) *jitDepthPtr = 0;
-            }
+            if (cnt < CAPACITY) data[cnt++] = v;
         }
         void pop_back() {
-            if (cnt > 0) {
-                --cnt;
-                if (jitDepthPtr) *jitDepthPtr = depths[cnt];
-            }
+            if (cnt > 0) --cnt;
         }
         void resize(size_t n) {
-            if (n < cnt) {
-                cnt = n;
-                if (jitDepthPtr) *jitDepthPtr = depths[cnt];
-            }
+            if (n < cnt) cnt = n;
         }
         void clear() {
             cnt = 0;
-            if (jitDepthPtr) *jitDepthPtr = 0;
         }
         uint32_t operator[](size_t i) const { return data[i]; }
     };
@@ -2152,9 +2144,7 @@ public:
         }
         ++g_Prof.dispLoopCalls;
         ctx->pc = targetAddress;
-        int32_t jitDepth = 0;
         SmallCallStack interpCallStack;
-        interpCallStack.jitDepthPtr = &jitDepth;
         uint32_t cachedPage = ~0u;
         const uint8_t* cachedPagePtr = nullptr;
         auto unwindCallStack = [&](uint32_t targetPc) -> bool {
@@ -2167,12 +2157,12 @@ public:
         };
         while (ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
             if (interpCallStack.size() >= 90 && interpCallStack.size() <= 91) {
-                Log("[JIT-STACK] size=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
-                    " lr=" + HexStr(ctx->lr) + " jitDepth=" + std::to_string(jitDepth));
+                Log("[CALL-STACK] size=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
+                    " lr=" + HexStr(ctx->lr));
             }
             if (interpCallStack.size() >= 150 && interpCallStack.size() <= 151) {
-                Log("[JIT-STACK] size=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
-                    " lr=" + HexStr(ctx->lr) + " jitDepth=" + std::to_string(jitDepth) +
+                Log("[CALL-STACK] size=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
+                    " lr=" + HexStr(ctx->lr) +
                     " top=" + HexStr(interpCallStack.back()));
             }
             if (interpCallStack.size() >= SmallCallStack::CAPACITY) {
@@ -2180,82 +2170,6 @@ public:
                     " lr=" + HexStr(ctx->lr) + " sp=" + HexStr(ctx->r[1]) +
                     " top=" + HexStr(interpCallStack.back()) + "): stack azzerato, esecuzione prosegue");
                 interpCallStack.clear();
-            }
-            uint64_t jitSteps = 0;
-            uint8_t jitExit = 0;
-            uint64_t jc0 = ProfCyc(), jgx0 = g_Prof.cycGxProc, jwg0 = g_Prof.cycWgPipe;
-            bool jitOk = jit.RunOrCompile(ctx, mem1, mem2, dispatchTable, (uint32_t)(MEM1_SIZE / 4), jitSteps, jitExit, &jitDepth);
-            uint64_t jdt = ProfCyc() - jc0;
-            uint64_t jsub = (g_Prof.cycGxProc - jgx0) + (g_Prof.cycWgPipe - jwg0);
-            g_Prof.cycJit += (jdt > jsub) ? (jdt - jsub) : 0ULL;
-            if (jitOk) {
-                g_Prof.stepCalls += jitSteps;
-                g_Prof.jitSteps += jitSteps;
-                uint32_t prevBucket = pollCounter >> 10;
-                pollCounter += (uint32_t)jitSteps;
-                bool needIrq = (prevBucket != (pollCounter >> 10));
-                bool shouldReturn = false;
-
-                if (jitExit == PPCJitX64::EXIT_RETURN) {
-                    if (jitDepth > 0) {
-                        --jitDepth;
-                    } else if (!interpCallStack.empty() && ctx->pc != MAGIC_IRQ_RETURN) {
-                        interpCallStack.pop_back();
-                    } else {
-                        shouldReturn = true;
-                    }
-                } else if (jitExit == PPCJitX64::EXIT_CALL) {
-                    uint32_t target = ctx->pc;
-                    if (!IsValidCodeTarget(target)) {
-                        static uint32_t s_badJitCallLogs = 0;
-                        if (s_badJitCallLogs < 16) {
-                            ++s_badJitCallLogs;
-                            Log("[WARN] Branch indiretto non valido: target=" + HexStr(target) + " LR=" + HexStr(ctx->lr));
-                        }
-                        ctx->pc = ctx->lr;
-                    } else if (target != MAGIC_IRQ_RETURN) {
-                        uint8_t top = (target >> 24) & 0xF8;
-                        bool calledNative = false;
-                        if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
-                            uint32_t idx = (target & (MEM1_SIZE - 1)) >> 2;
-                            if (idx < (MEM1_SIZE / 4) && dispatchTable[idx]) {
-                                uint32_t retPc = ctx->lr;
-                                dispatchTable[idx](ctx);
-                                calledNative = true;
-                                if (rfiUnwind) return;
-                                if (ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) ctx->pc = retPc;
-                            }
-                        }
-                        if (!calledNative) {
-                            interpCallStack.push_back(ctx->lr);
-                        }
-                    }
-                } else if (jitExit == PPCJitX64::EXIT_BRANCH && ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
-                    uint8_t curTop = (ctx->pc >> 24) & 0xF8;
-                    if (IsValidCodeTarget(ctx->pc) && (curTop == 0x80 || curTop == 0x00 || curTop == 0xC0 || curTop == 0xE0)) {
-                        uint32_t curIdx = (ctx->pc & (MEM1_SIZE - 1)) >> 2;
-                        if (curIdx < (MEM1_SIZE / 4) && dispatchTable[curIdx]) {
-                            uint32_t retPc = ctx->lr;
-                            dispatchTable[curIdx](ctx);
-                            if (rfiUnwind) return;
-                            ctx->pc = retPc;
-                            if (jitDepth > 0) {
-                                --jitDepth;
-                            } else if (!interpCallStack.empty()) {
-                                unwindCallStack(ctx->pc);
-                            } else {
-                                shouldReturn = true;
-                            }
-                        }
-                    }
-                }
-
-                if (needIrq && disc.isOpen && !deliveringIrq && (ctx->msr & 0x8000u) && ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
-                    CheckPendingInterrupts(ctx);
-                    if (rfiUnwind || ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) return;
-                }
-                if (shouldReturn) return;
-                continue;
             }
             if (disc.isOpen && !deliveringIrq && (ctx->msr & 0x8000u) && ((++pollCounter & 0x3FFu) == 0u)) {
                 CheckPendingInterrupts(ctx);
@@ -2294,9 +2208,7 @@ public:
             if (!ok) break;
             if (rfiUnwind) return;
             if (returned) {
-                if (jitDepth > 0) {
-                    --jitDepth;
-                } else if (ctx->pc != MAGIC_IRQ_RETURN && !interpCallStack.empty()) {
+                if (ctx->pc != MAGIC_IRQ_RETURN && !interpCallStack.empty()) {
                     unwindCallStack(ctx->pc);
                 } else {
                     return;
@@ -2311,10 +2223,6 @@ public:
                         dispatchTable[curIdx](ctx);
                         if (rfiUnwind) return;
                         ctx->pc = retPc;
-                        if (jitDepth > 0) {
-                            --jitDepth;
-                            continue;
-                        }
                         if (!interpCallStack.empty()) {
                             unwindCallStack(ctx->pc);
                             continue;

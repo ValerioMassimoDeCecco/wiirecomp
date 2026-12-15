@@ -1,7 +1,7 @@
 """Launch the native Wii runtime, drive scripted keyboard/mouse input, capture window shots.
 
 Usage:
-  python tools/run_game.py --exe build/Release/WiiRuntimeStub.exe --disc "FIFA 15 ... .wbfs" \
+  python tools/run_game.py --exe build/Release/Game_Native.exe --disc "FIFA 15 ... .wbfs" \
       --duration 45 --shots 4,8,12,20,30,44 --keys 9:RETURN,14:RETURN --outdir run_out
 
 Keys are sent as tap (down 80ms, up) to the focused game window; mouse moves are absolute

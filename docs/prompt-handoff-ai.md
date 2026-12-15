@@ -1,5 +1,9 @@
 # Prompt di handoff per un'altra AI
 
+> **Documento storico.** Scritto quando il repository aveva ancora il percorso JIT/standalone:
+> i riferimenti a `ppc_jit_x64.hpp`, `wiipack.hpp` e `standalone_entry.cpp` non corrispondono
+> più al codice attuale, che fa solo ricompilazione statica.
+>
 > **Cosa è questo file:** il prompt da consegnare a un altro agente (Claude Code, Codex, Cursor,
 > Copilot Workspace, chat con allegati…) per eseguire le modifiche descritte in
 > [`docs/piano-chiarimenti-nativo-vs-emulato.md`](piano-chiarimenti-nativo-vs-emulato.md).
