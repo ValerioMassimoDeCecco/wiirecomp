@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <vector>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -15,6 +16,7 @@ struct GameConfig {
     bool     fullscreen   = false;
     bool     vsync        = true;
     float    aspectRatio  = -1.0f; // Modalita' presenter stile Dolphin: 0=Auto (aspect VI), -1=ForceWide (VI x 4:3, come Dolphin), -2=Stretch (finestra), >0 = aspect assoluto
+    std::string deinterlace = "weave"; // "weave" = frame interlacciato intero (default, come Dolphin), "bob" = raddoppia le righe del campo corrente
     uint32_t targetFps    = 60;          // 60, 120, 144, 240
 
     // Audio
@@ -58,6 +60,7 @@ struct GameConfig {
             else if (key == "fullscreen") fullscreen = (val == "1" || val == "true");
             else if (key == "vsync") vsync = (val == "1" || val == "true");
             else if (key == "aspectRatio") aspectRatio = std::stof(val);
+            else if (key == "deinterlace") deinterlace = val;
             else if (key == "targetFps") targetFps = std::stoul(val);
             else if (key == "masterVolume") masterVolume = std::stof(val);
             else if (key == "extension") extension = val;
@@ -78,6 +81,7 @@ struct GameConfig {
         file << "fullscreen=" << (fullscreen ? "1" : "0") << "\n";
         file << "vsync=" << (vsync ? "1" : "0") << "\n";
         file << "aspectRatio=" << aspectRatio << "\n";
+        file << "deinterlace=" << deinterlace << "\n";
         file << "targetFps=" << targetFps << "\n";
         file << "masterVolume=" << masterVolume << "\n";
         file << "extension=" << extension << "\n";
