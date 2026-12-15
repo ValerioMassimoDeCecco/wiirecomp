@@ -80,7 +80,11 @@ public:
     // Dump BMP del frame *presentato* (post conversione YUYV->RGBA, quindi cio' che
     // l'utente vede a meno del solo rescale D3D12): serve a confrontare il presenter
     // con uno screenshot di Dolphin senza salvarsi il solo XFB grezzo.
-    bool presentSharp = false;   // WII_PRESENT_FILTER=sharp: upscale al centro del texel
+    // Upscale al centro del texel: e' il default perche' con il filtro lineare ogni riga di
+    // glifo (1 pixel nel font 8x16) viene sfumata su 2-3 righe e la riga di base del testo
+    // risulta dimezzata, cioe' le scritte sembrano tagliate in basso.
+    // WII_PRESENT_FILTER=linear riporta al filtro bilineare (3D piu' morbido, testo sfumato).
+    bool presentSharp = true;
     void SetPresentSharp(bool enabled) { presentSharp = enabled; }
 
     bool dumpPresentedFrame = false;
