@@ -140,6 +140,39 @@ public:
     uint32_t viRefreshHz = 60;
     uint32_t viBeamLines = 525;
     bool viConfigured = false;
+    // Registri timing VI (Hollywood) per aspect/offset di presentazione stile Dolphin:
+    // vertical timing (EQU/ACV), horizontal timing 0/1 (HLW/HBS640/HBE640), vblank odd/even (PRB/PSB).
+    uint16_t viVertTiming = 0;
+    uint32_t viHT0 = 0, viHT1 = 0, viVBlankOdd = 0, viVBlankEven = 0;
+    bool ViTimingValid() const {
+        return (viHT0 & 0x3FFu) != 0 && (((viVertTiming >> 4) & 0x3FFu) != 0);
+    }
+    // Aspect del VI secondo la formula di Dolphin (VideoInterface::GetAspectRatio).
+    // Ritorna 0 se i registri timing non sono validi.
+    float GuestViAspect() const {
+        if (!ViTimingValid()) return 0.0f;
+        const uint32_t equ = viVertTiming & 0xFu;
+        const uint32_t acv = (viVertTiming >> 4) & 0x3FFu;
+        const uint32_t hlw = viHT0 & 0x3FFu;
+        const int32_t hbe640 = (int32_t)((viHT1 >> 7) & 0x3FFu);
+        const int32_t hbs640 = (int32_t)((viHT1 >> 17) & 0x3FFu);
+        const int32_t activeW = (int32_t)hlw + hbs640 - hbe640;
+        const uint32_t prbEven = viVBlankEven & 0x3FFu;
+        const uint32_t psbEven = (viVBlankEven >> 16) & 0x3FFu;
+        const uint32_t halfLinesEvenField = 3u * equ + prbEven + 2u * acv + psbEven;
+        if (activeW <= 0 || halfLinesEvenField == 0) return 0.0f;
+        float hRatio = (float)activeW / (2.0f * (float)hlw);
+        float vRatio = (2.0f * (float)acv) / (float)halfLinesEvenField;
+        if (viRefreshHz == 50u) { // PAL
+            hRatio *= 64.0f / 52.0f;
+            vRatio *= 625.0f / 576.0f;
+        } else { // NTSC
+            hRatio *= 63.555555f / 52.655555f;
+            vRatio *= 525.0f / 486.0f;
+        }
+        float ar = (hRatio / vRatio) * (4.0f / 3.0f);
+        return (ar >= 1.0f && ar <= 2.6f) ? ar : 0.0f;
+    }
     // Interlacciato solo se VI_DCR e' stato scritto e NIN (bit2) e' 0
     bool ViInterlaced() const { return viConfigured && (viDisplayControl & 0x0004u) == 0; }
     // Indirizzamento campi VI: TFBL/BFBL decodificati separatamente; in
@@ -198,7 +231,7 @@ public:
         if (((siComCsr & 0xC0000000u) == 0xC0000000u) || ((siComCsr & 0x18000000u) == 0x18000000u)) {
             sr |= 0x00000008u; // PI_SI (TCINT | RDSTINT masked)
         }
-        if (disc.isOpen && ((dspCsr & 0x0088u) || ((dspCsr & 0x0060u) == 0x0060u))) sr |= 0x00000040u; // PI_DSP (AIDINT/DSPINT/masked ARINT)
+        if (HwIrqEnabled() && ((dspCsr & 0x0088u) || ((dspCsr & 0x0060u) == 0x0060u))) sr |= 0x00000040u; // PI_DSP (AIDINT/DSPINT/masked ARINT)
         return sr;
     }
 
@@ -230,6 +263,11 @@ public:
     LPVOID bootFiber = nullptr;
     LPVOID idleFiber = nullptr;
     uint32_t activeGuestThread = 0;
+    // true quando un DOL e' stato caricato: gli IRQ hardware (VI retrace, decrementer,
+    // IPC) vanno consegnati anche senza disco, altrimenti VIDEO_WaitVSync non ritorna mai.
+    bool guestLoaded = false;
+    uint32_t spinLoopCounter = 0;
+    uint64_t lastSpinPumpTb = 0;
     uint32_t pendingFiberStartPc = 0;
     bool deliveringIrq = false;
     bool rfiUnwind = false;
@@ -246,6 +284,9 @@ public:
     void EnsureIdleFiber();
     inline bool ConsumeWokeFromIdle(PPCContext* ctx);
     inline bool ShouldUnwindRfi(PPCContext* ctx);
+
+    // I DOL puri non hanno un disco aperto, ma il timer/VI devono comunque generare IRQ.
+    bool HwIrqEnabled() const { return disc.isOpen || guestLoaded; }
 
     void ResetSi() {
         std::memset(siOutBuf, 0, sizeof(siOutBuf));
@@ -308,6 +349,8 @@ public:
         viDisplayControl = 0;
         viRefreshHz = 60;
         viBeamLines = 525;
+        viVertTiming = 0;
+        viHT0 = viHT1 = viVBlankOdd = viVBlankEven = 0;
         viConfigured = false;
         viTopFb = viBottomFb = 0;
         viNextFieldTop = true;
@@ -431,6 +474,8 @@ public:
         std::memset(mem1, 0, MEM1_SIZE);
         std::memset(mem2, 0, MEM2_SIZE);
         Reset();
+        guestLoaded = true;
+        lastSpinPumpTb = GetTimeBaseTicks();
 
         // Zero BSS prima di copiare le sezioni: nei DOL CodeWarrior bss spanna anche .sdata/.sdata2!
         if (dol.bssAddress && dol.bssSize) {
@@ -944,21 +989,14 @@ public:
         if (addr == 0xCC00206E) return 0x0001u; // VI_DTV_STATUS: component cable collegato
         // DSP Control/Status & Mailbox: modella handshake reale CPU->DSP (0xCC005000) e DSP->CPU (0xCC005004/6)
         if (addr == 0xCC005000 || addr == 0xCC005002) return 0x0000;
-        if (addr == 0xCC00500A) return disc.isOpen ? (dspCsr & ~0x0601u) : ((dspCsr & ~0x0601u) | 0x0020u);
+        if (addr == 0xCC00500A) return (uint32_t)(dspCsr & ~0x0601u);
         if (addr == 0xCC005004) {
-            if (disc.isOpen) return dspOutMails.empty() ? 0x0000u : ((dspOutMails.front() >> 16) & 0xFFFFu);
-            return dspMailReady ? 0x8071u : 0x0000u;
+            return dspOutMails.empty() ? 0x0000u : ((dspOutMails.front() >> 16) & 0xFFFFu);
         }
         if (addr == 0xCC005006) {
-            if (disc.isOpen) {
-                if (dspOutMails.empty()) return 0x0000u;
-                uint32_t ret = dspOutMails.front() & 0xFFFFu;
-                dspOutMails.pop_front();
-                return ret;
-            }
-            uint32_t ret = dspMailReady ? 0xFEEDu : 0x0000u;
-            dspMailReady = false;
-            dspDmaDone = false;
+            if (dspOutMails.empty()) return 0x0000u;
+            uint32_t ret = dspOutMails.front() & 0xFFFFu;
+            dspOutMails.pop_front();
             return ret;
         }
         if (disc.isOpen && addr == 0xCC00503Au) {
@@ -1658,6 +1696,19 @@ public:
     }
 
     WII_NOINLINE void HandleMMIO_Write(uint32_t addr, uint32_t val, uint8_t width = 4u) {
+        // Traccia i registri timing VI per aspect/offset di presentazione (vedi GuestViAspect).
+        switch (addr) {
+            case 0xCC002000u: viVertTiming = (uint16_t)(val & 0xFFFFu); break;
+            case 0xCC002004u: viHT0 = (width == 4u) ? val : ((viHT0 & 0x0000FFFFu) | ((val & 0xFFFFu) << 16)); break;
+            case 0xCC002006u: viHT0 = (width == 4u) ? val : ((viHT0 & 0xFFFF0000u) | (val & 0xFFFFu)); break;
+            case 0xCC002008u: viHT1 = (width == 4u) ? val : ((viHT1 & 0x0000FFFFu) | ((val & 0xFFFFu) << 16)); break;
+            case 0xCC00200Au: viHT1 = (width == 4u) ? val : ((viHT1 & 0xFFFF0000u) | (val & 0xFFFFu)); break;
+            case 0xCC00200Cu: viVBlankOdd = (width == 4u) ? val : ((viVBlankOdd & 0x0000FFFFu) | ((val & 0xFFFFu) << 16)); break;
+            case 0xCC00200Eu: viVBlankOdd = (width == 4u) ? val : ((viVBlankOdd & 0xFFFF0000u) | (val & 0xFFFFu)); break;
+            case 0xCC002010u: viVBlankEven = (width == 4u) ? val : ((viVBlankEven & 0x0000FFFFu) | ((val & 0xFFFFu) << 16)); break;
+            case 0xCC002012u: viVBlankEven = (width == 4u) ? val : ((viVBlankEven & 0xFFFF0000u) | (val & 0xFFFFu)); break;
+            default: break;
+        }
         if (addr == 0xCC00100A) {
             gx.peStatus = (uint16_t)((gx.peStatus & ~0x0003u) | (val & 0x0003u));
             if (val & 0x04u) gx.peStatus &= ~0x0004u;
@@ -1665,17 +1716,6 @@ public:
             return;
         }
         if (addr == 0xCC00500A) {
-            if (!disc.isOpen) {
-                dspCsr = (uint16_t)(val & ~0x0601u);
-                if (val & 0x0001u) {
-                    dspMailReady = false;
-                    dspDmaDone = false;
-                }
-                if ((val & 0x0800u) && !(val & 0x0004u) && !(val & 0x0001u)) {
-                    dspMailReady = true;
-                }
-                return;
-            }
             uint16_t curInt = (dspCsr & 0x00A8u) & ~(uint16_t)(val & 0x00A8u);
             bool reset = (val & 0x0001u) != 0;
             bool piInt = (val & 0x0002u) != 0;
@@ -1731,11 +1771,6 @@ public:
             return;
         }
         if (addr == 0xCC005004 || addr == 0xCC005000 || addr == 0xCC005002) {
-            if (!disc.isOpen) {
-                dspDmaDone = false;
-                dspMailReady = false;
-                return;
-            }
             if (addr == 0xCC005004) return;
             auto HandleMailWord = [&](uint32_t w) {
                 if (!dspTaskBooted) {
@@ -1766,7 +1801,7 @@ public:
             }
             return;
         }
-        if (disc.isOpen && addr == 0xCC005036u) {
+        if (HwIrqEnabled() && addr == 0xCC005036u) {
             mmioStore[0x5036u >> 1] = (uint16_t)val;
             if (val & 0x8000u) {
                 uint32_t dmaLen = (val & 0x7FFFu) << 5;
@@ -2106,6 +2141,10 @@ public:
             ctx->pc = MAGIC_IRQ_RETURN;
             return;
         }
+        // libogc tuxedo: SPRG2 = KThread* del thread corrente. Sincronizza il thread attivo
+        // a ogni dispatch: tra un dispatch e il successivo in rfi lo SPRG2 non cambia, quindi
+        // PPC_HandleRfi puo' rilevare il cambio thread confrontandolo col valore host.
+        if (uint32_t curThread = ctx->sprg[2]) activeGuestThread = curThread;
         bool isMem1Phys = (targetAddress >= 0x00000100u && targetAddress < 0x01800000u);
         bool isMem1Virt = (targetAddress >= 0x80000100u && targetAddress < 0x88000000u);
         bool isMem2Phys = (targetAddress >= 0x10000000u && targetAddress < 0x13400000u);
@@ -2171,7 +2210,7 @@ public:
                     " top=" + HexStr(interpCallStack.back()) + "): stack azzerato, esecuzione prosegue");
                 interpCallStack.clear();
             }
-            if (disc.isOpen && !deliveringIrq && (ctx->msr & 0x8000u) && ((++pollCounter & 0x3FFu) == 0u)) {
+            if (HwIrqEnabled() && !deliveringIrq && (ctx->msr & 0x8000u) && ((++pollCounter & 0x3FFu) == 0u)) {
                 CheckPendingInterrupts(ctx);
                 if (rfiUnwind || ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) return;
             }
@@ -2235,6 +2274,10 @@ public:
     }
 
     WII_NOINLINE void CheckPendingInterrupts(PPCContext* ctx);
+
+    // Ciclo infinito del guest (`b .`, tipico del thread idle): pompa gli IRQ e cede la
+    // CPU. Ritorna true quando il contesto e' cambiato e il chiamante deve fare `return`.
+    bool GuestSelfLoopYield(PPCContext* ctx, uint32_t pc);
 };
 
 inline uint32_t NativeWiiRuntime::Read32Slow(uint32_t addr) {
@@ -2397,7 +2440,7 @@ inline bool NativeWiiRuntime::ShouldUnwindRfi(PPCContext* ctx) {
 }
 
 inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
-    if (!disc.isOpen || deliveringIrq || !(ctx->msr & 0x8000u)) return;
+    if (!HwIrqEnabled() || deliveringIrq || !(ctx->msr & 0x8000u)) return;
 
     uint64_t nowTb = GetTimeBaseTicks();
     {
@@ -2582,9 +2625,22 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
     deliveringIrq = false;
 }
 
+inline bool NativeWiiRuntime::GuestSelfLoopYield(PPCContext* ctx, uint32_t pc) {
+    if (ctx->pc != pc) return true;
+    // Controllo temporizzato: nelle prime 1023 iterazioni non si tocca l'orologio.
+    if ((++spinLoopCounter & 0x3FFu) != 0u) return false;
+    uint64_t nowTb = GetTimeBaseTicks();
+    if (nowTb - lastSpinPumpTb < 20250ULL) return false; // ~1/3 di millisecondo
+    lastSpinPumpTb = nowTb;
+    CheckPendingInterrupts(ctx);
+    if (rfiUnwind || ctx->pc != pc || ctx->pc == MAGIC_IRQ_RETURN) return true;
+    Sleep(0);
+    return false;
+}
+
 WII_FORCEINLINE void PumpInterruptsIfNeeded(PPCContext* ctx) {
     if ((ctx->msr & 0x8000u) == 0) return;
-    if (!g_Memory.disc.isOpen || g_Memory.deliveringIrq) return;
+    if (!g_Memory.HwIrqEnabled() || g_Memory.deliveringIrq) return;
     if ((++g_Memory.pollCounter & 0x3FFu) == 0u) {
         g_Memory.CheckPendingInterrupts(ctx);
     }
@@ -2630,6 +2686,43 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
     uint32_t targetPc = ctx->srr0;
     ctx->msr = ctx->srr1;
     ctx->pc = targetPc;
+
+    // libogc tuxedo (3.x): sia gli switch da codice normale (__PPCContextJump) sia quelli
+    // in contesto IRQ (epilogo eccezione con __ppc_next_ctx) caricando il contesto del nuovo
+    // thread impostano SPRG2 = KThread* e SRR0 = pc salvato (campo +0 della struttura),
+    // terminando in rfi. Senza un vero switch di fiber Win32, il codice nativo ricompilato
+    // dello switchatore continua sui frame del thread sbagliato (corruzione). Discriminante
+    // anti-falsi-positivi (altre OS usano SPRG2 come scratch): SPRG2 in MEM1, allineato, e
+    // Read32(SPRG2) == SRR0.
+    {
+        uint32_t newThread = ctx->sprg[2];
+        if (newThread != 0 && newThread != g_Memory.activeGuestThread &&
+            (newThread & 3u) == 0 && (newThread - 0x80000000u) < MEM1_SIZE &&
+            targetPc != MAGIC_IRQ_RETURN && g_Memory.Read32(newThread) == targetPc) {
+            g_Memory.EnsureBootFiber();
+            uint32_t prevThread = g_Memory.activeGuestThread;
+            if (prevThread != 0 && prevThread != newThread && !g_Memory.fibers.count(prevThread)) {
+                g_Memory.fibers[prevThread] = { GetCurrentFiber(), 0, false, 0 };
+            }
+            g_Memory.activeGuestThread = newThread;
+            g_Memory.deliveringIrq = false;
+            auto it = g_Memory.fibers.find(newThread);
+            if (it == g_Memory.fibers.end() || it->second.handle == nullptr) {
+                g_Memory.pendingFiberStartPc = targetPc;
+                LPVOID nf = CreateFiber(2 * 1024 * 1024, GuestFiberTrampoline, nullptr);
+                if (nf) {
+                    g_Memory.fibers[newThread] = { nf, targetPc, false, 0 };
+                    it = g_Memory.fibers.find(newThread);
+                }
+            }
+            if (it != g_Memory.fibers.end() && it->second.handle && it->second.handle != GetCurrentFiber()) {
+                SwitchToFiber(it->second.handle);
+                // Ripresi: l'epilogo dell'altro thread ha ricaricato i nostri registri.
+                g_Memory.rfiUnwind = true;
+                return;
+            }
+        }
+    }
 
     uint32_t curOsThread = g_Memory.Read32(0x800000E4u);
     if (curOsThread != 0 && curOsThread != g_Memory.activeGuestThread) {

@@ -67,7 +67,7 @@ public:
     bool interlaced = false;
     uint32_t fieldParity = 0;
     void SetDisplayAspect(float a) {
-        if (a >= 1.0f && a <= 2.5f) displayAspect = a;
+        if (a >= 0.5f && a <= 3.5f) displayAspect = a;
     }
     void SetInterlaced(bool v) { interlaced = v; }
 
@@ -343,6 +343,36 @@ public:
         return true;
     }
 
+    // Resize del backbuffer (finestra trascinata): come Dolphin, il backbuffer segue il client.
+    bool Resize(uint32_t w, uint32_t h) {
+        if (!device || !swapChain || !rtvHeap || w == 0 || h == 0) return false;
+        if (w == width && h == height) return true;
+        // Attendi il completamento dei comandi in volo prima di ridimensionare.
+        if (fence && fenceEvent) {
+            const UINT64 cur = fenceValue;
+            commandQueue->Signal(fence, cur);
+            fenceValue++;
+            fence->SetEventOnCompletion(cur, fenceEvent);
+            WaitForSingleObject(fenceEvent, INFINITE);
+        }
+        for (auto* rt : renderTargets) {
+            if (rt) { rt->Release(); rt = nullptr; }
+        }
+        HRESULT hr = swapChain->ResizeBuffers(2, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        if (FAILED(hr)) return false;
+        width = w;
+        height = h;
+        UINT rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle(rtvHeap->GetCPUDescriptorHandleForHeapStart());
+        for (UINT n = 0; n < 2; n++) {
+            if (FAILED(swapChain->GetBuffer(n, IID_PPV_ARGS(&renderTargets[n])))) return false;
+            device->CreateRenderTargetView(renderTargets[n], nullptr, rtvHandle);
+            rtvHandle.ptr += rtvDescriptorSize;
+        }
+        frameIndex = swapChain->GetCurrentBackBufferIndex();
+        return true;
+    }
+
     // Renderizza il framebuffer nativo Wii (XFB) con VSync.
     void RenderFrame(const std::vector<UniversalVertex>& vertices, const uint8_t* xfb = nullptr,
                      uint32_t fbWidth = 640, uint32_t fbHeight = 480, uint64_t xfbSeq = 0,
@@ -474,7 +504,7 @@ public:
         rtvHandle.ptr += frameIndex * rtvDescriptorSize;
 
         commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
-        const float clearColor[] = { 0.05f, 0.05f, 0.05f, 1.0f };
+        const float clearColor[] = { 0.0f, 0.0f, 0.0f, 1.0f }; // barre nere pure, come Dolphin
         commandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
 
         if (xfbUploaded && srvHeap && pipelineState && rootSignature) {

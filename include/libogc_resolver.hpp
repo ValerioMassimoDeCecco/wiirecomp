@@ -612,7 +612,10 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
                         bool hasCmpwi = false;
                         for (size_t j = i; j < i + 18 && j < bIdx; ++j) {
                             if ((sc.w[j] & 0xFC1FFFFF) == 0x7C0000A6) hasMfmsr = true;
-                            if ((sc.w[j] & 0xFF80FFFF) == 0x2C090000 || (sc.w[j] & 0xFC1FFFFF) == 0x2C000000) hasCmpwi = true;
+                            // cmpwi rX, 0: ignore the rA field (bits 16-20) and keep opcode + SI.
+                            // The previous masks left some rA bits set, so variants such as
+                            // 0x2C090000 (cmpwi r9, 0) were never recognized.
+                            if ((sc.w[j] & 0xFFE0FFFF) == 0x2C000000) hasCmpwi = true;
                         }
                         if (hasMfmsr && hasCmpwi) {
                             MarkResolved("wpad_init", fnAddr);

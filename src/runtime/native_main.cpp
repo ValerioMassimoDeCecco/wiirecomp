@@ -38,6 +38,11 @@ extern int StartRecompiledGame();
 // Win32 Window Procedure
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED) {
+                g_Renderer.Resize((uint32_t)LOWORD(lParam), (uint32_t)HIWORD(lParam));
+            }
+            return 0;
         case WM_ERASEBKGND:
             return 1; // Impedisce a Windows di ridipingere lo sfondo in bianco
         case WM_PAINT: {
@@ -234,7 +239,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     UpdateWindow(hwnd);
 
     // 2. Inizializzazione Sottosistemi Hardware Windows
-    if (!g_Renderer.Initialize(hwnd, g_Config.windowWidth, g_Config.windowHeight)) {
+    // Backbuffer = client area effettiva (come Dolphin), non la dimensione esterna configurata.
+    RECT clientRect{};
+    GetClientRect(hwnd, &clientRect);
+    const uint32_t clientW = (clientRect.right > clientRect.left) ? (uint32_t)(clientRect.right - clientRect.left) : g_Config.windowWidth;
+    const uint32_t clientH = (clientRect.bottom > clientRect.top) ? (uint32_t)(clientRect.bottom - clientRect.top) : g_Config.windowHeight;
+    if (!g_Renderer.Initialize(hwnd, clientW, clientH)) {
         Log("[MAIN] Inizializzazione DirectX 12 non riuscita, prosecuzione in modalita headless.");
     } else {
         // Disegna subito il primo frame scuro per evitare qualsiasi flash bianco
@@ -500,7 +510,30 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         const uint64_t curFieldSeq = fieldMode ? g_Memory.viFieldSeq.load(std::memory_order_acquire) : 0;
         const bool fieldChanged = fieldMode && curFieldSeq != s_LastFieldSeq;
         if (g_Renderer.device && (xfbChanged || fieldChanged || (nowTick - s_LastPresentMs) >= 16ULL)) {
-            g_Renderer.SetDisplayAspect(g_Config.aspectRatio);
+            float dispAspect = g_Config.aspectRatio;
+            if (dispAspect == 0.0f || (dispAspect < 0.0f && dispAspect > -1.5f)) {
+                // Presenter stile Dolphin (CalculateDrawAspectRatio):
+                //  0 = Auto: aspect dai registri timing VI del guest
+                // -1 = ForceWide: aspect VI scalato a 16:9 (x 4:3)
+                const float va = g_Memory.GuestViAspect();
+                if (va > 0.0f) {
+                    dispAspect = (dispAspect < 0.0f) ? va * (4.0f / 3.0f) : va;
+                } else if (dispAspect < 0.0f) {
+                    dispAspect = 16.0f / 9.0f; // fallback ForceWide standard
+                } else {
+                    const uint32_t fw = g_Memory.xfbWidth, fh = g_Memory.xfbHeight;
+                    if (g_Memory.viRefreshHz == 50u) {
+                        dispAspect = (fw >= 800u) ? (16.0f / 9.0f) : (4.0f / 3.0f); // PAL 576 -> 4:3, PAL wide -> 16:9
+                    } else {
+                        const float r = fh ? ((float)fw / (float)fh) : (4.0f / 3.0f);
+                        dispAspect = (r < 1.6f) ? (4.0f / 3.0f) : ((r < 2.0f) ? (16.0f / 9.0f) : r);
+                    }
+                }
+            } else if (dispAspect <= -1.5f) {
+                // Stretch: riempi la finestra (aspect della finestra stessa)
+                dispAspect = (g_Renderer.height > 0) ? (float)g_Renderer.width / (float)g_Renderer.height : (16.0f / 9.0f);
+            }
+            g_Renderer.SetDisplayAspect(dispAspect);
             g_Renderer.SetInterlaced(g_Memory.ViInterlaced() && !fieldMode);
             s_LastFieldSeq = curFieldSeq;
             uint64_t ur0 = ProfUs();

@@ -76,6 +76,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
         bcrypt
         winmm
     )
+    if(MSVC AND WII_GAME_MAP)
+        target_link_options(Game_Native PRIVATE /MAP)
+    endif()
 endif()
 
 # 4. Interfaccia Grafica della Ricompilazione Statica (Studio)

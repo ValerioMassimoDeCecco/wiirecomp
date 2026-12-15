@@ -14,7 +14,7 @@ struct GameConfig {
     uint32_t windowHeight = 1080;
     bool     fullscreen   = false;
     bool     vsync        = true;
-    float    aspectRatio  = 16.0f / 9.0f; // 1.777f (16:9) o 2.333f (21:9 Ultrawide)
+    float    aspectRatio  = -1.0f; // Modalita' presenter stile Dolphin: 0=Auto (aspect VI), -1=ForceWide (VI x 4:3, come Dolphin), -2=Stretch (finestra), >0 = aspect assoluto
     uint32_t targetFps    = 60;          // 60, 120, 144, 240
 
     // Audio

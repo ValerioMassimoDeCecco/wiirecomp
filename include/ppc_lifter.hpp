@@ -905,10 +905,17 @@ private:
                     }
                 } else {
                     if (internalLabels.count(target)) {
-                        s = "goto loc_0x" + std::to_string(target) + ";"; // will replace with hex label
-                        std::stringstream lss;
-                        lss << "goto loc_0x" << std::hex << target << ";";
-                        s = lss.str();
+                        if (target == pc) {
+                            // `b .`: ciclo infinito del guest (thread idle). Va ceduto il turno
+                            // al runtime, altrimenti gli IRQ non vengono mai consegnati.
+                            std::stringstream ss;
+                            ss << "if (g_Memory.GuestSelfLoopYield(ctx, " << HexStr(pc) << ")) return; goto loc_0x" << std::hex << target << ";";
+                            s = ss.str();
+                        } else {
+                            std::stringstream lss;
+                            lss << "goto loc_0x" << std::hex << target << ";";
+                            s = lss.str();
+                        }
                     } else if (discoveredFunctions.count(target)) {
                         s = GetFunctionName(target) + "(ctx); return;";
                     } else {
@@ -944,7 +951,11 @@ private:
                     }
                 } else {
                     if (internalLabels.count(target)) {
-                        ss << "goto loc_0x" << std::hex << target << ";";
+                        if (unconditional && target == pc) {
+                            ss << "if (g_Memory.GuestSelfLoopYield(ctx, " << HexStr(pc) << ")) return; goto loc_0x" << std::hex << target << ";";
+                        } else {
+                            ss << "goto loc_0x" << std::hex << target << ";";
+                        }
                     } else if (discoveredFunctions.count(target)) {
                         ss << "{ " << GetFunctionName(target) << "(ctx); return; }";
                     } else {
