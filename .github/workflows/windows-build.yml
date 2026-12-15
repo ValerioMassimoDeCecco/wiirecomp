@@ -54,3 +54,31 @@ jobs:
             build-aot/Release/wiirecomp.exe
             build-native/Release/Game_Native.exe
           if-no-files-found: error
+
+  # Allega i tre eseguibili alla release del tag (la release viene creata prima,
+  # con le note; qui si caricano solo i binari costruiti da questo run).
+  release-assets:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, aot-build]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: WiiRecomp-*
+          merge-multiple: true
+      - name: Upload binaries to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          Get-ChildItem dist | Select-Object Name, Length
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title $env:TAG --generate-notes
+          }
+          gh release upload $env:TAG (Get-ChildItem dist\*.exe | ForEach-Object { $_.FullName }) --clobber
