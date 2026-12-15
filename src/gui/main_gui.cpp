@@ -166,7 +166,13 @@ else()
     set(WII_XINPUT xinput)
     set(WII_XAUDIO2 xaudio2)
 endif()
-add_executable(Game_Native WIN32 src/runtime/native_main.cpp recompiled_game.cpp)
+file(GLOB RECOMPILED_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game*.cpp")
+add_executable(Game_Native WIN32 src/runtime/native_main.cpp ${RECOMPILED_SOURCES})
+if(NOT MSVC)
+    target_compile_options(Game_Native PRIVATE -O2)
+endif()
+target_compile_definitions(Game_Native PRIVATE NOMINMAX)
+target_precompile_headers(Game_Native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/wii_runtime.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/ppc_bitops.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/mod_engine.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/rel_runtime.hpp)
 if(MSVC)
     target_compile_options(Game_Native PRIVATE /bigobj /MP)
 endif()
@@ -189,6 +195,33 @@ static std::wstring FindCMakeExe() {
         if (std::filesystem::exists(scoop)) return scoop.wstring();
     }
     return L"cmake.exe";
+}
+
+// Numero di core logici: guida il parallelismo di CMake (--parallel).
+static int LogicalCoreCount() {
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    return n;
+}
+
+// Numero di core fisici: guida lo split dei TU generati. Ogni TU extra duplica
+// l'ottimizzazione degli header runtime, quindi il numero di TU ottimale e'
+// circa i core fisici, non quelli logici (misurato: 4 TU = 125s, 8 TU = 200s).
+static int PhysicalCoreCount() {
+    DWORD len = 0;
+    if (!GetLogicalProcessorInformation(nullptr, &len) && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        return LogicalCoreCount();
+    }
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> buf(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+    if (!GetLogicalProcessorInformation(buf.data(), &len)) return LogicalCoreCount();
+    int cores = 0;
+    for (const auto& e : buf) {
+        if (e.Relationship == RelationProcessorCore) ++cores;
+    }
+    return cores > 0 ? cores : LogicalCoreCount();
 }
 
 // Abilita "2. Ricompila" solo quando il progetto e' pronto (repo o workspace
@@ -365,12 +398,13 @@ private:
 static bool RunRecompilerInline(const std::filesystem::path& dolPath, const std::filesystem::path& outPath) {
     std::string dolArg = dolPath.string();
     std::string outArg = outPath.string();
-    char* argv[] = { const_cast<char*>("wiirecomp"), dolArg.data(), outArg.data(), nullptr };
+    std::string splitArg = "--split=" + std::to_string(PhysicalCoreCount());
+    char* argv[] = { const_cast<char*>("wiirecomp"), dolArg.data(), outArg.data(), splitArg.data(), nullptr };
 
     GuiLogStreambuf capture;
     std::streambuf* oldOut = std::cout.rdbuf(&capture);
     std::streambuf* oldErr = std::cerr.rdbuf(&capture);
-    int rc = RunWiiRecompiler(3, argv);
+    int rc = RunWiiRecompiler(4, argv);
     std::cout.rdbuf(oldOut);
     std::cerr.rdbuf(oldErr);
     return rc == 0;
@@ -458,8 +492,8 @@ void CompilationTask(std::wstring dolPathStr) {
 
     // 5. Compilazione C++ con CMake / MSBuild in Release
     AppendConsoleLog(L"");
-    AppendConsoleLog(L"[STEP 3/3] Compilazione eseguibile nativo Game_Native.exe con CMake / DirectX 12...");
-    std::wstring cmdBuildGame = L"\"" + cmakeExe + L"\" --build build --config Release --target Game_Native";
+    AppendConsoleLog(L"[STEP 3/3] Compilazione eseguibile nativo Game_Native.exe con CMake / DirectX 12 (parallela su " + std::to_wstring(LogicalCoreCount()) + L" core)...");
+    std::wstring cmdBuildGame = L"\"" + cmakeExe + L"\" --build build --config Release --parallel " + std::to_wstring(LogicalCoreCount()) + L" --target Game_Native";
 
     if (!RunProcessCapture(cmdBuildGame, root)) {
         AppendConsoleLog(L"[FATALE] Compilazione C++ di Game_Native.exe fallita!");

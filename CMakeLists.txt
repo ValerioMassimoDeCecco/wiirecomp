@@ -40,9 +40,26 @@ target_link_libraries(WiiNativeRuntime INTERFACE bcrypt)
 # 3. Target del Gioco Finale Nativo (Windows Win32 / DirectX 12)
 # Quando 'recompiled_game.cpp' viene generato da wiirecomp, questo target produce Game_Native.exe
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
+    # Il ricompilatore puo' suddividere il codice generato in piu' TU
+    # (recompiled_game_1.cpp, ...) compilabili in parallelo su tutti i core.
+    file(GLOB RECOMPILED_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game*.cpp")
     add_executable(Game_Native WIN32
         src/runtime/native_main.cpp
-        recompiled_game.cpp
+        ${RECOMPILED_SOURCES}
+    )
+    if(NOT MSVC)
+        # -O2 sull'intero target: il codice generato compila molto piu' in fretta
+        # di -O3 a runtime equivalente (e i flag restano coerenti con la PCH).
+        target_compile_options(Game_Native PRIVATE -O2)
+    endif()
+    # PCH sugli header runtime pesanti: senza, ogni TU parte li riparsa e li
+    # riottimizza, annullando il guadagno dello split parallelo su tutti i core.
+    target_compile_definitions(Game_Native PRIVATE NOMINMAX)
+    target_precompile_headers(Game_Native PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/wii_runtime.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/ppc_bitops.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/mod_engine.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/rel_runtime.hpp
     )
 
     if(MSVC)

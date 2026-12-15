@@ -237,6 +237,12 @@ it builds there; launched on its own (e.g. from the download folder) it extracts
 a `WiiRecomp_Workspace` folder next to the executable, configures the build on first use, and
 works there — no separate source tree or `wiirecomp.exe` needed.
 
+Compilation uses every core: the generated C++ is split into one translation unit per physical
+core (balanced by function size), the runtime headers are precompiled (PCH), and the build runs
+with `cmake --build --parallel`. This is a pure build-time optimization — the resulting
+executable is unchanged. The CLI accepts the same knob as `--split N` (default `1` = single
+file) for scripting.
+
 ---
 
 ## 💻 Command-line usage (CLI)

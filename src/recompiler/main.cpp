@@ -1,8 +1,12 @@
-#include <iostream>
-#include <fstream>
-#include <string>
-#include <cstring>
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <sstream>
+#include <string>
 #include <vector>
 #include "dol_loader.hpp"
 #include "ppc_lifter.hpp"
@@ -39,18 +43,23 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     std::cout << "=========================================================\n";
 
     if (argc < 2) {
-        std::cout << "Uso: wiirecomp <file.dol|file.wbfs|file.iso> [output.cpp] [--symbols <map_file>]\n";
+        std::cout << "Uso: wiirecomp <file.dol|file.wbfs|file.iso> [output.cpp] [--symbols <map_file>] [--split N]\n";
         return 1;
     }
 
     std::string dolPath = argv[1];
     std::string outputPath = "recompiled_game.cpp";
     std::string symbolMapPath = "";
+    int splitCount = 1; // TU in cui suddividere i corpi generati (1 = file unico, legacy)
 
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--symbols" && i + 1 < argc) {
             symbolMapPath = argv[++i];
+        } else if (arg == "--split" && i + 1 < argc) {
+            splitCount = std::max(1, std::atoi(argv[++i]));
+        } else if (arg.rfind("--split=", 0) == 0) {
+            splitCount = std::max(1, std::atoi(arg.substr(8).c_str()));
         } else if (arg[0] != '-') {
             outputPath = arg;
         }
@@ -272,11 +281,60 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     std::cout << "[CFG] Scoperte " << std::to_string(lifter.discoveredFunctions.size()) << " funzioni uniche.\n";
 
     std::cout << "[LIFTER] Generazione codice C++ nativo su " << outputPath << "...\n";
-    std::ofstream out(outputPath);
-    if (!out.is_open()) {
-        std::cerr << "Impossibile creare il file di output: " << outputPath << "\n";
-        return 1;
+
+    // Genera i corpi di tutte le funzioni in memoria: servono per ripartirli in
+    // piu' TU compilabili in parallelo su tutti i core (--split N; default 1 = legacy).
+    std::vector<std::string> bodies;
+    bodies.reserve(lifter.discoveredFunctions.size());
+    for (uint32_t addr : lifter.discoveredFunctions) {
+        bodies.push_back(lifter.LiftFunction(addr));
     }
+    if (splitCount > 1 && bodies.size() < (size_t)splitCount) splitCount = (int)bodies.size();
+    if (splitCount < 1) splitCount = 1;
+
+    // Chunk bilanciati per dimensione dei corpi (chunk 0 = file principale).
+    // Con --split 1 si conserva l'ordine originale: output identico al legacy.
+    std::vector<std::vector<size_t>> chunks((size_t)splitCount);
+    if (splitCount == 1) {
+        for (size_t i = 0; i < bodies.size(); ++i) chunks[0].push_back(i);
+    } else {
+        std::vector<size_t> order(bodies.size());
+        std::iota(order.begin(), order.end(), (size_t)0);
+        std::sort(order.begin(), order.end(),
+                  [&](size_t a, size_t b) { return bodies[a].size() > bodies[b].size(); });
+        std::vector<size_t> chunkBytes((size_t)splitCount, 0);
+        for (size_t idx : order) {
+            size_t best = 0;
+            for (size_t c = 1; c < (size_t)splitCount; ++c)
+                if (chunkBytes[c] < chunkBytes[best]) best = c;
+            chunks[best].push_back(idx);
+            chunkBytes[best] += bodies[idx].size();
+        }
+        for (auto& ch : chunks) std::sort(ch.begin(), ch.end());
+    }
+
+    // Rimuove i file parte di generazioni precedenti (evita duplicati in link).
+    {
+        std::filesystem::path outFs(outputPath);
+        std::filesystem::path dir = outFs.parent_path();
+        if (dir.empty()) dir = ".";
+        std::string prefix = outFs.stem().string() + "_";
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec) break;
+            std::string name = entry.path().filename().string();
+            if (entry.path().extension() != ".cpp") continue;
+            if (name.size() <= prefix.size() + 4) continue;
+            if (name.compare(0, prefix.size(), prefix) != 0) continue;
+            std::string mid = name.substr(prefix.size(), name.size() - prefix.size() - 4);
+            if (!mid.empty() && std::all_of(mid.begin(), mid.end(),
+                                            [](unsigned char ch) { return std::isdigit(ch); })) {
+                std::filesystem::remove(entry.path(), ec);
+            }
+        }
+    }
+
+    std::ostringstream out;
 
     // Header del file generato
     out << "// Codice generato automaticamente da Wii Universal AOT Recompiler\n";
@@ -327,9 +385,9 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     }
     out << "\n";
 
-    // Generazione del corpo di ogni funzione
-    for (uint32_t addr : lifter.discoveredFunctions) {
-        out << lifter.LiftFunction(addr);
+    // Corpi delle funzioni del chunk principale (gli altri chunk vanno nei file parte)
+    for (size_t idx : chunks[0]) {
+        out << bodies[idx];
     }
 
     // Generazione della funzione di inizializzazione della Dispatch Table
@@ -928,6 +986,59 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     }
     out << "    return 0;\n";
     out << "}\n";
+
+    // Scrittura del file principale (preambolo + dispatch/init + corpi del chunk 0)
+    {
+        std::ofstream mainFile(outputPath);
+        if (!mainFile.is_open()) {
+            std::cerr << "Impossibile creare il file di output: " << outputPath << "\n";
+            return 1;
+        }
+        mainFile << out.str();
+    }
+
+    // File parte: stesso preambolo alleggerito + tutti i prototipi + corpi del chunk.
+    if (splitCount > 1) {
+        static const char* kPartPreamble =
+            "// Codice generato automaticamente da Wii Universal AOT Recompiler (file parte)\n"
+            "#ifndef NOMINMAX\n"
+            "#define NOMINMAX\n"
+            "#endif\n"
+            "#include <windows.h>\n"
+            "#include <iostream>\n"
+            "#include <string>\n"
+            "#include <cstdlib>\n"
+            "#include <thread>\n"
+            "#include <chrono>\n"
+            "#include <algorithm>\n"
+            "#include \"wii_runtime.hpp\"\n"
+            "#include \"ppc_bitops.hpp\"\n"
+            "#include \"mod_engine.hpp\"\n"
+            "#include \"rel_runtime.hpp\"\n"
+            "using namespace WiiPort;\n\n"
+            "namespace WiiPort { extern PPCContext g_GameContext; }\n\n";
+        std::filesystem::path outFs(outputPath);
+        for (size_t c = 1; c < chunks.size(); ++c) {
+            std::ostringstream part;
+            part << kPartPreamble;
+            part << "// Prototipi delle funzioni ricompilate\n";
+            for (uint32_t addr : lifter.discoveredFunctions) {
+                part << "void " << lifter.GetFunctionName(addr) << "(PPCContext* ctx);\n";
+            }
+            part << "\n";
+            for (size_t idx : chunks[c]) part << bodies[idx];
+            std::filesystem::path partPath =
+                outFs.parent_path() / (outFs.stem().string() + "_" + std::to_string(c) + ".cpp");
+            std::ofstream pf(partPath);
+            if (!pf.is_open()) {
+                std::cerr << "Impossibile creare il file parte: " << partPath.string() << "\n";
+                return 1;
+            }
+            pf << part.str();
+        }
+        std::cout << "[LIFTER] Output suddiviso in " << splitCount
+                  << " TU per la compilazione parallela su tutti i core.\n";
+    }
 
     std::cout << "[COMPLETATO] Generazione completata con successo in " << outputPath << "!\n";
     return 0;
