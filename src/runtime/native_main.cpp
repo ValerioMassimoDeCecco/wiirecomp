@@ -210,6 +210,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         if (scale > 1) Log("[GX] Internal supersampling x" + std::to_string(scale));
     }
 
+    // 0c. Presentazione dell'interlacciato (XFB a campo singolo: TFBL == BFBL).
+    //     default = weave (frame intero, come Dolphin); WII_DEINTERLACE=bob (o deinterlace=bob
+    //     in config.ini) raddoppia le righe del campo corrente per chi preferisce togliere il
+    //     combing. In nessun caso vengono spente righe: il testo resta a piena risoluzione.
+    {
+        std::string mode = g_Config.deinterlace;
+        if (const char* env = std::getenv("WII_DEINTERLACE")) mode = env;
+        bool ok = true;
+        const WiiPort::XfbDeinterlace dm = WiiPort::ParseXfbDeinterlace(mode, &ok);
+        if (!ok) Log("[VI] WII_DEINTERLACE/deinterlace non riconosciuto (\"" + mode + "\"): uso weave");
+        g_Renderer.SetDeinterlace(dm);
+        Log(std::string("[VI] Presentazione interlacciato: ") + (dm == WiiPort::XfbDeinterlace::Bob ? "bob (righe del campo raddoppiate)" : "weave (frame intero)"));
+    }
+    // 0d. Dump opzionale del frame presentato (post YUYV->RGBA), per confronti 1:1 con Dolphin.
+    if (const char* dumpPath = std::getenv("WII_PRESENT_DUMP")) {
+        if (dumpPath[0] != '\0') {
+            g_Renderer.SetPresentedFrameDump(true, dumpPath);
+            Log(std::string("[VI] Dump del frame presentato su ") + dumpPath);
+        }
+    }
+
     // 1. Creazione Finestra Win32 Nativa
     const wchar_t CLASS_NAME[] = L"WiiNativeGameWindow";
 

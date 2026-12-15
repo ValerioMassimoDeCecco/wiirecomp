@@ -328,8 +328,18 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   FPSCR exception flags are not modeled.
 * **VI:** the TV format (VI_DCR) selects refresh rate (PAL 50 Hz / NTSC 60 Hz), beam lines and
   XFB height (576/480); TFBL/BFBL are decoded separately and, when interlaced with distinct field
-  buffers, fields are presented at half-frame (only the current field's rows); the D3D12
-  presenter applies letterboxing to the configured aspect ratio (04.031 `done`).
+  buffers, fields are presented at half-frame (only the current field's rows). A single-buffer
+  interlaced XFB (`TFBL == BFBL`, the normal case) is presented **woven**: the whole frame, no
+  row is ever blanked — the previous "one row on, one row off" scan halved vertical resolution
+  at 30 Hz and made 1-pixel glyph strokes look broken; `WII_DEINTERLACE=bob` (or
+  `deinterlace=bob` in `config.ini`) switches to line doubling of the current field. The D3D12
+  presenter applies letterboxing to the configured aspect ratio, and `WII_PRESENT_DUMP=<file.bmp>`
+  saves the presented frame (post YUYV→RGBA) for 1:1 comparisons with Dolphin (04.031 `done`).
+* **Texture filtering:** GX `TexMode0` is decoded for wrap modes only; magnification and
+  minification filters are not applied, so sampling is point-sampled at texel centres. A
+  `GX_LINEAR` texture (most HUD atlases and antialiased glyphs) loses the hardware bilinear
+  blend, and `min_filter` mip modes / LOD bias select no mip level. Text and small glyphs drawn
+  through GX therefore differ from Dolphin when scaled (02.013, 02.015).
 * **Networking and SD with limits:** SO sockets, KD boot and NCD configuration
   (`/dev/net/ncd/manage`, persisted in `nand/shared2/sys/net/02/config.dat`) are routed to host
   Winsock and `/dev/sdio` uses a local `sd.img` image; for mail and WiiConnect24 downloads, the
