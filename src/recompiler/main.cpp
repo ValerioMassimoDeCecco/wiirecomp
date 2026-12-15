@@ -57,9 +57,11 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         if (arg == "--symbols" && i + 1 < argc) {
             symbolMapPath = argv[++i];
         } else if (arg == "--split" && i + 1 < argc) {
-            splitCount = std::max(1, std::atoi(argv[++i]));
+            splitCount = std::atoi(argv[++i]);
+            if (splitCount < 1) splitCount = 1;
         } else if (arg.rfind("--split=", 0) == 0) {
-            splitCount = std::max(1, std::atoi(arg.substr(8).c_str()));
+            splitCount = std::atoi(arg.substr(8).c_str());
+            if (splitCount < 1) splitCount = 1;
         } else if (arg[0] != '-') {
             outputPath = arg;
         }
