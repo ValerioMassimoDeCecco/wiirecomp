@@ -350,11 +350,13 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   --align 3 --json report.json` compares two frames (see `--selftest` and the tool's docstring).
   A dump is a comparison aid, not evidence of parity: see
   [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
-* **Presenter upscaling:** the XFB (640×480 or 640×576) is scaled to the window with a bilinear
-  filter, so upscaling a console-native frame smears 1-pixel detail — most visibly the 8×16 font
-  the libogc console writes straight into the framebuffer. `WII_PRESENT_FILTER=sharp` samples at
-  texel centres instead (crisp pixels, blockier 3D) and is the setting to try when text is hard to
-  read. The default `aspectRatio` in `config.ini` is now `0` (Auto, the aspect from the VI timing
+* **Presenter upscaling:** the XFB (640×480 or 640×576) is scaled to the window sampling at texel
+  centres (`WII_PRESENT_FILTER=sharp`, the default): every framebuffer row keeps full brightness,
+  which is what the 8×16 font the libogc console writes straight into the framebuffer needs — a
+  bilinear upscale smears each 1-pixel glyph row over 2–3 rows, and the baseline row (the last
+  inked row of every glyph) ends up at half brightness, so the text looked cut off at the bottom.
+  Pixels are crisp and 3D edges are blockier; `WII_PRESENT_FILTER=linear` restores the old bilinear
+  filter. The default `aspectRatio` in `config.ini` is now `0` (Auto, the aspect from the VI timing
   registers, no distortion, like Dolphin's default); `-1` (ForceWide) stretches a 4:3 frame to
   fill a 16:9 window, which widens every glyph by ~33%.
 * **Texture filtering:** GX `TexMode0` is decoded for the wrap modes and for the

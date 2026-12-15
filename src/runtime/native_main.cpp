@@ -245,15 +245,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         Log(std::string("[GX] Filtro texture: ") + (hw ? "hardware (GX_LINEAR bilineare)" : "point sampling"));
     }
 
-    // 0c-bis. Filtro di ingrandimento del presenter. Con "linear" (default) i 640x480
-    //        della console vengono sfumati fino a ~3x; con "sharp" si campiona al centro
-    //        del texel, quindi il testo 8x16 della console libogc resta leggibile.
+    // 0c-bis. Filtro di ingrandimento del presenter. Default "sharp": si campiona al centro
+    //        del texel, quindi ogni riga del font 8x16 della console resta a piena luminosita'
+    //        (con "linear" la riga di base dei glifi viene sfumata via e il testo sembra
+    //        tagliato in basso). WII_PRESENT_FILTER=linear riporta al bilineare.
     {
-        std::string mode = "linear";
+        std::string mode = "sharp";
         if (const char* env = std::getenv("WII_PRESENT_FILTER")) mode = env;
-        const bool sharp = (mode == "sharp" || mode == "nearest" || mode == "point");
-        g_Renderer.SetPresentSharp(sharp);
-        Log(std::string("[VI] Ingrandimento presenter: ") + (sharp ? "sharp (centro texel)" : "linear"));
+        const bool linear = (mode == "linear" || mode == "bilinear" || mode == "smooth" || mode == "off");
+        g_Renderer.SetPresentSharp(!linear);
+        Log(std::string("[VI] Ingrandimento presenter: ") +
+            (linear ? "linear (morbido, sfuma il testo)" : "sharp (centro texel, testo nitido)"));
     }
 
     // 0d. Dump opzionale del frame presentato (post YUYV->RGBA), per confronti con Dolphin.
