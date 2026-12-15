@@ -2,7 +2,7 @@
 
 Stato dei titoli verificati. Una riga per gioco, nessuna stima: se un titolo non è elencato,
 non è stato provato. La composizione del runtime è in
-[README → Che cosa viene eseguito davvero](../README.md#-che-cosa-viene-eseguito-davvero);
+[README → What actually runs](../README.md#-what-actually-runs);
 il modello di esecuzione in [EXECUTION_MODEL.md](EXECUTION_MODEL.md).
 
 | Gioco | Regione/versione | Stato | Motore usato | Ultima verifica | Note |

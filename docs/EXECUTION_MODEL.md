@@ -2,7 +2,7 @@
 
 Come il runtime esegue il codice del gioco, dove finisce il codice ricompilato e dove inizia la
 reimplementazione della piattaforma. La composizione per sottosistema è riassunta in
-[README → Che cosa viene eseguito davvero](../README.md#-che-cosa-viene-eseguito-davvero);
+[README → What actually runs](../README.md#-what-actually-runs);
 lo stato delle voci è in [TRACKING.md](../TRACKING.md). Questo documento non duplica né l'una
 né l'altro: descrive solo il flusso.
 

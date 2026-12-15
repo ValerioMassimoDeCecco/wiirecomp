@@ -494,7 +494,7 @@ Modifiche proposte:
    > **Natura del documento:** specifica di progetto (*design spec*). Descrive l'architettura
    > prevista e i dettagli hardware che il runtime deve riprodurre; **non** è una descrizione
    > dello stato di implementazione. Lo stato reale è in [TRACKING.md](../TRACKING.md); la
-   > composizione effettiva in [README → Che cosa viene eseguito davvero](../README.md#-che-cosa-viene-eseguito-davvero).
+   > composizione effettiva in [README → What actually runs](../README.md#-what-actually-runs).
    ```
 2. §5: sostituire il blocco `DispatchIndirectBranch` con la versione reale (dispatch table → JIT)
    oppure marcarlo esplicitamente `Esempio didattico semplificato`.

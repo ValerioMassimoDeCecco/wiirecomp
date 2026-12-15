@@ -4,7 +4,7 @@
 > prevista e i dettagli hardware che il runtime deve riprodurre; **non** è una descrizione
 > dello stato di implementazione. Lo stato reale è in [TRACKING.md](../TRACKING.md); la
 > composizione effettiva in
-> [README → Che cosa viene eseguito davvero](../README.md#-che-cosa-viene-eseguito-davvero).
+> [README → What actually runs](../README.md#-what-actually-runs).
 
 Questa specifica mappa in modo esaustivo tutti i componenti hardware, formati binari, registri MMIO, protocolli di sistema e istruzioni della console Nintendo Wii necessari per realizzare un **ricompilatore statico universale (AOT)** e un **runtime nativo Windows a basso livello**.
 
