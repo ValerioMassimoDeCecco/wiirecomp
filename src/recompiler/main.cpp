@@ -33,7 +33,7 @@ static bool FindR13Load(const WiiPort::DolExecutable& dol, uint32_t funcAddr, ui
     return false;
 }
 
-int main(int argc, char* argv[]) {
+int RunWiiRecompiler(int argc, char* argv[]) {
     std::cout << "=========================================================\n";
     std::cout << "    Wii Universal AOT Recompiler (PPC750CL -> C++)\n";
     std::cout << "=========================================================\n";

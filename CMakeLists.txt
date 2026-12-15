@@ -25,6 +25,7 @@ endif()
 # 1. Tool CLI di Ricompilazione Statica AOT (eseguibile da sviluppatore)
 add_executable(wiirecomp
     src/recompiler/main.cpp
+    src/recompiler/cli_main.cpp
 )
 target_link_libraries(wiirecomp PRIVATE bcrypt)
 if(MSVC)
@@ -61,14 +62,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
 endif()
 
 # 4. Interfaccia Grafica della Ricompilazione Statica (Studio)
+# Include lo stesso motore del CLI: un solo eseguibile fa da GUI e da ricompilatore.
 add_executable(WiiRecomp_Studio WIN32
     src/gui/main_gui.cpp
+    src/recompiler/main.cpp
 )
 if(MSVC)
-    target_compile_options(WiiRecomp_Studio PRIVATE /MP)
+    target_compile_options(WiiRecomp_Studio PRIVATE /MP /bigobj)
     set_property(TARGET WiiRecomp_Studio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 target_link_libraries(WiiRecomp_Studio PRIVATE
+    bcrypt
     comctl32
     comdlg32
     dwmapi

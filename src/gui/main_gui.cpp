@@ -12,6 +12,7 @@
 #include <sstream>
 #include <filesystem>
 #include <iostream>
+#include "recompiler_api.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -204,6 +205,56 @@ static bool IsSupportedWiiInput(const std::filesystem::path& p) {
     return ext == L".dol" || ext == L".wbfs" || ext == L".iso";
 }
 
+// Esegue il ricompilatore statico dentro la GUI (nessun wiirecomp.exe esterno da avviare)
+// e riversa l'output nella console dell'interfaccia riga per riga.
+class GuiLogStreambuf : public std::streambuf {
+public:
+    GuiLogStreambuf() = default;
+protected:
+    int_type overflow(int_type ch) override {
+        if (ch != traits_type::eof()) {
+            char c = traits_type::to_char_type(ch);
+            if (c == '\n') {
+                FlushLine();
+            } else if (c != '\r') {
+                line_.push_back(c);
+            }
+        }
+        return ch;
+    }
+    int sync() override {
+        if (!line_.empty()) FlushLine();
+        return 0;
+    }
+private:
+    void FlushLine() {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, line_.c_str(), -1, nullptr, 0);
+        if (wlen > 1) {
+            std::wstring wline(wlen - 1, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, line_.c_str(), -1, wline.data(), wlen);
+            AppendConsoleLog(wline);
+        } else {
+            AppendConsoleLog(L"");
+        }
+        line_.clear();
+    }
+    std::string line_;
+};
+
+static bool RunRecompilerInline(const std::filesystem::path& dolPath, const std::filesystem::path& outPath) {
+    std::string dolArg = dolPath.string();
+    std::string outArg = outPath.string();
+    char* argv[] = { const_cast<char*>("wiirecomp"), dolArg.data(), outArg.data(), nullptr };
+
+    GuiLogStreambuf capture;
+    std::streambuf* oldOut = std::cout.rdbuf(&capture);
+    std::streambuf* oldErr = std::cerr.rdbuf(&capture);
+    int rc = RunWiiRecompiler(3, argv);
+    std::cout.rdbuf(oldOut);
+    std::cerr.rdbuf(oldErr);
+    return rc == 0;
+}
+
 // Procedura di compilazione asincrona
 void CompilationTask(std::wstring dolPathStr) {
     std::filesystem::path dolPath(dolPathStr);
@@ -215,32 +266,12 @@ void CompilationTask(std::wstring dolPathStr) {
     AppendConsoleLog(L"[INFO] File selezionato: " + dolPath.filename().wstring());
     AppendConsoleLog(L"[INFO] Directory radice progetto: " + root.wstring());
 
-    // 1. Aggiornamento di wiirecomp.exe. Si ricompila SEMPRE (build incrementale, istantanea se gia' aggiornato):
-    //    usare un wiirecomp.exe vecchio rigenererebbe recompiled_game.cpp con la logica degli hook obsoleta.
-    AppendConsoleLog(L"[STEP 0] Aggiornamento di wiirecomp.exe (build incrementale)...");
-    std::filesystem::path wiirecompExe = root / "build" / "Release" / "wiirecomp.exe";
-    std::wstring cmdBuildTool = L"cmake --build build --config Release --target wiirecomp";
-    bool toolBuilt = RunProcessCapture(cmdBuildTool, root);
-    if (!std::filesystem::exists(wiirecompExe)) {
-        wiirecompExe = root / "wiirecomp.exe";
-    }
-    if (!toolBuilt) {
-        if (std::filesystem::exists(wiirecompExe)) {
-            AppendConsoleLog(L"[ATTENZIONE] Aggiornamento di wiirecomp.exe fallito: uso la versione gia' presente (potrebbe essere obsoleta).");
-        } else {
-            AppendConsoleLog(L"[FATALE] Impossibile compilare wiirecomp.exe!");
-            PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
-            return;
-        }
-    }
-
-    // 2. Esecuzione ricompilatore statico (PPC -> C++)
+    // 1. Traduzione statica in-process: il motore del recompiler è linkato in questo exe.
     AppendConsoleLog(L"");
     AppendConsoleLog(L"[STEP 1/3] Traduzione statica AOT del bytecode PowerPC -> C++...");
     std::filesystem::path recompiledCpp = root / "recompiled_game.cpp";
-    std::wstring cmdRecomp = L"\"" + wiirecompExe.wstring() + L"\" \"" + dolPath.wstring() + L"\" \"" + recompiledCpp.wstring() + L"\"";
 
-    if (!RunProcessCapture(cmdRecomp, root)) {
+    if (!RunRecompilerInline(dolPath, recompiledCpp)) {
         AppendConsoleLog(L"[FATALE] Ricompilazione PowerPC fallita!");
         PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
         return;

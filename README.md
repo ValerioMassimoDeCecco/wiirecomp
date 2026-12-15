@@ -231,7 +231,8 @@ in this one.
 4. When done, click **"3. Avvia Gioco (.exe)"** (Launch game).
 
 There is no compiler-free mode: the GUI requires the source tree with CMake and an installed C++
-toolchain.
+toolchain. The static recompiler is linked into `WiiRecomp_Studio.exe`, so the GUI does not need
+a separate `wiirecomp.exe` to translate the game.
 
 ---
 
