@@ -445,6 +445,9 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
     }
 
     // 11. Fallback euristico universale per video_init via registro VI_DISP_CONFIG (0xCC002002)
+    //     Variante cube.dol (libogc inlined in main): lis 0xCC00 + ori 0x2000 (base VI),
+    //     poi lhz/lwz dal registro base. Back-scan si ferma anche dopo una blr (funzione
+    //     senza prologo stwu, tipica del codice inlined a inizio funzione).
     if (!res.Has("video_init")) {
         for (const auto& sc : secs) {
             if (sc.w.size() < 10) continue;
@@ -454,11 +457,30 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
                     uint32_t rd = (w1 >> 21) & 0x1F;
                     for (size_t j = 1; j <= 3 && i + j < sc.w.size(); ++j) {
                         uint32_t w2 = sc.w[i + j];
-                        if (((w2 & 0xFC00FFFF) == 0x60002002 || (w2 & 0xFC00FFFF) == 0x38002002) &&
+                        uint32_t imm = w2 & 0xFFFF;
+                        bool is2002 = ((w2 & 0xFC00FFFF) == 0x60002002 || (w2 & 0xFC00FFFF) == 0x38002002) &&
+                                      ((w2 >> 21) & 0x1F) == rd;
+                        bool is2000withLoad = false;
+                        if (((w2 & 0xFC00FFFF) == 0x60002000 || (w2 & 0xFC00FFFF) == 0x38002000) &&
                             ((w2 >> 21) & 0x1F) == rd) {
+                            for (size_t k = i + j + 1; k <= i + j + 6 && k < sc.w.size(); ++k) {
+                                uint32_t wk = sc.w[k];
+                                uint32_t op = wk >> 26;
+                                if ((op == 32 || op == 40) && ((wk >> 16) & 0x1F) == rd && (wk & 0xFFFF) == 0) {
+                                    is2000withLoad = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (imm == 0x2002 ? is2002 : is2000withLoad) {
                             size_t cur = i;
-                            while (cur > 0 && (sc.w[cur] & 0xFFFF0000) != 0x94210000) --cur;
-                            if ((sc.w[cur] & 0xFFFF0000) == 0x94210000) {
+                            bool atStart = false;
+                            while (cur > 0) {
+                                if ((sc.w[cur] & 0xFFFF0000) == 0x94210000) { atStart = true; break; }
+                                if (sc.w[cur] == 0x4E800020) { ++cur; atStart = true; break; }
+                                --cur;
+                            }
+                            if (atStart) {
                                 MarkResolved("video_init", sc.base + (uint32_t)(cur * 4));
                                 break;
                             }
