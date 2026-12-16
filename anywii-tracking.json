@@ -414,9 +414,13 @@
         "tests/test_system_ios.cpp (ComputeLetterbox fit cases, ViInterlaced from VI_DCR NIN bit)",
         "include/wii_runtime.hpp (TFBL/BFBL separate decode viTopFb/viBottomFb, FieldSeparated/GetFieldHost, half-frame field advancement in CheckPendingInterrupts)",
         "include/native_renderer_d3d12.hpp (RenderFrame fieldMode: per-field line extraction via ViFieldSourceLine, half-height copy/UV, letterbox viewport)",
-        "tests/test_system_ios.cpp (TFBL/BFBL decode, field toggle at half-frame via CheckPendingInterrupts, field line mapping)"
+        "tests/test_system_ios.cpp (TFBL/BFBL decode, field toggle at half-frame via CheckPendingInterrupts, field line mapping)",
+        "include/wii_runtime.hpp (VI vertical beam 0xCC00202C from viBeamEpochTb/timebase, frame period 60750000/viRefreshHz)",
+        "include/native_renderer_d3d12.hpp (xfbSnapshot memcpy before ConvertXfbToRgba)",
+        "src/runtime/native_main.cpp (presenter lockstep: upload+Present(1) per new TFBL seq or resize)",
+        "docs/evidence/cube-dol-run.log ([HOOKS] 4/41, [PROF2] step=0.0ms disp=0/0, [HEARTBEAT] loop nativo)"
       ],
-      "notes": "VI_DCR format selection is honored: PAL (FMT=1) switches retrace to 50 Hz, beam to 625 lines and XFB height to 576; NTSC/MPAL stay at 60 Hz/480. TFBL/BFBL framebuffer addresses are decoded separately; in interlaced mode with separated field buffers the runtime advances fields at half-frame rate (top/bottom alternating, frame retrace IRQ only on the top field, viFieldSeq published) and the D3D12 presenter uploads/displays only the current field lines from its buffer (bob from separate buffers). Single-buffer interlaced video is woven (full frame), and the presenter letterboxes by display aspect. Field buffers are assumed to use the full-frame layout (field lines at even/odd positions in each buffer), matching VI fetch behavior."
+      "notes": "VI_DCR format selection is honored: PAL (FMT=1) switches retrace to 50 Hz, beam to 625 lines and XFB height to 576; NTSC/MPAL stay at 60 Hz/480. TFBL/BFBL framebuffer addresses are decoded separately; in interlaced mode with separated field buffers the runtime advances fields at half-frame rate (top/bottom alternating, frame retrace IRQ only on the top field, viFieldSeq published) and the D3D12 presenter uploads/displays only the current field lines from its buffer (bob from separate buffers). Single-buffer interlaced video is woven (full frame), and the presenter letterboxes by display aspect. Field buffers are assumed to use the full-frame layout (field lines at even/odd positions in each buffer), matching VI fetch behavior. The VI vertical beam position (0xCC00202C) is derived from the real timebase (frame period 60750000/viRefreshHz), so a guest vsync poll waits for the next retrace instead of advancing on every read: guest and presenter stay locked to the same vsync and the XFB is quiescent while the presenter copies it. The D3D12 presenter snapshots the XFB (one memcpy) before the YUYV->RGBA conversion and uploads/presents one frame per new guest frame (Present(1)) instead of re-presenting the same buffer periodically."
     },
     {
       "id": "04.032",
@@ -727,9 +731,12 @@
       "evidence": [
         "include/libogc_resolver.hpp (ResolveLibogcSymbols)",
         "include/libogc_signatures.hpp (signature table)",
-        "docs/evidence/fifa15-run.log ([HOOKS] Funzioni libogc agganciate: 0/41)"
+        "include/libogc_cluster.hpp (inlinedImports: varianti libogc inline senza simbolo separato)",
+        "tests/test_libogc_resolver.cpp (TestInlinedVideoVariants: video_setnextfb/video_waitvsync inlined su DOL sintetico)",
+        "docs/evidence/fifa15-run.log ([HOOKS] Funzioni libogc agganciate: 0/41)",
+        "docs/evidence/cube-dol-run.log ([HOOKS] 4/41; [LIBOGC] inlined video_setnextfb/video_waitvsync)"
       ],
-      "notes": "Resolver is wired but FIFA 15 (RVL SDK) matched 0/41 signatures. Regenerate signatures or add RVL-SDK signatures."
+      "notes": "Resolver is wired but FIFA 15 (RVL SDK) matched 0/41 signatures. Regenerate signatures or add RVL-SDK signatures. On the bare-metal libogc target cube.dol the resolver matches 4/41 (crt0, video_init and the inlined variants of video_setnextfb/video_waitvsync); the other 29 keys do not exist in that binary."
     },
     {
       "id": "X005",

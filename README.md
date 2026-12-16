@@ -327,7 +327,9 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   software (`gx_fifo.hpp`). It is the main bottleneck.
 * **libogc hooks not matched on the reference title:** `[HOOKS] Funzioni libogc riconosciute:
   0/41` in the FIFA 15 log (RVL SDK). The resolver works, but the reference signatures come from
-  a different toolchain (X004, `wip`).
+  a different toolchain (X004, `wip`). On the bare-metal libogc test target `cube.dol` the resolver
+  matches 4/41, including the inlined variants of `video_setnextfb`/`video_waitvsync`
+  (`tests/test_libogc_resolver.cpp`); the remaining 29 keys do not exist in that binary.
 * **AX audio not verified on a title:** AX/IIR filters, surround, ARAM DMA and 48 kHz host
   output are implemented and tested on synthetic PB streams (03.021–03.024 `done`), but the
   FIFA 15 log shows no AX voices: on that title the AX path remains unexercised.
@@ -345,8 +347,13 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   interlaced XFB (`TFBL == BFBL`, the normal case) is presented **woven**: the whole frame, no
   row is ever blanked — the previous "one row on, one row off" scan halved vertical resolution
   at 30 Hz and made 1-pixel glyph strokes look broken; `WII_DEINTERLACE=bob` (or
-  `deinterlace=bob` in `config.ini`) switches to line doubling of the current field. The D3D12
-  presenter applies letterboxing to the configured aspect ratio, and `WII_PRESENT_DUMP=<file.bmp>`
+  `deinterlace=bob` in `config.ini`) switches to line doubling of the current field. The VI
+  vertical beam register (`0xCC00202C`) is derived from the real timebase (frame period
+  `60750000/viRefreshHz`), so a guest vsync poll waits for the next retrace instead of advancing on
+  every read; the presenter snapshots the XFB before the YUYV→RGBA conversion and uploads/presents
+  one frame per new guest frame (`Present(1)`), so the buffer stays quiescent while it is copied.
+  The D3D12 presenter applies letterboxing to the configured aspect ratio, and
+  `WII_PRESENT_DUMP=<file.bmp>`
   saves the presented frame (post YUYV→RGBA, at XFB resolution, before the D3D12 rescale) as an
   input for frame comparisons with Dolphin (04.031 `done`). For repeatable captures:
   `WII_DUMP_FRAME=<N>` writes that single presented frame (to the `WII_PRESENT_DUMP` path),
@@ -452,6 +459,10 @@ The claims in this README can be checked with three commands and one log.
    why the emulated GPU dominates: it is the proof that rendering is not native.
 3. **Hooks and subsystems** — the `[HOOKS]`, `[VI]`, `[BT-HID]`, `[REL]`, `[D3D12]` lines show
    which parts are reimplemented and which are hooked.
+
+A worked example on the bare-metal `cube.dol` target is in
+`docs/evidence/cube-dol-run.log`: `[HOOKS] 4/41`, `[PROF2] ... step=0.0ms ... disp=0/0`
+(the main loop runs in the translated code, no fallback dispatch) and the VI XFB address.
 
 Reproducibility: `native_runtime.log` is **not** versioned (it is in `.gitignore`), so references
 to that file cannot be verified by an outside reader. TRACKING.md entries point to repository

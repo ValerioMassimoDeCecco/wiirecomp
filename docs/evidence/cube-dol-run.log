@@ -1,0 +1,34 @@
+# Estratto redatto - cube.dol (target libogc bare-metal), build 2026-12-17
+#
+# Cosa e: estratto non integrale di due sessioni reali con il runtime AOT
+# corrente: (1) wiirecomp.exe cube.dol (riconoscimento libogc) e (2)
+# Game_Native.exe cube.dol (esecuzione di 6 s, dump del frame 90).
+# Il file completo native_runtime.log non e versionato; qui restano solo le
+# righe citate da README/TRACKING.md, con i percorsi personali sostituiti da
+# <temp>. Le righe ripetute ([PROF2]/[HEARTBEAT]) sono ridotte a un campione.
+#
+# 1) Ricompilatore: resolver libogc su cube.dol (stdout)
+[LIBOGC] Funzioni libogc riconosciute: 4/41
+[LIBOGC]   opzionale   : abort (import opzionale: il DOL usa la sua copia (output solo nei log guest))
+[LIBOGC]   opzionale   : printf (import opzionale: il DOL usa la sua copia (output solo nei log guest))
+[LIBOGC]   inlined     : video_setnextfb (variante inlined (store VI_TFBL/VI_BFBL) in funzione a 0x800042C8: XFB catturato dai registri VI)
+[LIBOGC]   inlined     : video_waitvsync (variante inlined (poll beam VI 0xCC00202C) in funzione a 0x800042C8: nessun hook, il guest attende da solo)
+[VIDEO] VIDEO_WaitVSync inlined nel DOL: il guest attende il beam da solo (registri VI), nessun hook.
+#
+# 2) Runtime: avvio, presentazione, profilo (native_runtime.log)
+[MAIN] Avvio Wii Native Windows Runtime (WiiRecomp)...
+[VI] Presentazione interlacciato: weave (frame intero)
+[VI] Ingrandimento presenter: sharp (centro texel, testo nitido)
+[VI] Dump del frame presentato su <temp>\cube_evidence.bmp
+[VI] Cattura deterministica: frame 90
+[D3D12] Pipeline DirectX 12 inizializzata con successo (1284x701)
+[HOOKS] Funzioni libogc agganciate: 4/41 (non risolte: init_user_rt init_array register_frame vi_write_i2c vi_init_encoder arena1lo arena1hi subsys_init lwp_heap_alloc wpad_init wpad_a wpad_b wpad_c wpad_d ipc_a ipc_b ipc_init dsp_init sys_init memalign memalign_r free free_r exit sbrk_r calloc calloc_r malloc malloc_r write_r console_write)
+[VI] XFB (registro VI) = 0x000B8E20 (norm 0x000B8E20)
+[PROF2] jitRaw=0.0ms wg=0.0ms(0) step=0.0ms(x31=0:0,x63=0:0) ax=0.0ms(0) irqP=0.0ms disp=0/0 ui=221.1ms(60) | par=0.0ms(main=0.0ms,fl=0) seq=0.0ms(fl=0) peTri=0/0/0/0 pePx=0M/0M/0M/0M tg=0(0M)
+[HEARTBEAT] PC=0x80004AF4 FB=0x000B8E20 nonBlack=66654 curTh=0x00000000 fifoSz=0 peSr=0x00000000 stack=->0x800040D8->0x00000000
+[MAIN] Chiusura completata con successo.
+#
+# Nota: step=0.0ms e disp=0/0 sono lo stato a regime (main loop nativo, nessun
+# dispatch interpretato); il primo campione della sessione mostra disp=1/1
+# durante il bootstrap, prima che il loop entri nel codice tradotto.
+# Il dump 640x480 ha 72.488 pixel non neri (cubo presente).
