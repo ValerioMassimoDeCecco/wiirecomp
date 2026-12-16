@@ -571,8 +571,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             }
         }
 
-        // Rendering continuo con D3D12: presenta XFB solo quando cambia o a ~60Hz max
-        static ULONGLONG s_LastPresentMs = 0;
+        // Presentazione lockstep col guest: un upload+Present(1) per ogni nuovo frame
+        // (seq TFBL cambiata), flip allo vsync del display. Niente re-present periodici:
+        // ri-uploadavano lo stesso buffer (con fence stall sul thread UI) e, sui titoli
+        // a buffer singolo, potevano ricopiare un frame a meta' disegno = tearing.
         static uint64_t s_LastRenderedXfbSeq = ~0ULL;
         static uint64_t s_LastFieldSeq = 0;
         const uint64_t curXfbSeq = g_Memory.xfbSeq.load(std::memory_order_acquire);
@@ -602,7 +604,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         const bool fieldMode = fieldSeparated && s_FieldsSeparate;
         const uint64_t curFieldSeq = fieldMode ? g_Memory.viFieldSeq.load(std::memory_order_acquire) : 0;
         const bool fieldChanged = fieldMode && curFieldSeq != s_LastFieldSeq;
-        if (g_Renderer.device && (xfbChanged || fieldChanged || (nowTick - s_LastPresentMs) >= 16ULL)) {
+        if (g_Renderer.device && (xfbChanged || fieldChanged || g_Renderer.resizeDirty)) {
             float dispAspect = g_Config.aspectRatio;
             if (dispAspect == 0.0f || (dispAspect < 0.0f && dispAspect > -1.5f)) {
                 // Presenter stile Dolphin (CalculateDrawAspectRatio):
@@ -640,17 +642,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                 }
             }
             uint64_t ur0 = ProfUs();
+            // Snapshot coerente: host pointer letto dopo seq; se il guest ha scritto un
+            // nuovo TFBL nel frattempo, presentiamo il buffer piu' recente (frame completo:
+            // lo store TFBL arriva solo a disegno finito) e registriamo la seq corrente.
+            const uint8_t* xfbHostPtr = fieldMode ? g_Memory.GetFieldHost() : g_Memory.GetXfbHost();
+            const uint64_t presentedSeq = g_Memory.xfbSeq.load(std::memory_order_acquire);
             g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer,
-                                   fieldMode ? g_Memory.GetFieldHost() : g_Memory.GetXfbHost(),
-                                   g_Memory.xfbWidth, g_Memory.xfbHeight, curXfbSeq,
+                                   xfbHostPtr,
+                                   g_Memory.xfbWidth, g_Memory.xfbHeight, presentedSeq,
                                    fieldMode, g_Memory.viCurrentFieldTop);
             g_Prof.usUiRender += ProfUs() - ur0;
             g_Prof.uiFrames++;
-            s_LastPresentMs = nowTick;
-            s_LastRenderedXfbSeq = curXfbSeq;
+            s_LastRenderedXfbSeq = presentedSeq;
             g_Memory.frameReady = false;
         } else {
-            Sleep(4);
+            Sleep(1);
         }
 
         static ULONGLONG s_StartTick = GetTickCount64();

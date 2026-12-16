@@ -119,9 +119,11 @@ public:
     // Risorse per visualizzazione del framebuffer nativo Wii (XFB / YUYV422)
     ID3D12Resource* xfbTexture = nullptr;
     ID3D12Resource* xfbUpload = nullptr;
+    std::vector<uint8_t> xfbSnapshot; // copia locale del frame guest prima della conversione RGBA
     ID3D12DescriptorHeap* srvHeap = nullptr;
 
     UINT frameIndex = 0;
+    bool resizeDirty = false; // Resize() avvenuto: il presenter UI deve ripresentare una volta
     HANDLE fenceEvent = nullptr;
     ID3D12Fence* fence = nullptr;
     UINT64 fenceValue = 0;
@@ -418,6 +420,7 @@ public:
             rtvHandle.ptr += rtvDescriptorSize;
         }
         frameIndex = swapChain->GetCurrentBackBufferIndex();
+        resizeDirty = true;
         return true;
     }
 
@@ -476,6 +479,7 @@ public:
         (void)vertices;
         (void)xfbSeq;
         if (!device || !swapChain || !commandAllocator || !commandList) return;
+        resizeDirty = false;
 
         if (fbWidth < 16 || fbWidth > 720) fbWidth = 640;
         if (fbHeight < 16 || fbHeight > 576) fbHeight = 480;
@@ -501,6 +505,15 @@ public:
                     const uint32_t dstStrideWords = MAX_XFB_ROW_PITCH / 4;
                     uint32_t* pDstBase = reinterpret_cast<uint32_t*>(pUpload);
 
+                    // Snapshot immediato del frame guest: il guest puo' riusare il buffer
+                    // XFB mentre convertiamo (a regime il guest puo' produrre frame piu'
+                    // in fretta del presenter) e la conversione leggerebbe meta' di un
+                    // frame e meta' del successivo = tearing. Copia locale veloce prima
+                    // della conversione: la finestra di race resta una sola memcpy.
+                    const size_t snapBytes = (size_t)fbWidth * fbHeight * 2u;
+                    if (xfbSnapshot.size() < snapBytes) xfbSnapshot.resize(snapBytes);
+                    std::memcpy(xfbSnapshot.data(), xfb, snapBytes);
+
                     // Il frame interlacciato a campo singolo (TFBL == BFBL) e' gia' completo
                     // in memoria: va presentato intero (weave, come Dolphin). La vecchia
                     // scansione "una riga si', una no" dimezzava la risoluzione verticale e
@@ -508,7 +521,7 @@ public:
                     // righe mancanti. WII_DEINTERLACE=bob attiva il raddoppio delle righe
                     // del campo corrente, senza mai spegnere righe.
                     rowsToCopy = ConvertXfbToRgba(
-                        xfb, fbWidth, fbHeight, pDstBase, dstStrideWords,
+                        xfbSnapshot.data(), fbWidth, fbHeight, pDstBase, dstStrideWords,
                         fieldMode, fieldIsTop,
                         interlaced ? deinterlace : XfbDeinterlace::Weave,
                         fieldParity == 0u);

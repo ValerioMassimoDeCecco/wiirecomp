@@ -79,6 +79,7 @@ public:
     uint32_t xfbChangeLogCount = 0;
     uint32_t entryPoint = 0x80004000;
     uint32_t beamPos = 0x100;
+    uint64_t viBeamEpochTb = 0; // epoca timebase per la beam position letta a tempo reale
     uint16_t dspCsr = 0x0020;
     bool dspDmaDone = false;
     bool dspMailReady = false;
@@ -371,6 +372,7 @@ public:
         hwIrqFlag = 0;
         hwIrqMask = 0;
         lastViTbTicks = GetTimeBaseTicks();
+        viBeamEpochTb = 0;
         decStartTb = 0;
         decStartVal = 0xFFFFFFFFu;
         decArmed = false;
@@ -982,15 +984,18 @@ public:
         // PE Status / Token (GX_SetDrawSync / GX_DrawDone)
         if (addr == 0xCC00100A) return (uint32_t)(disc.isOpen ? gx.peStatus : (gx.peStatus | 0x000Cu));
         if (addr == 0xCC00100E) return (uint32_t)gx.peToken;
-        // VI Vertical / Horizontal Beam Position (stabile su letture consecutive, avanza in polling)
+        // VI Vertical Beam Position: deriva dal timebase reale (retrace a viRefreshHz),
+        // stabile tra letture ravvicinate. Il poll del guest (es. VIDEO_WaitVSync inlined
+        // in cube.dol) attende quindi davvero il frame successivo: guest e presenter
+        // restano agganciati allo stesso vsync e il buffer XFB e' quiescente mentre il
+        // presenter lo copia (niente tearing da riuso anticipato del buffer).
         if (addr == 0xCC00202C) {
-            static uint32_t s_beamSubtick = 0;
-            if (++s_beamSubtick >= 8) {
-                s_beamSubtick = 0;
-                beamPos = 1u + (beamPos % viBeamLines);
-            } else if (beamPos == 0) {
-                beamPos = 1u;
-            }
+            const uint64_t nowTb = GetTimeBaseTicks();
+            const uint64_t period = 60750000ULL / (viRefreshHz ? viRefreshHz : 60u);
+            const uint32_t lines = viBeamLines ? viBeamLines : 525u;
+            const uint64_t perLine = (period / lines) ? (period / lines) : 1;
+            if (viBeamEpochTb == 0 || nowTb < viBeamEpochTb) viBeamEpochTb = nowTb;
+            beamPos = 1u + (uint32_t)(((nowTb - viBeamEpochTb) / perLine) % lines);
             return beamPos;
         }
         if (addr == 0xCC00202E) {

@@ -421,9 +421,11 @@ public:
         // Identifica etichette interne strettamente dentro [funcAddress, funcEnd)
         std::set<uint32_t> internalLabels;
         std::vector<uint32_t> setjmpRetAddrs;
+        bool hasCtrBranch = false;
         scanPc = funcAddress;
         while (scanPc < funcEnd && dol.ReadInstruction(scanPc, instr)) {
             uint32_t op = (instr >> 26) & 0x3F;
+            if (op == 19 && ((instr >> 1) & 0x3FF) == 528) hasCtrBranch = true; // bctr/bcctr/bctrl
             if (op == 18 || op == 16) {
                 int32_t target = 0;
                 if (op == 18) {
@@ -447,6 +449,23 @@ public:
                 }
             }
             scanPc += 4;
+        }
+
+        // Jump table via bctr/bctrl: i target sono spesso raggiungibili solo dal CTR e
+        // stanno subito dopo un terminatore (b/blr/rfi/bctr). Senza label cadono nel
+        // default dello switch bctr -> interprete fallback per tutto il resto del guest.
+        if (hasCtrBranch) {
+            scanPc = funcAddress;
+            while (scanPc < funcEnd && dol.ReadInstruction(scanPc, instr)) {
+                uint32_t op = (instr >> 26) & 0x3F;
+                uint32_t xo = (instr >> 1) & 0x3FF;
+                bool terminator = (op == 18 && !(instr & 1)) ||
+                                  (op == 19 && xo == 528) ||
+                                  (op == 19 && xo == 16 && !(instr & 1) && (((instr >> 21) & 0x1F) & 0x14) == 0x14) ||
+                                  instr == 0x4C000064;
+                if (terminator && scanPc + 4 < funcEnd) internalLabels.insert(scanPc + 4);
+                scanPc += 4;
+            }
         }
 
         const bool hasSetjmp = !setjmpRetAddrs.empty();
@@ -995,11 +1014,22 @@ private:
                     if (!unconditional) {
                         ss << "if (EvaluateCondition(ctx, " << bo << ", " << bi << ")) ";
                     }
-                    if (lk) {
-                        ss << "{ ctx->lr = " << HexStr(pc + 4) << "; g_Memory.DispatchIndirectBranch(ctx, ctx->ctr);" << (inRfiCaller ? " if (g_Memory.ShouldUnwindRfi(ctx)) return;" : "") << " }";
-                    } else {
-                        ss << "{ g_Memory.DispatchIndirectBranch(ctx, ctx->ctr); return; }";
+                    // Target in una label interna a questa funzione (jump table bctr):
+                    // vai diretto al blocco C++ invece di cadere nell'interprete fallback
+                    // (per cube.dol era l'intero main loop: pochi fps e presentazione a scatti).
+                    ss << "{ ";
+                    if (lk) ss << "ctx->lr = " << HexStr(pc + 4) << "; ";
+                    ss << "ctx->pc = ctx->ctr; switch (ctx->ctr) { ";
+                    for (uint32_t lbl : internalLabels) {
+                        std::stringstream ls;
+                        ls << "loc_0x" << std::hex << lbl;
+                        ss << "case " << HexStr(lbl) << ": goto " << ls.str() << "; ";
                     }
+                    ss << "default: g_Memory.DispatchIndirectBranch(ctx, ctx->ctr); ";
+                    if (!lk) ss << "return; ";
+                    ss << "break; }";
+                    if (lk && inRfiCaller) ss << " if (g_Memory.ShouldUnwindRfi(ctx)) return;";
+                    ss << " }";
                     s = ss.str();
                 } else if (xo == 33 || xo == 129 || xo == 193 || xo == 225 ||
                            xo == 257 || xo == 289 || xo == 417 || xo == 449) {

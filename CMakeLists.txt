@@ -111,6 +111,9 @@ foreach(_h ${WII_RUNTIME_HEADERS})
 endforeach()
 file(WRITE "${_wii_manifest}" "${_wii_manifest_lines}")
 file(WRITE "${_wii_rc}" "${_wii_rc_lines}")
+# windres non traccia i payload RCDATA: senza OBJECT_DEPENDS l'exe Studio resta
+# con le sorgenti runtime incorporate vecchie quando un header cambia.
+set_source_files_properties("${_wii_rc}" PROPERTIES OBJECT_DEPENDS "${WII_RUNTIME_HEADERS}")
 target_sources(WiiRecomp_Studio PRIVATE "${_wii_rc}")
 
 target_link_libraries(WiiRecomp_Studio PRIVATE
