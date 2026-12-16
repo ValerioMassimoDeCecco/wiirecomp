@@ -414,6 +414,14 @@ public:
         }
     }
 
+    // True se ppcAddr e' l'inizio di una funzione ricompilata registrata.
+    bool IsRegisteredFunction(uint32_t ppcAddr) {
+        uint8_t top = (ppcAddr >> 24) & 0xF8;
+        if (top != 0x80 && top != 0x00 && top != 0xC0 && top != 0xE0) return false;
+        uint32_t idx = (ppcAddr & (MEM1_SIZE - 1)) >> 2;
+        return dispatchTable != nullptr && idx < (MEM1_SIZE / 4) && dispatchTable[idx] != nullptr;
+    }
+
     bool LoadDol(const std::string& filePath, DolExecutable* outDol = nullptr) {
         DolExecutable dol;
         std::vector<std::string> searchPaths = { filePath };

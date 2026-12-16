@@ -1011,6 +1011,18 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     }
     out << "    Log(\"[NATIVE] Esecuzione crt0 / bootstrap / SYS_Init a " << H(dol.entryPoint) << "\");\n";
     out << "    " << lifter.GetFunctionName(dol.entryPoint) << "(&ctx);\n";
+    // crt0 classici (es. cube.dol) terminano con rfi verso _start: la funzione C++
+    // ritorna con pc = target rfi. Riprendiamo li' invece di chiudere il gioco.
+    out << "    { uint32_t prevResumePc = 0;\n";
+    out << "      while (ctx.pc != 0 && ctx.pc != prevResumePc && g_Memory.IsRegisteredFunction(ctx.pc)";
+    if (devkitStartAddr != 0 && devkitStartAddr != dol.entryPoint) {
+        out << " && ctx.pc != " << H(devkitStartAddr);
+    }
+    out << ") {\n";
+    out << "          prevResumePc = ctx.pc;\n";
+    out << "          Log(\"[NATIVE] Ripresa post-rfi a \" + HexStr(ctx.pc));\n";
+    out << "          g_Memory.DispatchIndirectBranch(&ctx, ctx.pc);\n";
+    out << "      } }\n";
     if (!isRetailSdk) {
         out << "    ApplyArenaHiSdaPatches(ctx.r[13]);\n";
     }

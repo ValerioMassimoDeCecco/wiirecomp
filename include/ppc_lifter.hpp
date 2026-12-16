@@ -1015,7 +1015,11 @@ private:
                 } else if (xo == 150) { // isync
                     s = "/* isync */;";
                 } else if (xo == 50) { // rfi
-                    s = "PPC_HandleRfi(ctx); return;";
+                    // rfi carica pc=srr0: se non si sta uscendo verso lo Step loop (rfiUnwind),
+                    // l'esecuzione continua al target (fallthrough se srr0 e' l'istruzione
+                    // seguente, dispatch altrimenti). Senza, un crt0 che installa BAT e fa
+                    // rfi verso _start (es. cube.dol) troncherebbe il bootstrap.
+                    s = "PPC_HandleRfi(ctx); if (g_Memory.ShouldUnwindRfi(ctx)) return; if (ctx->pc != " + HexStr(pc + 4) + ") { g_Memory.DispatchIndirectBranch(ctx, ctx->pc); return; }";
                 } else {
                     s = "/* Op19 XO " + std::to_string(xo) + " */;";
                 }
