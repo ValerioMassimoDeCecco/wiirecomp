@@ -64,6 +64,7 @@ struct GXTextureState {
     uint32_t width = 1, height = 1;
     uint32_t format = 6; // RGBA8
     uint32_t wrapS = 0, wrapT = 0; // 0=clamp, 1=repeat, 2=mirror
+    uint8_t  magFilter = 0, minFilter = 0; // TexMode0 bit 4 / bit 7: 0=near, 1=linear
     uint32_t tlutAddr = 0;
     uint32_t tlutFmt = 0;
     uint32_t tmemOffset = 0;
@@ -133,6 +134,11 @@ public:
     uint8_t  fogFsel = 0;     // 0=off, 2=lin, 4=exp, 5=exp2, 6=bexp, 7=bexp2
     uint8_t  fogColor[3] = {0, 0, 0}; // R, G, B
     uint8_t  efbPixelFormat = 1;     // BP 0x43: 0=RGB8, 1=RGBA6, 2=RGB565
+    bool     ditherEnabled = false;  // BP 0x41 bit 2 (only meaningful in RGBA6)
+    // WII_TEX_FILTER=nearest: ignora i bit di filtro e torna al point sampling, utile per
+    // separare un problema di filtro da un problema di contenuto.
+    bool     bilinearFilterEnabled = true;
+    void SetTextureFilterEnabled(bool enabled) { bilinearFilterEnabled = enabled; }
     // Fog range adjustment (BP 0xE8..0xED)
     int32_t  fogRangeCenterReg = 342;
     bool     fogRangeEnabled = false;
@@ -251,6 +257,7 @@ public:
         fogRangeEnabled = false;
         std::memset(fogRangeK, 0, sizeof(fogRangeK));
         efbPixelFormat = 1;
+        ditherEnabled = false;
         for (int i = 0; i < 4; ++i) {
             tevReg[i][0] = tevReg[i][1] = tevReg[i][2] = tevReg[i][3] = 255;
             tevKonst[i][0] = tevKonst[i][1] = tevKonst[i][2] = tevKonst[i][3] = 255;
@@ -453,6 +460,7 @@ private:
         const CachedTexture* stageTex[16] = {};
         const CachedTexture* singleTexPtr = nullptr;
         uint32_t singleTexWrapS = 0, singleTexWrapT = 0;
+        bool singleTexBilinear = false;
         uint8_t kcsel[16] = {}, kasel[16] = {};
         bool hasIndirect = false;
         uint8_t numIndStages = 0, indIMask = 0xFF;
@@ -869,6 +877,7 @@ private:
             zUpdate = ((val >> 4) & 1) != 0;
         } else if (reg == 0x41) { // CMODE0
             blendEnable = (val & 1) != 0;
+            ditherEnabled = ((val >> 2) & 1) != 0;
             colorUpdate = ((val >> 3) & 1) != 0;
             alphaUpdate = ((val >> 4) & 1) != 0;
             dstFactor = (val >> 5) & 7;
@@ -922,6 +931,8 @@ private:
             uint8_t idx = (reg >= 0xA0) ? (4 + (reg - 0xA0)) : (reg - 0x80);
             textures[idx].wrapS = val & 3;
             textures[idx].wrapT = (val >> 2) & 3;
+            textures[idx].magFilter = (uint8_t)((val >> 4) & 1u);
+            textures[idx].minFilter = (uint8_t)((val >> 7) & 1u);
         } else if ((reg >= 0x88 && reg <= 0x8B) || (reg >= 0xA8 && reg <= 0xAB)) {
             uint8_t idx = (reg >= 0xA8) ? (4 + (reg - 0xA8)) : (reg - 0x88);
             textures[idx].width  = (val & 0x3FF) + 1;
@@ -1710,6 +1721,53 @@ private:
         return tex.rgba[(size_t)ty * tex.width + tx];
     }
 
+public:
+    // 4-tap bilinear fetch from 16.16 texel coordinates (u,v scaled by width/height).
+    // GX_LINEAR magnification is this; for minification it filters level 0, because mip
+    // selection is not implemented yet: shortcut: no mips, upgrade when LOD lands.
+    static WII_FORCEINLINE uint32_t SampleBilinearFp(const uint32_t* rgba, int32_t w, int32_t h,
+                                                     uint32_t wrapS, uint32_t wrapT,
+                                                     int64_t fpU, int64_t fpV) {
+        // Hardware samples texel centres at (i + 0.5) / size: shift by half a texel.
+        const int64_t su = fpU - 32768, sv = fpV - 32768;
+        const int32_t xr = (int32_t)(su >> 16), yr = (int32_t)(sv >> 16);
+        const int32_t fx = (int32_t)((su >> 8) & 0xFF), fy = (int32_t)((sv >> 8) & 0xFF);
+        const int32_t x0 = WrapCoordFast(xr, w, wrapS), x1 = WrapCoordFast(xr + 1, w, wrapS);
+        const int32_t y0 = WrapCoordFast(yr, h, wrapT), y1 = WrapCoordFast(yr + 1, h, wrapT);
+        const size_t r0 = (size_t)y0 * (size_t)w, r1 = (size_t)y1 * (size_t)w;
+        const uint32_t t00 = rgba[r0 + (size_t)x0], t10 = rgba[r0 + (size_t)x1];
+        const uint32_t t01 = rgba[r1 + (size_t)x0], t11 = rgba[r1 + (size_t)x1];
+        const int32_t w00 = (256 - fx) * (256 - fy), w10 = fx * (256 - fy);
+        const int32_t w01 = (256 - fx) * fy,         w11 = fx * fy;
+        uint32_t out = 0xFF000000u;
+        for (int sh = 0; sh < 24; sh += 8) {
+            const int32_t c00 = (int32_t)((t00 >> sh) & 0xFF), c10 = (int32_t)((t10 >> sh) & 0xFF);
+            const int32_t c01 = (int32_t)((t01 >> sh) & 0xFF), c11 = (int32_t)((t11 >> sh) & 0xFF);
+            int32_t v = (c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11 + 32768) >> 16;
+            v = v < 0 ? 0 : (v > 255 ? 255 : v);
+            out |= (uint32_t)v << sh;
+        }
+        return out;
+    }
+
+    // Flipper dithering on the RGBA6 EFB write: 2x2 Bayer bias
+    //   v' = (v - (v >> 6)) + ((x ^ y) << 1) + y
+    // followed by the 6-bit quantisation the hardware applies, expanded back to 8 bits.
+    // shortcut: quantisation runs only when dithering is on; without it the EFB keeps
+    // 8 bits (EFB pixel format quantisation is still open in the parity plan).
+    static WII_FORCEINLINE uint32_t ApplyEfbDither(uint32_t rgba, int32_t x, int32_t y) {
+        const uint32_t bias = (uint32_t)((((x & 1) ^ (y & 1)) << 1) + (y & 1));
+        uint32_t out = rgba & 0xFF000000u;
+        for (int sh = 0; sh < 24; sh += 8) {
+            uint32_t v = ((rgba >> sh) & 0xFFu);
+            v = (v - (v >> 6)) + bias;
+            v = (v > 255u) ? 255u : (v >> 2);
+            out |= ((v << 2) | (v >> 4)) << sh;
+        }
+        return out;
+    }
+
+private:
     static inline uint32_t SampleCachedTextureFast(const CachedTexture& tex, const GXTextureState& ts, float u, float v) {
         return SampleCachedTextureFast(tex, ts.wrapS, ts.wrapT, u, v);
     }
@@ -2266,8 +2324,16 @@ private:
         }
     }
 
+    // Dithering happens at the EFB write (as on hardware), so the raw writer keeps its fast paths.
     inline void WriteColorEFB(size_t idx, const QueuedState& st, const uint8_t srcIn[4], uint32_t z24 = 0) {
-        if (!st.colorUpdate && !st.alphaUpdate) return;
+        if (!WriteColorEFBRaw(idx, st, srcIn, z24)) return;
+        // Hardware dithers colour writes into an RGBA6 EFB; alpha-only writes are left alone.
+        if (!st.colorUpdate || !ditherEnabled || efbPixelFormat != 1u) return;
+        efbColor[idx] = ApplyEfbDither(efbColor[idx], (int32_t)(idx % efbW), (int32_t)(idx / efbW));
+    }
+
+    inline bool WriteColorEFBRaw(size_t idx, const QueuedState& st, const uint8_t srcIn[4], uint32_t z24 = 0) {
+        if (!st.colorUpdate && !st.alphaUpdate) return false;
         uint8_t fogPx[4];
         const uint8_t* src = srcIn;
         if (FogActive(st)) {
@@ -2275,53 +2341,53 @@ private:
             src = fogPx;
         }
         if (!st.blendEnable) {
-            if (st.colorUpdate && st.alphaUpdate) { efbColor[idx] = PackRGBA(src); return; }
+            if (st.colorUpdate && st.alphaUpdate) { efbColor[idx] = PackRGBA(src); return true; }
             if (st.colorUpdate) {
                 efbColor[idx] = (efbColor[idx] & 0xFF000000u) | src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16);
-                return;
+                return true;
             }
         }
         if (st.blendEnable && !st.blendSubtract && st.colorUpdate) {
             const uint32_t a = src[3];
-            if (st.srcFactor == 4 && st.dstFactor == 5) { BlendSrcAlphaInvSrcAlpha(efbColor[idx], src, st.alphaUpdate); return; }
+            if (st.srcFactor == 4 && st.dstFactor == 5) { BlendSrcAlphaInvSrcAlpha(efbColor[idx], src, st.alphaUpdate); return true; }
             const uint32_t dstPx = efbColor[idx];
             const uint32_t outA = st.alphaUpdate ? (a << 24) : (dstPx & 0xFF000000u);
             if (st.srcFactor == 1 && st.dstFactor == 5) {
-                if (a == 255) { efbColor[idx] = (PackRGBA(src) & 0x00FFFFFFu) | outA; return; }
+                if (a == 255) { efbColor[idx] = (PackRGBA(src) & 0x00FFFFFFu) | outA; return true; }
                 const uint32_t ia = 255u - a;
                 const uint32_t qRB = (a == 0) ? (dstPx & 0x00FF00FFu) : Div255_RB((dstPx & 0x00FF00FFu) * ia);
                 const uint32_t qG  = (a == 0) ? ((dstPx >> 8) & 0xFFu) : Div255_1(((dstPx >> 8) & 0xFFu) * ia);
                 efbColor[idx] = std::min<uint32_t>(src[0] + (qRB & 0xFFu), 255u) |
                                 (std::min<uint32_t>(src[1] + qG, 255u) << 8) |
                                 (std::min<uint32_t>(src[2] + (qRB >> 16), 255u) << 16) | outA;
-                return;
+                return true;
             }
             if (st.srcFactor == 4 && st.dstFactor == 1) {
-                if (a == 0) { if (st.alphaUpdate) efbColor[idx] = dstPx & 0x00FFFFFFu; return; }
+                if (a == 0) { if (!st.alphaUpdate) return false; efbColor[idx] = dstPx & 0x00FFFFFFu; return true; }
                 const uint32_t qRB = Div255_RB(((uint32_t)src[0] | ((uint32_t)src[2] << 16)) * a);
                 const uint32_t qG  = Div255_1((uint32_t)src[1] * a);
                 efbColor[idx] = std::min<uint32_t>((qRB & 0xFFu) + (dstPx & 0xFFu), 255u) |
                                 (std::min<uint32_t>(qG + ((dstPx >> 8) & 0xFFu), 255u) << 8) |
                                 (std::min<uint32_t>((qRB >> 16) + ((dstPx >> 16) & 0xFFu), 255u) << 16) | outA;
-                return;
+                return true;
             }
             if (st.srcFactor == 0 && st.dstFactor == 5) {
-                if (a == 0) { if (st.alphaUpdate) efbColor[idx] = dstPx & 0x00FFFFFFu; return; }
-                if (a == 255) { efbColor[idx] = outA; return; }
+                if (a == 0) { if (!st.alphaUpdate) return false; efbColor[idx] = dstPx & 0x00FFFFFFu; return true; }
+                if (a == 255) { efbColor[idx] = outA; return true; }
                 const uint32_t ia = 255u - a;
                 efbColor[idx] = Div255_RB((dstPx & 0x00FF00FFu) * ia) | (Div255_1(((dstPx >> 8) & 0xFFu) * ia) << 8) | outA;
-                return;
+                return true;
             }
             if (st.srcFactor == 0 && st.dstFactor == 2) {
                 efbColor[idx] = Div255_1((dstPx & 0xFFu) * src[0]) | (Div255_1(((dstPx >> 8) & 0xFFu) * src[1]) << 8) |
                                 (Div255_1(((dstPx >> 16) & 0xFFu) * src[2]) << 16) | outA;
-                return;
+                return true;
             }
             if (st.srcFactor == 1 && st.dstFactor == 1) {
                 efbColor[idx] = std::min<uint32_t>(src[0] + (dstPx & 0xFFu), 255u) |
                                 (std::min<uint32_t>(src[1] + ((dstPx >> 8) & 0xFFu), 255u) << 8) |
                                 (std::min<uint32_t>(src[2] + ((dstPx >> 16) & 0xFFu), 255u) << 16) | outA;
-                return;
+                return true;
             }
         }
         uint32_t dstPx = efbColor[idx];
@@ -2345,6 +2411,7 @@ private:
         if (!st.colorUpdate) { out[0] = dst[0]; out[1] = dst[1]; out[2] = dst[2]; }
         if (!st.alphaUpdate) { out[3] = dst[3]; }
         efbColor[idx] = PackRGBA(out);
+        return true;
     }
 
     static WII_FORCEINLINE int64_t FastRoundI64(double x) {
@@ -2724,8 +2791,9 @@ private:
                 st.hasAnyTex = true; st.texStageIdx[st.texStageCount++] = s;
                 const uint8_t tc = ts.texCoord & 7; st.usedTcMask |= (uint8_t)(1u << tc);
                 const auto& tx = textures[ts.texMap & 7];
-                if (!st.singleTexPtr) { st.singleTexPtr = st.stageTex[s]; st.singleTexCoord = tc; st.singleTexWrapS = tx.wrapS; st.singleTexWrapT = tx.wrapT; }
-                else if (st.singleTexPtr != st.stageTex[s] || st.singleTexCoord != tc || st.singleTexWrapS != tx.wrapS || st.singleTexWrapT != tx.wrapT) singleTexOk = false;
+                const bool txBilinear = bilinearFilterEnabled && ((tx.magFilter != 0) || (tx.minFilter != 0));
+                if (!st.singleTexPtr) { st.singleTexPtr = st.stageTex[s]; st.singleTexCoord = tc; st.singleTexWrapS = tx.wrapS; st.singleTexWrapT = tx.wrapT; st.singleTexBilinear = txBilinear; }
+                else if (st.singleTexPtr != st.stageTex[s] || st.singleTexCoord != tc || st.singleTexWrapS != tx.wrapS || st.singleTexWrapT != tx.wrapT || st.singleTexBilinear != txBilinear) singleTexOk = false;
             } else if (st.hasIndirect && (ts.texEnable || StageUsesIndirect(ts))) {
                 st.usedTcMask |= (uint8_t)(1u << (ts.texCoord & 7));
             }
@@ -3177,6 +3245,16 @@ private:
             if (!st.hasAnyTex && !st.hasIndirect) {
                 RunScanlinePE(sx, ex, idx, z, dz, tri.flatZ, tri.flatZ24, st,
                               [&](uint8_t px[4]) { EvaluateTEVImpl(st, GetRas(), flatRas1, [](uint8_t) -> uint32_t { return 0xFFFFFFFFu; }, px); }, StepRas);
+                return;
+            }
+            if (singleTex && st.singleTexBilinear) {
+                // GX asked for linear filtering: 4-tap fetch from the same 16.16 texel stepping.
+                int64_t curU = FastRoundI64((double)u0 * (double)texW * 65536.0);
+                int64_t curV = FastRoundI64((double)v0c * (double)texH * 65536.0);
+                const int64_t bilDu = FastRoundI64((double)du0 * (double)texW * 65536.0);
+                const int64_t bilDv = FastRoundI64((double)dv0 * (double)texH * 65536.0);
+                EmitTex1([&]() { return SampleBilinearFp(texRgba, texW, texH, wrapS, wrapT, curU, curV); },
+                         [&]() { curU += bilDu; curV += bilDv; StepRas(); });
                 return;
             }
             if (singleTex) {

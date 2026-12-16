@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.jpeg" alt="WiiRecomp — Static Recompilation for Windows" width="420">
+</p>
+
 # Wii Native Windows Porting System (WiiRecomp)
 
 > **Status: experimental.** WiiRecomp translates the PowerPC 750CL machine code of a Wii
@@ -309,6 +313,14 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
 
 ## 🚩 Known limitations
 
+* **1:1 visual parity with the Wii has not been reached.** The GX rasterizer is a
+  reimplementation, not a hardware clone. Bilinear texture filtering (`GX_LINEAR` for both
+  magnification and minification) and EFB dithering are implemented; mip selection/LOD, EFB
+  pixel-format quantisation when dithering is off, the copy filter/deflicker, VI gamma and the
+  1-pixel behaviour of shared triangle edges are not. The error has **never been measured**:
+  the comparison tool (`tools/frame_diff.py`) and the deterministic capture switches exist, the
+  baseline numbers do not, so the gap is known qualitatively, not numerically. Gap list with code
+  locations, measurement plan and priorities: [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
 * **One reference title.** FIFA 15 is the only game brought to gameplay; the compatibility list
   ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md), item 07.051) contains only that title.
 * **GPU emulated on the CPU.** There is no GX backend on Direct3D 12/Vulkan: rasterization is
@@ -323,9 +335,51 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   not raised; `dcbf`/`dcbst`/`dcbt` are NOPs and the locked cache is missing (01.007, 01.008).
   FPSCR exception flags are not modeled.
 * **VI:** the TV format (VI_DCR) selects refresh rate (PAL 50 Hz / NTSC 60 Hz), beam lines and
-  XFB height (576/480); TFBL/BFBL are decoded separately and, when interlaced with distinct field
-  buffers, fields are presented at half-frame (only the current field's rows); the D3D12
-  presenter applies letterboxing to the configured aspect ratio (04.031 `done`).
+  XFB height (576/480); TFBL/BFBL are decoded separately. `TFBL != BFBL` is **not** treated as
+  "two half-frames" by default: titles (libogc among them) often rewrite only TFBL, using it as a
+  double buffer while BFBL keeps an older address, so both pointers differ while every buffer holds
+  a full frame. Presenting only the current field's rows ("one row on, one row off") halved the
+  vertical resolution and cut the console font's glyphs in half — their 1-pixel horizontal strokes
+  disappeared entirely; the runtime now presents the whole current buffer and `WII_FIELDS=separate`
+  restores the old half-frame path for titles with genuinely separate field buffers. A single-buffer
+  interlaced XFB (`TFBL == BFBL`, the normal case) is presented **woven**: the whole frame, no
+  row is ever blanked — the previous "one row on, one row off" scan halved vertical resolution
+  at 30 Hz and made 1-pixel glyph strokes look broken; `WII_DEINTERLACE=bob` (or
+  `deinterlace=bob` in `config.ini`) switches to line doubling of the current field. The D3D12
+  presenter applies letterboxing to the configured aspect ratio, and `WII_PRESENT_DUMP=<file.bmp>`
+  saves the presented frame (post YUYV→RGBA, at XFB resolution, before the D3D12 rescale) as an
+  input for frame comparisons with Dolphin (04.031 `done`). For repeatable captures:
+  `WII_DUMP_FRAME=<N>` writes that single presented frame (to the `WII_PRESENT_DUMP` path),
+  `WII_XFB_DUMP=<path>` writes the raw YUYV XFB next to a `.txt` with its dimensions, and
+  `WII_QUIT_AFTER=<N>` exits after N presented frames; `python tools/frame_diff.py a.bmp b.png
+  --align 3 --json report.json` compares two frames (see `--selftest` and the tool's docstring).
+  A dump is a comparison aid, not evidence of parity: see
+  [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
+* **Presenter upscaling:** the XFB (640×480 or 640×576) is scaled to the window sampling at texel
+  centres (`WII_PRESENT_FILTER=sharp`, the default): every framebuffer row keeps full brightness,
+  which is what the 8×16 font the libogc console writes straight into the framebuffer needs — a
+  bilinear upscale smears each 1-pixel glyph row over 2–3 rows, and the baseline row (the last
+  inked row of every glyph) ends up at half brightness, so the text looked cut off at the bottom.
+  Pixels are crisp and 3D edges are blockier; `WII_PRESENT_FILTER=linear` restores the old bilinear
+  filter. The texel-centre snap is applied only while upscaling: when the window is smaller than
+  the XFB (a 720-pixel frame in a ~700-pixel viewport, for instance) nearest sampling would skip
+  whole columns and break the glyph strokes, so the bilinear filter is kept in that case. The default `aspectRatio` in `config.ini` is now `0` (Auto, the aspect from the VI timing
+  registers, no distortion, like Dolphin's default); `-1` (ForceWide) stretches a 4:3 frame to
+  fill a 16:9 window, which widens every glyph by ~33%.
+* **Texture filtering:** GX `TexMode0` is decoded for the wrap modes and for the
+  magnification/minification filter bits; with `GX_LINEAR` the sampler does a 4-tap bilinear
+  fetch (half-texel offset, hardware wrap rules), covered by `tests/test_gx_visual.cpp`. Mip
+  selection is still missing: `TX_SETMODE1` (min/max LOD) and the LOD bias are ignored, so
+  minification filters the base level instead of choosing a mip, and there is no anisotropic
+  filtering. The bilinear path covers the single-texture case (what HUD and text use); a TEV
+  configuration that samples two different textures in one draw is still point-sampled. Text and
+  small glyphs drawn through GX therefore still differ from Dolphin where a mip level would be
+  picked (02.013). `WII_TEX_FILTER=nearest` ignores the filter bits and restores point sampling,
+  which is the quick way to tell a filtering problem from a content problem.
+* **EFB dithering and pixel format:** `CMODE0` bit 2 (dither) is decoded and applied on the EFB
+  write as the hardware 2x2 Bayer matrix followed by RGBA6 quantisation. Quantisation runs only
+  together with dithering, so with dithering off the EFB keeps 8 bits and `RGBA6`/`RGB565` targets
+  are not quantised (02.016, gap G6 in the parity plan).
 * **Networking and SD with limits:** SO sockets, KD boot and NCD configuration
   (`/dev/net/ncd/manage`, persisted in `nand/shared2/sys/net/02/config.dat`) are routed to host
   Winsock and `/dev/sdio` uses a local `sd.img` image; for mail and WiiConnect24 downloads, the
@@ -418,7 +472,13 @@ wrong, you see "noise". Typical causes and checks:
 2. **Unrecognized libogc functions.** The recompiler finds functions to hook *by signature* (not
    by address) and prints `[LIBOGC] Funzioni libogc riconosciute: N/M`. If
    `VIDEO_SetNextFramebuffer` is not found, the DOL uses a libogc version different from the
-   reference one. Signatures are regenerated with
+   reference one. Two kinds of line follow, and neither means the build is broken:
+   * `opzionale : <nome>` — the function is not hooked (its output stays inside the game, e.g.
+     `printf` when the console write is not redirected), which is harmless;
+   * `allocatore libc: originale del DOL (cluster incompleto: ...)` — `malloc`/`free`/`calloc`/
+     `sbrk_r` must be hooked *all together or not at all*: a native `malloc` freed by the game's
+     `free` (or the reverse) would corrupt the heap. When a single one cannot be resolved, every
+     heap hook is dropped on purpose and the game keeps its own allocator. Signatures are regenerated with
    `python tools/gen_signatures.py recompiled_game.cpp include/libogc_signatures.hpp`, starting
    from a `recompiled_game.cpp` generated from the reference DOL.
 3. **Game console.** At startup the `[HOOKS] ...` and `[VI] XFB (...) = 0x...` lines are printed:

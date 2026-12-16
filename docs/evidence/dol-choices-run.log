@@ -1,0 +1,102 @@
+[MAIN] Avvio Wii Native Windows Runtime (WiiRecomp)...
+[CONFIG] Caricata configurazione: 1920x1080 ext=nunchuk
+[D3D12] Pipeline DirectX 12 inizializzata con successo (1904x1041)
+[NATIVE] Avvio del thread CPU ricompilata...
+[DOL] Caricato (C:\Users\Valerio\Desktop\wiirecomp\boot1.dol): 2 sezioni, EntryPoint: 0x80003F00
+[RUNTIME] Caricato DOL in memoria... mem1=0000015E07295040
+[RUNTIME] Copia sezione @ 0x80003F00 (size: 276704)
+[RUNTIME] Copia sezione @ 0x800477E0 (size: 181248)
+[RUNTIME] Pronto in memoria! EntryPoint: 0x80003F00
+[HOOKS] Funzioni libogc agganciate: 36/41 (non risolte: calloc)
+[NATIVE] Esecuzione crt0 / bootstrap / SYS_Init a 0x80003F00
+[DIAG] crt0 entry, LR=0x00000000 SP=0x87FFF000
+[BT-STATE] acl=0 ctrl=0 intr=0 iDcid=0x0000 cDcid=0x0000 mode=0x35 pushes=0 reports=0 hciQ=0 intrQ=0 aclQ=0
+[SYS] Hook SYS_Init bypass completato da LR=0x80003F84
+[LIBOGC] Bypass subsys hardware init
+[INIT] Bypass __init_array
+[DIAG] VIDEO_Init entry, LR=0x80004078
+[MEMALIGN] Alloca align=32 size=614400 -> 0x80600020
+[VI] XFB (VIDEO_SetNextFramebuffer) = 0xC0600020 (norm 0x00600020)
+[IRQ] ExtInt pending=0x00000100 piSr=0x00000100 piMr=0x000001F0 peSr=0x00000000 hwFlag=0x00000000 hwMask=0x00000000 osMaskC4=0x00000000 C8=0x00000000 ipcCtrl=0x00000036 curCtx=0x00000000
+[WPAD] WPAD_Init bypass: ritorno OK (0)
+[IRQ] ExtInt pending=0x00000040 piSr=0x00000040 piMr=0x000001F0 peSr=0x00000000 hwFlag=0x00000000 hwMask=0x00000000 osMaskC4=0x00000000 C8=0x00000000 ipcCtrl=0x00000036 curCtx=0x00009002
+[MALLOC] Alloca 16384 bytes -> 0x80696040 (nuovo break: 0x8069A040)
+[MALLOC] Alloca 896 bytes -> 0x8069A060 (nuovo break: 0x8069A3E0)
+[MALLOC] Alloca 1256 bytes -> 0x8069A400 (nuovo break: 0x8069A900)
+[PUTS] Choices
+
+
+[CONSOLE] Choices
+
+
+[PUTS] A stupid little excuse for a beginner C game by awes145
+
+
+[CONSOLE] A stupid little excuse for a beginner C game by awes145
+
+
+[PUTS] Button A: play
+
+[CONSOLE] Button A: play
+
+[PUTS] Button 1: help
+
+[CONSOLE] Button 1: help
+
+[PUTS] HOME: quit
+
+[CONSOLE] HOME: quit
+
+[PUTS] ----------------
+
+[CONSOLE] ----------------
+
+[PUTS] For best experience, hold the Wiimote horizontally.
+
+[CONSOLE] For best experience, hold the Wiimote horizontally.
+
+[HEARTBEAT] PC=0x8002095C FB=0x00600020 nonBlack=5576 curTh=0x00000000 fifoSz=0 peSr=0x00000000 stack=->0x80004000->0x00000000
+[BT-STATE] acl=0 ctrl=0 intr=0 iDcid=0x0000 cDcid=0x0000 mode=0x35 pushes=0 reports=0 hciQ=0 intrQ=0 aclQ=0
+[IRQ] ExtInt pending=0x00000140 piSr=0x00000140 piMr=0x000001F0 peSr=0x00000000 hwFlag=0x00000000 hwMask=0x00000000 osMaskC4=0x00000000 C8=0x00000000 ipcCtrl=0x00000036 curCtx=0x00009002
+[PROF dt=2.00s] xfb=0(0.0fps) steps=3537(jit=0,int=3537,comp=0,inv=0,topOp=36:512) slpI=0.0ms gxProc=0.0ms gxRast=0.0ms(fl=0,tri=0,px=0,sTev=0,psp=0) gxTex=0.0ms(hit=0,miss=0) gxCp=0.0ms
+[PROF2] jitRaw=0.0ms wg=0.0ms(0) step=0.0ms(x31=0:164,x63=0:0) ax=0.0ms(0) irqP=0.0ms disp=24/14 ui=151.1ms(162) | par=0.0ms(main=0.0ms,fl=0) seq=0.0ms(fl=0) peTri=0/0/0/0 pePx=0M/0M/0M/0M tg=0(0M)
+[PROF3] cpu%: gx=0.0% wg=0.0% jitPure=0.0% dispStatic=154813.0% step=75682.2% topStatic=0.0%
+[HEARTBEAT] PC=0x8002095C FB=0x00600020 nonBlack=5576 curTh=0x00000000 fifoSz=0 peSr=0x00000000 stack=->0x80004000->0x00000000
+[PROF dt=2.00s] xfb=0(0.0fps) steps=0(jit=0,int=0,comp=0,inv=0,topOp=0:0) slpI=0.0ms gxProc=0.0ms gxRast=0.0ms(fl=0,tri=0,px=0,sTev=0,psp=0) gxTex=0.0ms(hit=0,miss=0) gxCp=0.0ms
+[PROF2] jitRaw=0.0ms wg=0.0ms(0) step=0.0ms(x31=0:0,x63=0:0) ax=0.0ms(0) irqP=0.0ms disp=0/0 ui=71.3ms(80) | par=0.0ms(main=0.0ms,fl=0) seq=0.0ms(fl=0) peTri=0/0/0/0 pePx=0M/0M/0M/0M tg=0(0M)
+[PROF3] cpu%: gx=0.0% wg=0.0% jitPure=0.0% dispStatic=0.0% step=0.0% topStatic=100.0%
+[HEARTBEAT] PC=0x8002095C FB=0x00600020 nonBlack=5576 curTh=0x00000000 fifoSz=0 peSr=0x00000000 stack=->0x80004000->0x00000000
+[INPUT] keydown vk=13
+[INPUT] buttons=0x0800
+[PRINTF] [2J[H
+[CONSOLE] [2J[H
+[PRINTF] Round 1
+
+[CONSOLE] Round 1
+
+[PUTS] Press A, 1, or 2: 
+
+[CONSOLE] Press A, 1, or 2: 
+
+[INPUT] buttons=0x0000
+[PROF dt=2.00s] xfb=0(0.0fps) steps=145(jit=0,int=145,comp=0,inv=0,topOp=16:27) slpI=0.0ms gxProc=0.0ms gxRast=0.0ms(fl=0,tri=0,px=0,sTev=0,psp=0) gxTex=0.0ms(hit=0,miss=0) gxCp=0.0ms
+[PROF2] jitRaw=0.0ms wg=0.0ms(0) step=0.0ms(x31=32:5,x63=0:0) ax=0.0ms(0) irqP=0.0ms disp=4/1 ui=71.6ms(80) | par=0.0ms(main=0.0ms,fl=0) seq=0.0ms(fl=0) peTri=0/0/0/0 pePx=0M/0M/0M/0M tg=0(0M)
+[PROF3] cpu%: gx=0.0% wg=0.0% jitPure=0.0% dispStatic=0.1% step=0.0% topStatic=99.9%
+[HEARTBEAT] PC=0x8002095C FB=0x00600020 nonBlack=758 curTh=0x00000000 fifoSz=0 peSr=0x00000000 stack=->0x80004598->0x800041F8->0x80004000->0x00000000
+[PROF dt=2.00s] xfb=0(0.0fps) steps=0(jit=0,int=0,comp=0,inv=0,topOp=0:0) slpI=0.0ms gxProc=0.0ms gxRast=0.0ms(fl=0,tri=0,px=0,sTev=0,psp=0) gxTex=0.0ms(hit=0,miss=0) gxCp=0.0ms
+[PROF2] jitRaw=0.0ms wg=0.0ms(0) step=0.0ms(x31=0:0,x63=0:0) ax=0.0ms(0) irqP=0.0ms disp=0/0 ui=76.9ms(80) | par=0.0ms(main=0.0ms,fl=0) seq=0.0ms(fl=0) peTri=0/0/0/0 pePx=0M/0M/0M/0M tg=0(0M)
+[PROF3] cpu%: gx=0.0% wg=0.0% jitPure=0.0% dispStatic=0.0% step=0.0% topStatic=100.0%
+[HEARTBEAT] PC=0x8002095C FB=0x00600020 nonBlack=758 curTh=0x00000000 fifoSz=0 peSr=0x00000000 stack=->0x80004598->0x800041F8->0x80004000->0x00000000
+[BT-STATE] acl=0 ctrl=0 intr=0 iDcid=0x0000 cDcid=0x0000 mode=0x35 pushes=0 reports=0 hciQ=0 intrQ=0 aclQ=0
+[IRQ] ExtInt pending=0x00000040 piSr=0x00000040 piMr=0x000001F0 peSr=0x00000000 hwFlag=0x00000000 hwMask=0x00000000 osMaskC4=0x00000000 C8=0x00000000 ipcCtrl=0x00000036 curCtx=0x00009002
+[PROF dt=2.01s] xfb=0(0.0fps) steps=147(jit=0,int=147,comp=0,inv=0,topOp=32:35) slpI=0.0ms gxProc=0.0ms gxRast=0.0ms(fl=0,tri=0,px=0,sTev=0,psp=0) gxTex=0.0ms(hit=0,miss=0) gxCp=0.0ms
+[PROF2] jitRaw=0.0ms wg=0.0ms(0) step=0.0ms(x31=339:11,x63=0:0) ax=0.0ms(0) irqP=0.0ms disp=3/3 ui=72.2ms(81) | par=0.0ms(main=0.0ms,fl=0) seq=0.0ms(fl=0) peTri=0/0/0/0 pePx=0M/0M/0M/0M tg=0(0M)
+[PROF3] cpu%: gx=0.0% wg=0.0% jitPure=0.0% dispStatic=0.0% step=0.0% topStatic=100.0%
+[HEARTBEAT] PC=0x8002095C FB=0x00600020 nonBlack=758 curTh=0x00000000 fifoSz=0 peSr=0x00000000 stack=->0x80004598->0x800041F8->0x80004000->0x00000000
+[AX-VOICE #1] pb=0x80010000 fmt=10 mc=0x00000003 ve=0x00008000 ratio=0x00010000 cur=0x00010060 end=0x0001005F
+[AX-VOICE #2] pb=0x80010000 fmt=25 mc=0x00000003 ve=0x00008000 ratio=0x00010000 cur=0x00022060 end=0x0002205F
+[AX-VOICE #3] pb=0x80010000 fmt=0 mc=0x00000003 ve=0x00008000 ratio=0x00010000 cur=0x00042012 end=0x00042010
+[AX-VOICE #4] pb=0x80010000 fmt=10 mc=0x00000003 ve=0x00008000 ratio=0x00010000 cur=0x00010060 end=0x0001005F
+[VI] XFB (registro VI) = 0x00040000 (norm 0x00040000)
+[BT-STATE] acl=0 ctrl=0 intr=0 iDcid=0x0000 cDcid=0x0000 mode=0x35 pushes=0 reports=0 hciQ=0 intrQ=0 aclQ=0
+[BT-STATE] acl=0 ctrl=0 intr=0 iDcid=0x0000 cDcid=0x0000 mode=0x35 pushes=0 reports=0 hciQ=0 intrQ=0 aclQ=0

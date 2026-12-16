@@ -8,9 +8,12 @@ il modello di esecuzione in [EXECUTION_MODEL.md](EXECUTION_MODEL.md).
 | Gioco | Regione/versione | Stato | Motore usato | Ultima verifica | Note |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | FIFA 15 – Legacy Edition | EUR (De,Es,It) | giocabile | AOT | 2026-12-07 | titolo di riferimento; hook libogc 0/41 |
+| Choices (homebrew, aves145) | DOL v1.2-wii, libogc 3.1.0 | giocabile | AOT | 2026-12-15 | verificato contro Dolphin 2603a: titolo → gameplay (Round) con input da tastiera; presentazione ForceWide con aspect dai registri timing VI. La verifica è **geometrica, non pixel-per-pixel**: a parità di finestra il bounding box del testo coincide e la console libogc è presentata woven (senza righe spente), ma non sono stati misurati scostamenti cromatici né il dettaglio delle texture: all'epoca della verifica filtro e mip erano assenti, in seguito è stato aggiunto il filtro bilineare (`GX_LINEAR`) mentre la selezione dei mip resta assente. Parità visiva non raggiunta: [visual-parity-plan.md](visual-parity-plan.md); log in `evidence/dol-choices-run.log` |
 
 "Giocabile" significa: supera le schermate legali, arriva al gameplay e resta sopra i 30 FPS
-sulla macchina di sviluppo. Non significa che ogni modalità sia stata provata.
+sulla macchina di sviluppo. Non significa che ogni modalità sia stata provata, né che la resa
+visiva coincida con quella della console: la parità visiva **non** è misurata
+([visual-parity-plan.md](visual-parity-plan.md)).
 
 ## Come segnalare un titolo
 

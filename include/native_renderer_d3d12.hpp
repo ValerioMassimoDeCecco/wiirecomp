@@ -4,6 +4,8 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <vector>
+#include <string>
+#include <fstream>
 #include <iostream>
 #include "gx_fifo.hpp"
 
@@ -67,9 +69,38 @@ public:
     bool interlaced = false;
     uint32_t fieldParity = 0;
     void SetDisplayAspect(float a) {
-        if (a >= 1.0f && a <= 2.5f) displayAspect = a;
+        if (a >= 0.5f && a <= 3.5f) displayAspect = a;
     }
     void SetInterlaced(bool v) { interlaced = v; }
+
+    // Presentazione di un XFB interlacciato a campo singolo (TFBL == BFBL, il caso
+    // normale): Weave mostra il frame intero, Bob duplica le righe del campo corrente.
+    XfbDeinterlace deinterlace = XfbDeinterlace::Weave;
+    void SetDeinterlace(XfbDeinterlace mode) { deinterlace = mode; }
+    // Dump BMP del frame *presentato* (post conversione YUYV->RGBA, quindi cio' che
+    // l'utente vede a meno del solo rescale D3D12): serve a confrontare il presenter
+    // con uno screenshot di Dolphin senza salvarsi il solo XFB grezzo.
+    // Upscale al centro del texel: e' il default perche' con il filtro lineare ogni riga di
+    // glifo (1 pixel nel font 8x16) viene sfumata su 2-3 righe e la riga di base del testo
+    // risulta dimezzata, cioe' le scritte sembrano tagliate in basso.
+    // WII_PRESENT_FILTER=linear riporta al filtro bilineare (3D piu' morbido, testo sfumato).
+    bool presentSharp = true;
+    void SetPresentSharp(bool enabled) { presentSharp = enabled; }
+
+    bool dumpPresentedFrame = false;
+    bool dumpPresentedOnce = false; // una sola scrittura: cattura deterministica per frame
+    std::string dumpPresentedPath = "native_present.bmp";
+    uint64_t lastDumpTick = 0; // il dump periodico e' throttled: non si riscrive il BMP a ogni frame
+    void SetPresentedFrameDump(bool enabled, const std::string& path = std::string()) {
+        dumpPresentedFrame = enabled;
+        if (!path.empty()) dumpPresentedPath = path;
+    }
+    // Scrive il prossimo frame presentato e poi smette (WII_DUMP_FRAME=<N>).
+    void DumpNextPresentedFrame(const std::string& path) {
+        dumpPresentedFrame = true;
+        dumpPresentedOnce = true;
+        if (!path.empty()) dumpPresentedPath = path;
+    }
 
     IDXGIFactory4* factory = nullptr;
     ID3D12Device* device = nullptr;
@@ -151,7 +182,8 @@ public:
         const char* xfbShaderCode = R"(
             cbuffer XfbScale : register(b0) {
                 float2 u_UvScale;
-                float2 u_Pad;
+                float  u_Snap;   // 1 = campiona al centro del texel (upscale nitido)
+                float  u_Pad;
             };
             struct PS_INPUT {
                 float4 pos : SV_POSITION;
@@ -166,7 +198,23 @@ public:
             Texture2D    g_Texture : register(t0);
             SamplerState g_Sampler : register(s0);
             float4 PSMain(PS_INPUT i) : SV_Target {
-                return g_Texture.Sample(g_Sampler, i.uv * u_UvScale);
+                float2 uv = i.uv * u_UvScale;
+                if (u_Snap > 0.5f) {
+                    // Centro del texel: con il sampler lineare il risultato coincide con il
+                    // pixel piu' vicino, quindi il testo della console resta leggibile
+                    // invece di essere sfumato dall'ingrandimento. Vale solo se stiamo
+                    // ingrandendo: in riduzione (finestra piu' piccola dell'XFB) il nearest
+                    // salterebbe intere colonne/righe e spezzerebbe i tratti dei glifi.
+                    uint tw, th;
+                    g_Texture.GetDimensions(tw, th);
+                    float2 size = float2(max(tw, 1u), max(th, 1u));
+                    float2 texel = uv * size;
+                    float2 step = float2(length(ddx(texel)), length(ddy(texel)));
+                    if (step.x <= 1.02f && step.y <= 1.02f) {
+                        uv = (floor(texel) + 0.5f) / size;
+                    }
+                }
+                return g_Texture.Sample(g_Sampler, uv);
             }
         )";
 
@@ -343,6 +391,84 @@ public:
         return true;
     }
 
+    // Resize del backbuffer (finestra trascinata): come Dolphin, il backbuffer segue il client.
+    bool Resize(uint32_t w, uint32_t h) {
+        if (!device || !swapChain || !rtvHeap || w == 0 || h == 0) return false;
+        if (w == width && h == height) return true;
+        // Attendi il completamento dei comandi in volo prima di ridimensionare.
+        if (fence && fenceEvent) {
+            const UINT64 cur = fenceValue;
+            commandQueue->Signal(fence, cur);
+            fenceValue++;
+            fence->SetEventOnCompletion(cur, fenceEvent);
+            WaitForSingleObject(fenceEvent, INFINITE);
+        }
+        for (auto* rt : renderTargets) {
+            if (rt) { rt->Release(); rt = nullptr; }
+        }
+        HRESULT hr = swapChain->ResizeBuffers(2, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        if (FAILED(hr)) return false;
+        width = w;
+        height = h;
+        UINT rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle(rtvHeap->GetCPUDescriptorHandleForHeapStart());
+        for (UINT n = 0; n < 2; n++) {
+            if (FAILED(swapChain->GetBuffer(n, IID_PPV_ARGS(&renderTargets[n])))) return false;
+            device->CreateRenderTargetView(renderTargets[n], nullptr, rtvHandle);
+            rtvHandle.ptr += rtvDescriptorSize;
+        }
+        frameIndex = swapChain->GetCurrentBackBufferIndex();
+        return true;
+    }
+
+    // Salva un buffer RGBA8 (R nel byte basso, come l'upload D3D12) in un BMP 32 bit
+    // top-down BGRA: e' il frame effettivamente presentato, utile per confrontarlo
+    // pixel per pixel con uno screenshot di Dolphin o della console.
+    static bool SaveRgbaBmp(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t rowPitch,
+                            const std::string& path) {
+        if (!rgba || w == 0 || h == 0) return false;
+        std::ofstream out(path, std::ios::binary);
+        if (!out.is_open()) return false;
+        const uint32_t imageSize = w * h * 4u;
+        #pragma pack(push, 1)
+        struct BmpHeader {
+            uint16_t bfType{0x4D42};
+            uint32_t bfSize{0};
+            uint16_t bfReserved1{0};
+            uint16_t bfReserved2{0};
+            uint32_t bfOffBits{54};
+            uint32_t biSize{40};
+            int32_t  biWidth{0};
+            int32_t  biHeight{0};
+            uint16_t biPlanes{1};
+            uint16_t biBitCount{32};
+            uint32_t biCompression{0};
+            uint32_t biSizeImage{0};
+            int32_t  biXPelsPerMeter{2835};
+            int32_t  biYPelsPerMeter{2835};
+            uint32_t biClrUsed{0};
+            uint32_t biClrImportant{0};
+        } hdr;
+        #pragma pack(pop)
+        hdr.bfSize = 54u + imageSize;
+        hdr.biWidth = (int32_t)w;
+        hdr.biHeight = -(int32_t)h;
+        hdr.biSizeImage = imageSize;
+        out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        std::vector<uint8_t> row((size_t)w * 4u);
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t* s = rgba + (size_t)y * rowPitch;
+            for (uint32_t x = 0; x < w; ++x) {
+                row[(size_t)x * 4u + 0] = s[(size_t)x * 4u + 2];
+                row[(size_t)x * 4u + 1] = s[(size_t)x * 4u + 1];
+                row[(size_t)x * 4u + 2] = s[(size_t)x * 4u + 0];
+                row[(size_t)x * 4u + 3] = 0xFF;
+            }
+            out.write(reinterpret_cast<const char*>(row.data()), (std::streamsize)row.size());
+        }
+        return out.good();
+    }
+
     // Renderizza il framebuffer nativo Wii (XFB) con VSync.
     void RenderFrame(const std::vector<UniversalVertex>& vertices, const uint8_t* xfb = nullptr,
                      uint32_t fbWidth = 640, uint32_t fbHeight = 480, uint64_t xfbSeq = 0,
@@ -356,6 +482,9 @@ public:
         static constexpr uint32_t MAX_XFB_TEX_W = 720;
         static constexpr uint32_t MAX_XFB_TEX_H = 576;
         static constexpr uint32_t MAX_XFB_ROW_PITCH = ((MAX_XFB_TEX_W * 4 + 255) & ~255u);
+        // Righe effettivamente presentate: il frame intero, oppure il solo campo corrente
+        // quando i campi hanno buffer separati (fieldMode).
+        uint32_t rowsToCopy = fbHeight;
 
         commandAllocator->Reset();
         commandList->Reset(commandAllocator, pipelineState);
@@ -369,60 +498,28 @@ public:
                 uint8_t* pUpload = nullptr;
                 D3D12_RANGE readRange = { 0, 0 };
                 if (SUCCEEDED(xfbUpload->Map(0, &readRange, reinterpret_cast<void**>(&pUpload)))) {
-                    const uint8_t* pSrc = xfb;
                     const uint32_t dstStrideWords = MAX_XFB_ROW_PITCH / 4;
                     uint32_t* pDstBase = reinterpret_cast<uint32_t*>(pUpload);
 
-                    auto ClampU8 = [](int v) -> uint32_t {
-                        return (uint32_t)((v < 0) ? 0 : ((v > 255) ? 255 : v));
-                    };
-                    const uint32_t rowsToCopy = fieldMode ? ViFieldRows(fbHeight) : fbHeight;
-                    for (uint32_t y = 0; y < rowsToCopy; ++y) {
-                        uint32_t* pDst = pDstBase + y * dstStrideWords;
-                        const uint8_t* lineSrc = fieldMode
-                            ? xfb + (size_t)ViFieldSourceLine(y, fieldIsTop) * fbWidth * 2
-                            : pSrc;
-                        if (!fieldMode && interlaced && ((y & 1u) != fieldParity)) {
-                            // Bob: riga appartenente all'altro campo (presentazione interlacciata)
-                            for (uint32_t x = 0; x < fbWidth; ++x) pDst[x] = 0xFF000000u;
-                            pSrc += (size_t)fbWidth * 2;
-                            continue;
+                    // Il frame interlacciato a campo singolo (TFBL == BFBL) e' gia' completo
+                    // in memoria: va presentato intero (weave, come Dolphin). La vecchia
+                    // scansione "una riga si', una no" dimezzava la risoluzione verticale e
+                    // sfarfallava a 30 Hz: sul testo (glifi spessi 1 pixel) si vedeva come
+                    // righe mancanti. WII_DEINTERLACE=bob attiva il raddoppio delle righe
+                    // del campo corrente, senza mai spegnere righe.
+                    rowsToCopy = ConvertXfbToRgba(
+                        xfb, fbWidth, fbHeight, pDstBase, dstStrideWords,
+                        fieldMode, fieldIsTop,
+                        interlaced ? deinterlace : XfbDeinterlace::Weave,
+                        fieldParity == 0u);
+                    if (dumpPresentedFrame) {
+                        const uint64_t nowMs = GetTickCount64();
+                        if (dumpPresentedOnce || nowMs - lastDumpTick >= 500u) {
+                            lastDumpTick = nowMs;
+                            SaveRgbaBmp(reinterpret_cast<const uint8_t*>(pUpload), fbWidth, rowsToCopy,
+                                        MAX_XFB_ROW_PITCH, dumpPresentedPath);
+                            if (dumpPresentedOnce) { dumpPresentedOnce = false; dumpPresentedFrame = false; }
                         }
-                        const uint8_t* q = lineSrc;
-                        for (uint32_t x = 0; x + 1 < fbWidth; x += 2) {
-                            uint32_t y0 = q[0];
-                            uint32_t u  = q[1];
-                            uint32_t y1 = q[2];
-                            uint32_t v  = q[3];
-                            q += 4;
-
-                            if ((y0 | u | y1 | v) == 0) {
-                                pDst[x]     = 0xFF000000u;
-                                pDst[x + 1] = 0xFF000000u;
-                                continue;
-                            }
-
-                            int c0 = (int)y0 - 16; if (c0 < 0) c0 = 0;
-                            int c1 = (int)y1 - 16; if (c1 < 0) c1 = 0;
-                            int d = (int)u - 128;
-                            int e = (int)v - 128;
-                            int cr = 409 * e + 128;
-                            int cg = -100 * d - 208 * e + 128;
-                            int cb = 516 * d + 128;
-
-                            int y0c = 298 * c0;
-                            pDst[x] = 0xFF000000u |
-                                      (ClampU8((y0c + cb) >> 8) << 16) |
-                                      (ClampU8((y0c + cg) >> 8) << 8) |
-                                      ClampU8((y0c + cr) >> 8);
-
-                            int y1c = 298 * c1;
-                            pDst[x + 1] = 0xFF000000u |
-                                          (ClampU8((y1c + cb) >> 8) << 16) |
-                                          (ClampU8((y1c + cg) >> 8) << 8) |
-                                          ClampU8((y1c + cr) >> 8);
-                        }
-                        if (!fieldMode) pSrc = q;
                     }
                     xfbUpload->Unmap(0, nullptr);
 
@@ -449,7 +546,7 @@ public:
                     srcLoc.PlacedFootprint.Footprint.Depth = 1;
                     srcLoc.PlacedFootprint.Footprint.RowPitch = MAX_XFB_ROW_PITCH;
 
-                    D3D12_BOX srcBox = { 0, 0, 0, fbWidth, fieldMode ? ViFieldRows(fbHeight) : fbHeight, 1 };
+                    D3D12_BOX srcBox = { 0, 0, 0, fbWidth, rowsToCopy, 1 };
                     commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
 
                     bCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -474,7 +571,7 @@ public:
         rtvHandle.ptr += frameIndex * rtvDescriptorSize;
 
         commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
-        const float clearColor[] = { 0.05f, 0.05f, 0.05f, 1.0f };
+        const float clearColor[] = { 0.0f, 0.0f, 0.0f, 1.0f }; // barre nere pure, come Dolphin
         commandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
 
         if (xfbUploaded && srvHeap && pipelineState && rootSignature) {
@@ -483,7 +580,8 @@ public:
             commandList->SetDescriptorHeaps(1, ppHeaps);
             commandList->SetGraphicsRootDescriptorTable(0, srvHeap->GetGPUDescriptorHandleForHeapStart());
             float uvConsts[4] = { (float)fbWidth / (float)MAX_XFB_TEX_W,
-                                  (float)(fieldMode ? ViFieldRows(fbHeight) : fbHeight) / (float)MAX_XFB_TEX_H, 0.0f, 0.0f };
+                                  (float)rowsToCopy / (float)MAX_XFB_TEX_H,
+                                  presentSharp ? 1.0f : 0.0f, 0.0f };
             commandList->SetGraphicsRoot32BitConstants(1, 4, uvConsts, 0);
 
             float lbX = 0, lbY = 0, lbW = (float)width, lbH = (float)height;

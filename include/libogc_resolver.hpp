@@ -7,19 +7,10 @@
 #include <vector>
 #include <algorithm>
 #include "dol_loader.hpp"
+#include "libogc_cluster.hpp"
 #include "libogc_signatures.hpp"
 
 namespace WiiPort {
-
-struct LibogcResolveResult {
-    std::map<std::string, uint32_t> addr;     // chiave -> indirizzo trovato nel DOL
-    std::vector<std::string> missing;         // firma non trovata
-    std::vector<std::string> ambiguous;       // piu' di una corrispondenza (nessun hook, per sicurezza)
-    bool sameLayoutAsReference = false;       // tutte le funzioni sono esattamente agli indirizzi di riferimento
-
-    bool Has(const std::string& key) const { return addr.count(key) != 0; }
-    uint32_t Get(const std::string& key) const { auto it = addr.find(key); return it == addr.end() ? 0 : it->second; }
-};
 
 inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
     LibogcResolveResult res;
@@ -612,7 +603,10 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
                         bool hasCmpwi = false;
                         for (size_t j = i; j < i + 18 && j < bIdx; ++j) {
                             if ((sc.w[j] & 0xFC1FFFFF) == 0x7C0000A6) hasMfmsr = true;
-                            if ((sc.w[j] & 0xFF80FFFF) == 0x2C090000 || (sc.w[j] & 0xFC1FFFFF) == 0x2C000000) hasCmpwi = true;
+                            // cmpwi rX, 0: ignore the rA field (bits 16-20) and keep opcode + SI.
+                            // The previous masks left some rA bits set, so variants such as
+                            // 0x2C090000 (cmpwi r9, 0) were never recognized.
+                            if ((sc.w[j] & 0xFFE0FFFF) == 0x2C000000) hasCmpwi = true;
                         }
                         if (hasMfmsr && hasCmpwi) {
                             MarkResolved("wpad_init", fnAddr);
@@ -980,13 +974,17 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
     // Alcuni homebrew non usano threading, console testo o GX; se il compilatore/linker
     // non ha incluso tali funzioni nel DOL, vengono rimosse da missing.
     static const char* kOptionalKeys[] = {
-        "con_initex", "lwp_dispatch_a", "lwp_dispatch_b", "lwp_misc", "abort", "gx_drawdone"
+        "con_initex", "lwp_dispatch_a", "lwp_dispatch_b", "lwp_misc", "abort", "gx_drawdone",
+        "printf", "puts"
     };
     for (const char* opt : kOptionalKeys) {
         if (!res.Has(opt)) {
             res.missing.erase(std::remove(res.missing.begin(), res.missing.end(), opt), res.missing.end());
+            res.optionalImports[opt] = "import opzionale: il DOL usa la sua copia (output solo nei log guest)";
         }
     }
+
+    EnforceLibcClusterConsistency(res);
 
     return res;
 }

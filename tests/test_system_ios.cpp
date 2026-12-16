@@ -610,6 +610,112 @@ void TestViFieldAddressing() {
     std::printf("ok: VI field addressing\n");
 }
 
+// Presentazione dell'XFB: la conversione YUYV->RGBA non deve mai spegnere righe. Prima
+// del fix il presenter riempiva di nero le righe del campo non corrente, dimezzando la
+// risoluzione verticale (testo con righe mancanti e sfarfallio a 30 Hz).
+void TestXfbPresentation() {
+    auto sampleR = [](uint32_t px) -> uint32_t { return px & 0xFFu; };
+    auto alphaOf = [](uint32_t px) -> uint32_t { return (px >> 24) & 0xFFu; };
+
+    // 1. Coppia YUYV bianca di libogc (0xC0,0x80): limited range -> grigio 205, come Dolphin.
+    {
+        std::vector<uint8_t> xfb = { 0xC0, 0x80, 0xC0, 0x80, 0x10, 0x80, 0x10, 0x80 };
+        std::vector<uint32_t> dst(4, 0);
+        const uint32_t rows = ConvertXfbToRgba(xfb.data(), 4, 1, dst.data(), 4, false, true,
+                                              XfbDeinterlace::Weave, true);
+        CHECK(rows == 1);
+        CHECK(sampleR(dst[0]) == 205 && sampleR(dst[1]) == 205 && alphaOf(dst[0]) == 255);
+        CHECK(sampleR(dst[2]) == 0 && alphaOf(dst[2]) == 255);
+    }
+
+    // 2. Memoria non inizializzata: nero opaco (non trasparente).
+    {
+        std::vector<uint8_t> xfb(4, 0);
+        uint32_t dst[2] = { 0x11223344u, 0x11223344u };
+        ConvertXfbToRgba(xfb.data(), 2, 1, dst, 2, false, true, XfbDeinterlace::Weave, true);
+        CHECK(dst[0] == 0xFF000000u && dst[1] == 0xFF000000u);
+    }
+
+    // 3. Weave (default): ogni riga di uscita viene dalla riga omonima, nessuna riga nera.
+    {
+        const uint32_t W = 4, H = 8;
+        std::vector<uint8_t> xfb((size_t)W * H * 2, 0);
+        for (uint32_t y = 0; y < H; ++y) {
+            uint8_t* row = &xfb[(size_t)y * W * 2];
+            const uint8_t lum = (uint8_t)(40 + y * 20);
+            for (uint32_t i = 0; i < W * 2; i += 2) { row[i] = lum; row[i + 1] = 0x80; }
+        }
+        std::vector<uint32_t> dst((size_t)W * H, 0);
+        const uint32_t rows = ConvertXfbToRgba(xfb.data(), W, H, dst.data(), W, false, true,
+                                              XfbDeinterlace::Weave, true);
+        CHECK(rows == H);
+        for (uint32_t y = 0; y < H; ++y) {
+            CHECK(sampleR(dst[y * W]) != 0);          // nessuna riga spenta
+            CHECK(sampleR(dst[y * W]) == sampleR(dst[y * W + 1]));
+            if (y + 1 < H) CHECK(sampleR(dst[(y + 1) * W]) > sampleR(dst[y * W]));
+        }
+    }
+
+    // 4. Bob (opzionale): righe del campo corrente raddoppiate, senza righe nere.
+    {
+        const uint32_t W = 4, H = 8;
+        std::vector<uint8_t> xfb((size_t)W * H * 2, 0);
+        for (uint32_t y = 0; y < H; ++y) {
+            uint8_t* row = &xfb[(size_t)y * W * 2];
+            const uint8_t lum = (uint8_t)(40 + y * 20);
+            for (uint32_t i = 0; i < W * 2; i += 2) { row[i] = lum; row[i + 1] = 0x80; }
+        }
+        auto expR = [](uint32_t srcRow) -> uint32_t {
+            const int c0 = 40 + (int)srcRow * 20 - 16;
+            int v = (298 * c0 + 128) >> 8;
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            return (uint32_t)v;
+        };
+        std::vector<uint32_t> top((size_t)W * H, 0), bot((size_t)W * H, 0);
+        ConvertXfbToRgba(xfb.data(), W, H, top.data(), W, false, true, XfbDeinterlace::Bob, true);
+        ConvertXfbToRgba(xfb.data(), W, H, bot.data(), W, false, true, XfbDeinterlace::Bob, false);
+        for (uint32_t y = 0; y < H; y += 2) {
+            CHECK(top[y * W] == top[(y + 1) * W]);
+            CHECK(bot[y * W] == bot[(y + 1) * W]);
+            CHECK(sampleR(top[y * W]) == expR(y));      // campo top: righe pari
+            CHECK(sampleR(bot[y * W]) == expR(y + 1));  // campo bottom: righe dispari
+        }
+    }
+
+    // 5. fieldMode (buffer di campo separati): solo le righe del campo corrente, dal suo buffer.
+    {
+        const uint32_t W = 4, H = 8;
+        std::vector<uint8_t> xfb((size_t)W * H * 2, 0);
+        for (uint32_t y = 0; y < H; ++y) {
+            uint8_t* row = &xfb[(size_t)y * W * 2];
+            const uint8_t lum = (uint8_t)(40 + y * 20);
+            for (uint32_t i = 0; i < W * 2; i += 2) { row[i] = lum; row[i + 1] = 0x80; }
+        }
+        std::vector<uint32_t> top((size_t)W * H, 0), bot((size_t)W * H, 0);
+        CHECK(ConvertXfbToRgba(xfb.data(), W, H, top.data(), W, true, true,
+                               XfbDeinterlace::Weave, true) == ViFieldRows(H));
+        ConvertXfbToRgba(xfb.data(), W, H, bot.data(), W, true, false, XfbDeinterlace::Weave, true);
+        CHECK(sampleR(bot[0]) > sampleR(top[0])); // il campo bottom parte dalla riga 1
+    }
+
+    // 6. Larghezza dispari: l'ultimo pixel non resta nero.
+    {
+        std::vector<uint8_t> xfb = { 0xC0, 0x80, 0xC0, 0x80, 0xC0, 0x80 };
+        uint32_t dst[3] = { 0, 0, 0 };
+        ConvertXfbToRgba(xfb.data(), 3, 1, dst, 3, false, true, XfbDeinterlace::Weave, true);
+        CHECK(sampleR(dst[2]) != 0 && alphaOf(dst[2]) == 255);
+    }
+
+    // 7. Parsing della modalita' di presentazione.
+    bool ok = false;
+    CHECK(ParseXfbDeinterlace("weave", &ok) == XfbDeinterlace::Weave && ok);
+    CHECK(ParseXfbDeinterlace("0", &ok) == XfbDeinterlace::Weave && ok);
+    CHECK(ParseXfbDeinterlace("BOB", &ok) == XfbDeinterlace::Bob && ok);
+    CHECK(ParseXfbDeinterlace("boh", &ok) == XfbDeinterlace::Weave && !ok);
+    std::printf("ok: XFB presentation (weave/bob, nessuna riga spenta)\n");
+}
+
 void TestFsNicheIoctls() {
     DeviceFileSystem fs;
     fs.nandRoot = "test_nand_fs";
@@ -1091,6 +1197,7 @@ int main() {
     TestMii();
     TestViLetterbox();
     TestViFieldAddressing();
+    TestXfbPresentation();
     TestFsNicheIoctls();
     TestEsViewsIoctls();
     TestEsContentIoctls();

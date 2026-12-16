@@ -76,6 +76,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
         bcrypt
         winmm
     )
+    if(MSVC AND WII_GAME_MAP)
+        target_link_options(Game_Native PRIVATE /MAP)
+    endif()
 endif()
 
 # 4. Interfaccia Grafica della Ricompilazione Statica (Studio)
@@ -150,6 +153,16 @@ if(WII_BUILD_TESTS)
     target_include_directories(test_audio_ax PRIVATE include)
     target_link_libraries(test_audio_ax PRIVATE bcrypt ${WII_XINPUT})
     add_test(NAME audio_ax COMMAND test_audio_ax)
+
+    # Fedelta' visiva GX: dithering RGBA6 e filtro texture bilineare.
+    add_executable(test_gx_visual tests/test_gx_visual.cpp)
+    target_include_directories(test_gx_visual PRIVATE include)
+    add_test(NAME gx_visual COMMAND test_gx_visual)
+
+    # Coerenza degli hook libc risolti per firma (cluster heap tutto HLE o tutto guest).
+    add_executable(test_libogc_resolver tests/test_libogc_resolver.cpp)
+    target_include_directories(test_libogc_resolver PRIVATE include)
+    add_test(NAME libogc_resolver COMMAND test_libogc_resolver)
 
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.
     add_library(rel_runtime_compile_check OBJECT tests/rel_runtime_compile.cpp)

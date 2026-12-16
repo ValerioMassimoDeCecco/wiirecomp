@@ -103,6 +103,18 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         std::cout << "\n";
         for (const auto& k : libogc.missing)   std::cout << "[LIBOGC]   non trovata : " << k << "\n";
         for (const auto& k : libogc.ambiguous) std::cout << "[LIBOGC]   ambigua     : " << k << " (hook non applicato)\n";
+        for (const auto& kv : libogc.optionalImports) {
+            std::cout << "[LIBOGC]   opzionale   : " << kv.first << " (" << kv.second << ")\n";
+        }
+        if (libogc.libcHeapMode == "hle") {
+            std::cout << "[LIBOGC] allocatore libc: HLE (malloc/free/calloc/sbrk_r agganciate)\n";
+        } else if (!libogc.libcHeapMissing.empty()) {
+            std::cout << "[LIBOGC] allocatore libc: originale del DOL (cluster incompleto:";
+            for (const auto& m : libogc.libcHeapMissing) std::cout << " " << m;
+            std::cout << ")\n"
+                         "         Nessun hook sull'heap: malloc/free restano quelli del gioco, quindi\n"
+                         "         non possono incrociarsi con l'allocatore nativo.\n";
+        }
         if (!libogc.Has("video_setnextfb")) {
             std::cout << "[LIBOGC] ATTENZIONE: VIDEO_SetNextFramebuffer non trovata. Il framebuffer potra' essere\n"
                          "         rilevato solo dai registri VI; se lo schermo resta scuro questo DOL usa una\n"
@@ -578,6 +590,20 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         if (GetAsyncKeyState(VK_UP) & 0x8000) cur |= 0x0800; // UP
         if ((GetAsyncKeyState(VK_OEM_PLUS) & 0x8000) || (GetAsyncKeyState('E') & 0x8000)) cur |= 0x1000; // PLUS
         if ((GetAsyncKeyState(VK_OEM_MINUS) & 0x8000) || (GetAsyncKeyState('Q') & 0x8000)) cur |= 0x0010; // MINUS
+        { // stato tasti runtime (btPadInput e' nel layout wiiuse upstream): converti nel layout libogc tuxedo
+            uint16_t pad = g_Memory.ios.btPadInput[0].buttons;
+            if (pad & 0x0800) cur |= 0x0008; // A
+            if (pad & 0x0400) cur |= 0x0004; // B
+            if (pad & 0x0200) cur |= 0x0002; // ONE
+            if (pad & 0x0100) cur |= 0x0001; // TWO
+            if (pad & 0x1000) cur |= 0x0010; // MINUS
+            if (pad & 0x0010) cur |= 0x1000; // PLUS
+            if (pad & 0x8000) cur |= 0x0080; // HOME
+            if (pad & 0x0001) cur |= 0x0100; // LEFT
+            if (pad & 0x0002) cur |= 0x0200; // RIGHT
+            if (pad & 0x0004) cur |= 0x0400; // DOWN
+            if (pad & 0x0008) cur |= 0x0800; // UP
+        }
 
         uint32_t down = cur & ~s_LastHeldKeys;
         s_LastHeldKeys = cur;
@@ -596,6 +622,20 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         if (GetAsyncKeyState(VK_UP) & 0x8000) cur |= 0x0800; // UP
         if ((GetAsyncKeyState(VK_OEM_PLUS) & 0x8000) || (GetAsyncKeyState('E') & 0x8000)) cur |= 0x1000; // PLUS
         if ((GetAsyncKeyState(VK_OEM_MINUS) & 0x8000) || (GetAsyncKeyState('Q') & 0x8000)) cur |= 0x0010; // MINUS
+        { // stato tasti runtime -> layout libogc tuxedo
+            uint16_t pad = g_Memory.ios.btPadInput[0].buttons;
+            if (pad & 0x0800) cur |= 0x0008; // A
+            if (pad & 0x0400) cur |= 0x0004; // B
+            if (pad & 0x0200) cur |= 0x0002; // ONE
+            if (pad & 0x0100) cur |= 0x0001; // TWO
+            if (pad & 0x1000) cur |= 0x0010; // MINUS
+            if (pad & 0x0010) cur |= 0x1000; // PLUS
+            if (pad & 0x8000) cur |= 0x0080; // HOME
+            if (pad & 0x0001) cur |= 0x0100; // LEFT
+            if (pad & 0x0002) cur |= 0x0200; // RIGHT
+            if (pad & 0x0004) cur |= 0x0400; // DOWN
+            if (pad & 0x0008) cur |= 0x0800; // UP
+        }
 
         ctx->r[3] = (ctx->r[3] == 0) ? cur : 0;
         return true;
@@ -614,10 +654,9 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         ctx->r[3] = 0;
         return true;
 )HK");
-    emitHook("dsp_init", "DSP_Init", R"HK(        Log("[DSP] Hook DSP_Init bypass: DSP pronto");
-        g_Memory.dspMailReady = true;
-        ctx->r[3] = 0;
-        return true;
+    emitHook("dsp_init", "DSP_Init: originale (registra handler IRQ DSP nel guest)", R"HK(        // NON bypassare: DSP_Init registra l'handler degli IRQ DSP e avvia la mailbox;
+        // senza, le callback audio (AESND/AX) non vengono mai sbloccate.
+        return false;
 )HK");
     emitHook("gx_drawdone", "GX_DrawDone / GX_WaitDrawDone: esecuzione sincrona su host", R"HK(        g_Memory.gx.peStatus |= 0x000Cu;
         return true;

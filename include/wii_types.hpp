@@ -251,4 +251,105 @@ inline uint32_t ViFieldSourceLine(uint32_t fieldRow, bool isTop) {
     return fieldRow * 2u + (isTop ? 0u : 1u);
 }
 
+// Presentazione di un XFB interlacciato *a campo singolo*, cioe' il caso normale in cui
+// entrambi i campi vivono nello stesso buffer (libogc: TFBL == BFBL): il frame completo e'
+// gia' in memoria e sono il VI (o Dolphin) a comporre i due campi.
+enum class XfbDeinterlace : uint8_t {
+    Weave = 0, // default: frame intero 1:1, nessuna riga scartata (comportamento Dolphin)
+    Bob   = 1  // opzionale: raddoppia le righe del solo campo corrente (niente righe nere)
+};
+
+inline XfbDeinterlace ParseXfbDeinterlace(const std::string& value, bool* ok = nullptr) {
+    std::string v;
+    for (char c : value) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        v += (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    }
+    const bool weave = (v.empty() || v == "0" || v == "weave" || v == "off" || v == "none" ||
+                        v == "auto" || v == "progressivo" || v == "progressive");
+    const bool bob = (v == "1" || v == "bob" || v == "linea" || v == "line" || v == "doubling");
+    if (ok) *ok = (weave || bob);
+    return bob ? XfbDeinterlace::Bob : XfbDeinterlace::Weave;
+}
+
+// Riga sorgente nel buffer XFB per la riga `outRow` di un frame interlacciato a campo
+// singolo. In Weave la mappatura e' 1:1 (tutte le righe, entrambi i campi); in Bob ogni
+// riga del campo corrente viene duplicata su due righe di uscita.
+inline uint32_t ViFrameSourceLine(uint32_t outRow, uint32_t fbHeight, XfbDeinterlace mode, bool topField) {
+    if (fbHeight == 0) return 0;
+    uint32_t src = outRow;
+    if (mode == XfbDeinterlace::Bob) src = ViFieldSourceLine(outRow >> 1, topField);
+    return (src < fbHeight) ? src : (fbHeight - 1u);
+}
+
+// Converte un XFB YUYV 4:2:2 in RGBA8 con R nel byte basso (layout dell'upload D3D12).
+// `dst` ha `dstStrideWords` uint32 per riga; le righe scritte sono quelle del frame
+// (fbHeight) oppure meta' in fieldMode (il solo campo corrente). Nessuna riga viene
+// riempita di nero: vedere ViFrameSourceLine per la differenza weave/bob.
+// Ritorna il numero di righe scritte.
+inline uint32_t ConvertXfbToRgba(const uint8_t* xfb, uint32_t fbWidth, uint32_t fbHeight,
+                                 uint32_t* dst, uint32_t dstStrideWords,
+                                 bool fieldMode, bool fieldIsTop,
+                                 XfbDeinterlace mode, bool topField) {
+    if (!xfb || !dst || fbWidth == 0u || fbHeight == 0u) return 0u;
+    const uint32_t rows = fieldMode ? ViFieldRows(fbHeight) : fbHeight;
+    const bool bob = (!fieldMode && mode == XfbDeinterlace::Bob);
+    const size_t srcStride = (size_t)fbWidth * 2u;
+    for (uint32_t y = 0; y < rows; ++y) {
+        const uint32_t srcRow = fieldMode ? ViFieldSourceLine(y, fieldIsTop)
+                               : bob ? ViFrameSourceLine(y, fbHeight, XfbDeinterlace::Bob, topField)
+                                     : y;
+        const uint8_t* q = xfb + (size_t)srcRow * srcStride;
+        uint32_t* pDst = dst + (size_t)y * (size_t)dstStrideWords;
+        for (uint32_t x = 0; x + 1u < fbWidth; x += 2u) {
+            const uint32_t y0 = q[0];
+            const uint32_t u  = q[1];
+            const uint32_t y1 = q[2];
+            const uint32_t v  = q[3];
+            q += 4;
+            if ((y0 | u | y1 | v) == 0) { // memoria non inizializzata: nero pieno
+                pDst[x]     = 0xFF000000u;
+                pDst[x + 1] = 0xFF000000u;
+                continue;
+            }
+            int c0 = (int)y0 - 16; if (c0 < 0) c0 = 0;
+            int c1 = (int)y1 - 16; if (c1 < 0) c1 = 0;
+            const int d = (int)u - 128;
+            const int e = (int)v - 128;
+            const int cb = 516 * d + 128;
+            const int cg = -100 * d - 208 * e + 128;
+            const int cr = 409 * e + 128;
+            auto Clamp8 = [](int v8) -> uint32_t {
+                return (uint32_t)((v8 < 0) ? 0 : ((v8 > 255) ? 255 : v8));
+            };
+            const int y0c = 298 * c0;
+            pDst[x] = 0xFF000000u |
+                      (Clamp8((y0c + cb) >> 8) << 16) |
+                      (Clamp8((y0c + cg) >> 8) << 8) |
+                       Clamp8((y0c + cr) >> 8);
+            const int y1c = 298 * c1;
+            pDst[x + 1] = 0xFF000000u |
+                          (Clamp8((y1c + cb) >> 8) << 16) |
+                          (Clamp8((y1c + cg) >> 8) << 8) |
+                           Clamp8((y1c + cr) >> 8);
+        }
+        if ((fbWidth & 1u) != 0u) {
+            // Larghezza dispari: l'ultimo pixel ha la crominanza nel byte successivo alla
+            // riga (gruppo YUYV troncato), quindi si usa solo la luma con croma neutra:
+            // resta visibile invece di diventare nero e non legge oltre il buffer.
+            const uint32_t x = fbWidth - 1u;
+            const uint32_t yy = xfb[(size_t)srcRow * srcStride + (size_t)x * 2u];
+            if (yy == 0u) {
+                pDst[x] = 0xFF000000u;
+            } else {
+                int c = (int)yy - 16; if (c < 0) c = 0;
+                const uint32_t v8 = (uint32_t)((298 * c + 128) >> 8);
+                const uint32_t g8 = (v8 > 255u) ? 255u : v8;
+                pDst[x] = 0xFF000000u | (g8 << 16) | (g8 << 8) | g8;
+            }
+        }
+    }
+    return rows;
+}
+
 } // namespace WiiPort
