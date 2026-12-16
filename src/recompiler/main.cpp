@@ -106,6 +106,9 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         for (const auto& kv : libogc.optionalImports) {
             std::cout << "[LIBOGC]   opzionale   : " << kv.first << " (" << kv.second << ")\n";
         }
+        for (const auto& kv : libogc.inlinedImports) {
+            std::cout << "[LIBOGC]   inlined     : " << kv.first << " (" << kv.second << ")\n";
+        }
         if (libogc.libcHeapMode == "hle") {
             std::cout << "[LIBOGC] allocatore libc: HLE (malloc/free/calloc/sbrk_r agganciate)\n";
         } else if (!libogc.libcHeapMissing.empty()) {
@@ -209,6 +212,8 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     // 3. VIDEO_WaitVSync: per giochi libogc usa firma/euristica. Sui giochi retail RVL_SDK,
     //    l'interrupt VI reale sveglia OSSleepThread(&retraceQueue) in modo nativo!
     uint32_t waitVSyncAddr = libogc.Get("video_waitvsync");
+    const bool waitVSyncInlined = libogc.IsInlined("video_waitvsync");
+    if (waitVSyncInlined) waitVSyncAddr = 0; // inlined: il guest polla il registro beam da solo, nessun hook di sostituzione
     int32_t  retraceCountOff = 0;
     if (waitVSyncAddr != 0) {
         if (!FindR13Load(dol, waitVSyncAddr, 32, -1, retraceCountOff)) retraceCountOff = 0;
@@ -240,6 +245,8 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     if (waitVSyncAddr != 0) {
         std::cout << "[VIDEO] Rilevata funzione VIDEO_WaitVSync a " << H(waitVSyncAddr) << "\n";
         lifter.discoveredFunctions.insert(waitVSyncAddr);
+    } else if (waitVSyncInlined) {
+        std::cout << "[VIDEO] VIDEO_WaitVSync inlined nel DOL: il guest attende il beam da solo (registri VI), nessun hook.\n";
     } else {
         std::cout << "[VIDEO] ATTENZIONE: VIDEO_WaitVSync non trovata, il gioco potrebbe bloccarsi in attesa del VSync.\n";
     }
@@ -539,9 +546,17 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 )HK");
     // VIDEO_SetNextFramebuffer: cattura soltanto l'indirizzo XFB (validato) e lascia eseguire la
     // funzione originale, che aggiorna da sola le strutture interne di libogc.
-    emitHook("video_setnextfb", "Cattura l'indirizzo XFB", R"HK(        g_Memory.SetXfbAddress(ctx->r[3], "VIDEO_SetNextFramebuffer");
+    if (libogc.IsInlined("video_setnextfb")) {
+        // Variante inlined: addr punta alla funzione contenente, r3 non e' l'XFB. Solo
+        // diagnostica: lo store TFBL/BFBL vero viene catturato dalla decode dei registri VI.
+        emitHookAt(libogc.Get("video_setnextfb"), "video_setnextfb", "Diagnostica (variante inlined)", R"HK(        Log("[DIAG] VIDEO_SetNextFramebuffer inlined: XFB via registri VI_TFBL/BFBL");
         return false;
 )HK");
+    } else {
+        emitHook("video_setnextfb", "Cattura l'indirizzo XFB", R"HK(        g_Memory.SetXfbAddress(ctx->r[3], "VIDEO_SetNextFramebuffer");
+        return false;
+)HK");
+    }
 
     // ---- arena / sistema ----
     emitHook("arena1lo", "SYS_GetArena1Lo: parte dopo il bss del DOL", R"HK(        ctx->r[3] = g_Memory.arenaLo;

@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "libogc_cluster.hpp"
+#include "dol_loader.hpp"
+#include "libogc_resolver.hpp"
 
 using namespace WiiPort;
 
@@ -102,6 +104,43 @@ void TestUnrelatedHooksSurvive() {
     CHECK(res.Get("printf") == printfAddr);
 }
 
+// Varianti inlined di VIDEO_SetNextFramebuffer / VIDEO_WaitVSync (stile cube.dol):
+// store TFBL/BFBL con oris 0x1000 e poll beam 0xCC00202C dentro funzioni contenitrici.
+// Devono risultare riconosciute e marcate inlined (nessun hook distruttivo sul contenitore).
+void TestInlinedVideoVariants() {
+    const uint32_t kBase = 0x80004000;
+    const uint32_t words[] = {
+        // funzione A (contenitore setnextfb): stwu; oris x2; stw; lwz; stw; blr
+        0x9421FFE0, 0x654A1000, 0x65291000, 0x91480000, 0x8141015C, 0x912A0000, 0x4E800020,
+        // funzione B (contenitore waitvsync): stwu; lis r26,0xCC00; ori r26,0x202C;
+        // lhz; clrlwi filler; lhz; bc indietro; blr
+        0x9421FFE0, 0x3F40CC00, 0x635A202C, 0xA15A0000, 0x552A043E, 0xA15A0000, 0x4081FFF8, 0x4E800020,
+    };
+    DolExecutable dol;
+    dol.entryPoint = kBase;
+    DolSection sec;
+    sec.offset = 0x100;
+    sec.address = kBase;
+    sec.isText = true;
+    sec.size = (uint32_t)sizeof(words);
+    sec.data.resize(sizeof(words));
+    for (size_t i = 0; i < sizeof(words) / 4; ++i) {
+        sec.data[i * 4 + 0] = (uint8_t)(words[i] >> 24);
+        sec.data[i * 4 + 1] = (uint8_t)(words[i] >> 16);
+        sec.data[i * 4 + 2] = (uint8_t)(words[i] >> 8);
+        sec.data[i * 4 + 3] = (uint8_t)(words[i]);
+    }
+    dol.sections.push_back(sec);
+
+    LibogcResolveResult res = ResolveLibogcSymbols(dol);
+    CHECK(res.Has("video_setnextfb"));
+    CHECK(res.IsInlined("video_setnextfb"));
+    CHECK(res.Get("video_setnextfb") == kBase);
+    CHECK(res.Has("video_waitvsync"));
+    CHECK(res.IsInlined("video_waitvsync"));
+    CHECK(res.Get("video_waitvsync") == kBase + 7 * 4);
+}
+
 } // namespace
 
 int main() {
@@ -109,6 +148,7 @@ int main() {
     TestIncompleteClusterFallsBackToGuest();
     TestNoClusterLeavesEverythingAlone();
     TestUnrelatedHooksSurvive();
+    TestInlinedVideoVariants();
     std::printf("ALL LIBOGC RESOLVER TESTS PASSED\n");
     return 0;
 }

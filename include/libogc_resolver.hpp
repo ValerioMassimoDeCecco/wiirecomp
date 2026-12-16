@@ -992,6 +992,100 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
         }
     }
 
+    // 27b. Varianti inlined di VIDEO_SetNextFramebuffer / VIDEO_WaitVSync (es. cube.dol:
+    //      libogc compilato con inlining aggressivo, le due funzioni non esistono come
+    //      funzioni separate ma come blocchi dentro main). addr[] punta alla funzione
+    //      contenente e la chiave viene marcata inlinedImports: nessun hook distruttivo,
+    //      XFB e vsync sono gia' gestiti dalla decode MMIO dei registri VI del runtime.
+    {
+        auto FindContainingFunction = [&](const std::vector<uint32_t>& w, size_t idx) -> uint32_t {
+            size_t cur = idx;
+            while (cur > 0) {
+                if ((w[cur] & 0xFFFF0000) == 0x94210000) return (uint32_t)cur; // stwu (prologo)
+                if (w[cur] == 0x4E800020) return (uint32_t)(cur + 1);          // blr: inizio subito dopo
+                --cur;
+            }
+            return (w[cur] & 0xFFFF0000) == 0x94210000 ? (uint32_t)cur : 0;
+        };
+        auto HexAddr = [](uint32_t a) {
+            const char* digits = "0123456789ABCDEF";
+            std::string s = "0x";
+            for (int sh = 28; sh >= 0; sh -= 4) s += digits[(a >> sh) & 0xF];
+            return s;
+        };
+        auto IsOris1000 = [](uint32_t w) {
+            uint32_t op = w >> 26;
+            return (op == 24 || op == 25) && ((w >> 21) & 0x1F) == ((w >> 16) & 0x1F) && (w & 0xFFFF) == 0x1000; // ori/oris rX,rX,0x1000 (bit POFF di TFBL/BFBL)
+        };
+        if (!res.Has("video_setnextfb")) {
+            for (const auto& sc : secs) {
+                bool done = false;
+                for (size_t i = 0; i + 6 <= sc.w.size() && !done; ++i) {
+                    if (!IsOris1000(sc.w[i])) continue;
+                    for (size_t j = i + 1; j <= i + 4 && j < sc.w.size() && !done; ++j) {
+                        if (!IsOris1000(sc.w[j])) continue;
+                        int stores = 0;
+                        for (size_t k = j + 1; k <= j + 4 && k < sc.w.size(); ++k) {
+                            if ((sc.w[k] >> 26) == 36 && (sc.w[k] & 0xFFFF) == 0) ++stores; // stw rA,0(rB)
+                        }
+                        if (stores >= 2) {
+                            uint32_t fnIdx = FindContainingFunction(sc.w, i);
+                            if (fnIdx != 0 || (sc.w[0] & 0xFFFF0000) == 0x94210000) {
+                                uint32_t fnAddr = sc.base + fnIdx * 4;
+                                MarkResolved("video_setnextfb", fnAddr);
+                                res.inlinedImports["video_setnextfb"] =
+                                    "variante inlined (store VI_TFBL/VI_BFBL) in funzione a " +
+                                    HexAddr(fnAddr) + ": XFB catturato dai registri VI";
+                                done = true;
+                            }
+                        }
+                    }
+                }
+                if (done) break;
+            }
+        }
+        if (!res.Has("video_waitvsync")) {
+            for (const auto& sc : secs) {
+                bool done = false;
+                for (size_t p = 0; p + 1 < sc.w.size() && !done; ++p) {
+                    uint32_t wp = sc.w[p];
+                    if (!(((wp & 0xFC00FFFF) == 0x6000202C || (wp & 0xFC00FFFF) == 0x3800202C) &&
+                          ((wp >> 21) & 0x1F) == ((wp >> 16) & 0x1F))) continue;
+                    uint32_t rd = (wp >> 21) & 0x1F;
+                    bool hasLis = false;
+                    for (size_t q = (p > 16 ? p - 16 : 0); q < p; ++q) {
+                        if ((sc.w[q] & 0xFC1FFFFF) == 0x3C00CC00 && ((sc.w[q] >> 21) & 0x1F) == rd) { hasLis = true; break; }
+                    }
+                    if (!hasLis) continue;
+                    int lhzCount = 0;
+                    bool backwardBranch = false;
+                    for (size_t k = p + 1; k < sc.w.size() && k <= p + 0x300; ++k) {
+                        uint32_t wk = sc.w[k];
+                        if ((wk >> 26) == 40 && ((wk >> 16) & 0x1F) == rd && (wk & 0xFFFF) == 0) ++lhzCount;
+                        if ((wk >> 26) == 16) {
+                            int32_t bd = (int32_t)(wk & 0x0000FFFC);
+                            if (bd & 0x8000) bd |= (int32_t)0xFFFF0000;
+                            int64_t tgt = (int64_t)(sc.base + (uint32_t)k * 4) + bd - (int64_t)sc.base;
+                            if (bd < 0 && tgt >= 0 && (size_t)tgt < k * 4) backwardBranch = true;
+                        }
+                    }
+                    if (lhzCount >= 2 && backwardBranch) {
+                        uint32_t fnIdx = FindContainingFunction(sc.w, p);
+                        if (fnIdx != 0 || (sc.w[0] & 0xFFFF0000) == 0x94210000) {
+                            uint32_t fnAddr = sc.base + fnIdx * 4;
+                            MarkResolved("video_waitvsync", fnAddr);
+                            res.inlinedImports["video_waitvsync"] =
+                                "variante inlined (poll beam VI 0xCC00202C) in funzione a " +
+                                HexAddr(fnAddr) + ": nessun hook, il guest attende da solo";
+                            done = true;
+                        }
+                    }
+                }
+                if (done) break;
+            }
+        }
+    }
+
     // 27. Riconoscimento moduli opzionali non linkati nel DOL
     // Alcuni homebrew non usano threading, console testo o GX; se il compilatore/linker
     // non ha incluso tali funzioni nel DOL, vengono rimosse da missing.

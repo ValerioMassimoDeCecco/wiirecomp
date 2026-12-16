@@ -23,6 +23,11 @@ struct LibogcResolveResult {
     bool IsOptionalImport(const std::string& key) const { return optionalImports.count(key) != 0; }
     std::map<std::string, std::string> optionalImports; // chiave -> perche' resta al guest
 
+    bool IsInlined(const std::string& key) const { return inlinedImports.count(key) != 0; }
+    // Chiavi riconosciute solo come blocco inlined dentro un'altra funzione (addr punta
+    // alla funzione contenente): nessun hook distruttivo, il runtime gestisce via registri VI.
+    std::map<std::string, std::string> inlinedImports; // chiave -> descrizione della variante
+
     bool Has(const std::string& key) const { return addr.count(key) != 0; }
     uint32_t Get(const std::string& key) const { auto it = addr.find(key); return it == addr.end() ? 0 : it->second; }
 };
