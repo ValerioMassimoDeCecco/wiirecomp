@@ -1,3 +1,10 @@
+// Le macro min/max di windows.h (windef.h) spaccano ogni std::max/std::min:
+// C2589 "'(': illegal token on right side of '::'". Stesso pattern degli
+// header del repo (wii_runtime.hpp & co.), che NOMINMAX devono vederlo
+// prima di includere <windows.h>.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
