@@ -269896,6 +269896,7 @@ void Func_0x800E74F0(PPCContext* ctx) {
 
 // Registrazione della Global Dispatch Table
 void InitializeGameDispatchTable() {
+    Log("[PHASE] InitializeGameDispatchTable: registrazione funzioni...");
     g_Memory.RegisterFunction(0x80005F34, &Func_0x80005F34);
     g_Memory.RegisterFunction(0x800061D0, &Func_0x800061D0);
     g_Memory.RegisterFunction(0x80006284, &Func_0x80006284);
@@ -273537,6 +273538,7 @@ void InitializeGameDispatchTable() {
     g_Memory.RegisterFunction(0x800E73A0, &Func_0x800E73A0);
     g_Memory.RegisterFunction(0x800E7410, &Func_0x800E7410);
     g_Memory.RegisterFunction(0x800E74F0, &Func_0x800E74F0);
+    Log("[PHASE] InitializeGameDispatchTable: registrate " + std::to_string(g_Memory.registeredFunctionCount) + " funzioni");
 }
 
 // Variabili SDA di libogc relative all'arena MEM1
@@ -273551,22 +273553,30 @@ static void ApplyInitialSdaPatches(uint32_t r13) {
 }
 
 int StartRecompiledGame() {
+    Log("[PHASE] StartRecompiledGame: avvio");
     // Il percorso del gioco non e' cotto nel codice generato: argv[1], poi WII_GAME_PATH.
     std::string gamePath;
     if (__argc >= 2) gamePath = __argv[1];
     if (gamePath.empty()) {
         if (const char* env = std::getenv("WII_GAME_PATH")) gamePath = env;
     }
+    Log("[PHASE] StartRecompiledGame: caricamento gioco (path='" + gamePath + "')...");
     // Se gamePath e' vuoto, LoadDol usa game_path.txt (scritto dalla GUI) o boot.dol.
     if (!g_Memory.LoadDol(gamePath)) {
         Log("[NATIVE] Nessun gioco caricato: passa il percorso come primo argomento, imposta WII_GAME_PATH o usa la GUI.");
         return 1;
     }
+    Log("[PHASE] StartRecompiledGame: gioco caricato, inizializzo dispatch table...");
     InitializeGameDispatchTable();
+    Log("[PHASE] StartRecompiledGame: dispatch table pronta");
     if (const char* relName = std::getenv("WII_REL_MODULE")) {
-        if (relName[0]) LoadRelModuleFromDisc(relName);
+        if (relName[0]) {
+            Log(std::string("[PHASE] Caricamento modulo REL: ") + relName);
+            LoadRelModuleFromDisc(relName);
+        }
     }
     LogConsole("[HOOKS] Funzioni libogc agganciate: 0/41");
+    Log("[PHASE] StartRecompiledGame: hook runtime registrati");
     static uint32_t s_NativeHeap = ((std::max)(0x80600000u, g_Memory.arenaLo + 0x00100000u) + 31u) & ~31u;
     static bool s_SysInitDone = false;
     static auto nativeAlloc = [](uint32_t align, uint32_t sz, bool zero) -> uint32_t {
@@ -273621,11 +273631,14 @@ int StartRecompiledGame() {
         return false;
     });
 
+    Log("[PHASE] StartRecompiledGame: preparazione contesto CPU e fiber...");
     PPCContext& ctx = g_GameContext;
     g_Memory.EnsureBootFiber();
     ctx.Reset();
     ctx.r[1] = 0x81700000;
+    Log("[PHASE] StartRecompiledGame: contesto CPU pronto, avvio crt0...");
     Log("[NATIVE] Esecuzione crt0 / bootstrap / SYS_Init a 0x80006310");
     Func_0x80006310(&ctx);
+    Log("[PHASE] StartRecompiledGame: bootstrap completato, ritorno 0");
     return 0;
 }

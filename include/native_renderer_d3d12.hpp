@@ -129,6 +129,7 @@ public:
     UINT64 fenceValue = 0;
 
     bool CreateXfbPipeline() {
+        Log("[D3D12] Pipeline XFB: creazione root signature...");
         // 1. Root Signature con 1 SRV (t0), 1 Root Constant (b0, 4 float) e 1 Static Sampler (s0)
         D3D12_DESCRIPTOR_RANGE range = {};
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -170,17 +171,23 @@ public:
         if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signatureBlob, &errorBlob))) {
             if (errorBlob) {
                 std::cerr << "[D3D12] Errore serializzazione Root Signature: " << (char*)errorBlob->GetBufferPointer() << "\n";
+                Log(std::string("[D3D12] Errore serializzazione Root Signature: ") + (char*)errorBlob->GetBufferPointer());
                 errorBlob->Release();
+            } else {
+                Log("[D3D12] Errore serializzazione Root Signature");
             }
             return false;
         }
         if (FAILED(device->CreateRootSignature(0, signatureBlob->GetBufferPointer(), signatureBlob->GetBufferSize(), IID_PPV_ARGS(&rootSignature)))) {
             signatureBlob->Release();
+            Log("[D3D12] CreateRootSignature fallita");
             return false;
         }
         signatureBlob->Release();
+        Log("[D3D12] Root signature creata");
 
         // 2. Compilazione Shaders HLSL per Fullscreen Quad
+        Log("[D3D12] Compilazione shader XFB (VS/PS)...");
         const char* xfbShaderCode = R"(
             cbuffer XfbScale : register(b0) {
                 float2 u_UvScale;
@@ -224,17 +231,21 @@ public:
         ID3DBlob* psBlob = nullptr;
         HRESULT hr = D3DCompile(xfbShaderCode, strlen(xfbShaderCode), nullptr, nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vsBlob, &errorBlob);
         if (FAILED(hr)) {
-            if (errorBlob) { std::cerr << "[D3D12] VS Compile error: " << (char*)errorBlob->GetBufferPointer() << "\n"; errorBlob->Release(); }
+            if (errorBlob) { std::cerr << "[D3D12] VS Compile error: " << (char*)errorBlob->GetBufferPointer() << "\n"; Log(std::string("[D3D12] VS Compile error: ") + (char*)errorBlob->GetBufferPointer()); errorBlob->Release(); }
+            else Log("[D3D12] VS Compile error");
             return false;
         }
         hr = D3DCompile(xfbShaderCode, strlen(xfbShaderCode), nullptr, nullptr, nullptr, "PSMain", "ps_5_0", 0, 0, &psBlob, &errorBlob);
         if (FAILED(hr)) {
-            if (errorBlob) { std::cerr << "[D3D12] PS Compile error: " << (char*)errorBlob->GetBufferPointer() << "\n"; errorBlob->Release(); }
+            if (errorBlob) { std::cerr << "[D3D12] PS Compile error: " << (char*)errorBlob->GetBufferPointer() << "\n"; Log(std::string("[D3D12] PS Compile error: ") + (char*)errorBlob->GetBufferPointer()); errorBlob->Release(); }
+            else Log("[D3D12] PS Compile error");
             vsBlob->Release();
             return false;
         }
+        Log("[D3D12] Shader XFB compilati");
 
         // 3. Pipeline State Object (PSO)
+        Log("[D3D12] Creazione PSO XFB...");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
         psoDesc.pRootSignature = rootSignature;
         psoDesc.VS = { vsBlob->GetBufferPointer(), vsBlob->GetBufferSize() };
@@ -251,14 +262,16 @@ public:
         hr = device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pipelineState));
         vsBlob->Release();
         psBlob->Release();
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) { Log("[D3D12] CreateGraphicsPipelineState fallita"); return false; }
+        Log("[D3D12] PSO XFB creato");
 
         // 4. Descriptor Heap per SRV (Shader-Visible)
         D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
         srvHeapDesc.NumDescriptors = 1;
         srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)))) return false;
+        if (FAILED(device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)))) { Log("[D3D12] Creazione SRV heap fallita"); return false; }
+        Log("[D3D12] SRV heap creato");
 
         // 5. Creazione XFB 2D Texture (fino a 720x576 RGBA8 per NTSC/PAL)
         static constexpr uint32_t MAX_XFB_TEX_W = 720;
@@ -282,7 +295,8 @@ public:
         if (FAILED(device->CreateCommittedResource(
             &defaultHeapProps, D3D12_HEAP_FLAG_NONE,
             &texDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            nullptr, IID_PPV_ARGS(&xfbTexture)))) return false;
+            nullptr, IID_PPV_ARGS(&xfbTexture)))) { Log("[D3D12] Creazione texture XFB fallita"); return false; }
+        Log("[D3D12] Texture XFB 720x576 creata");
 
         // SRV per la texture
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
@@ -291,8 +305,10 @@ public:
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDesc.Texture2D.MipLevels = 1;
         device->CreateShaderResourceView(xfbTexture, &srvDesc, srvHeap->GetCPUDescriptorHandleForHeapStart());
+        Log("[D3D12] SRV texture XFB creata");
 
         // 6. Creazione Upload Buffer per la texture
+        Log("[D3D12] Creazione upload buffer XFB...");
         D3D12_HEAP_PROPERTIES uploadHeapProps = {};
         uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
 
@@ -309,8 +325,8 @@ public:
         if (FAILED(device->CreateCommittedResource(
             &uploadHeapProps, D3D12_HEAP_FLAG_NONE,
             &uploadDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
-            nullptr, IID_PPV_ARGS(&xfbUpload)))) return false;
-
+            nullptr, IID_PPV_ARGS(&xfbUpload)))) { Log("[D3D12] Creazione upload buffer XFB fallita"); return false; }
+        Log("[D3D12] Upload buffer XFB creato");
         return true;
     }
 
@@ -318,12 +334,16 @@ public:
         hwnd = windowHandle;
         width = w;
         height = h;
+        Log("[D3D12] Inizializzazione renderer " + std::to_string(w) + "x" + std::to_string(h) + "...");
 
         // 1. Creazione Factory DXGI & Device D3D12
-        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+        Log("[D3D12] Creazione DXGI factory...");
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { Log("[D3D12] CreateDXGIFactory1 fallita"); return false; }
+        Log("[D3D12] Creazione device D3D12 hardware (feature level 11_0)...");
         HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
         if (FAILED(hr)) {
             std::cout << "[D3D12] Hardware device non disponibile, fallback su software WARP adapter...\n";
+            Log("[D3D12] Hardware device non disponibile, fallback WARP...");
             IDXGIAdapter* warpAdapter = nullptr;
             if (SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warpAdapter)))) {
                 hr = D3D12CreateDevice(warpAdapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
@@ -332,15 +352,24 @@ public:
         }
         if (FAILED(hr) || !device) {
             std::cerr << "[D3D12] Creazione D3D12 device fallita (HRESULT: 0x" << std::hex << hr << std::dec << ")\n";
+            {
+                char ebuf[96];
+                snprintf(ebuf, sizeof(ebuf), "[D3D12] Creazione D3D12 device fallita (HRESULT: 0x%08lX)", (unsigned long)hr);
+                Log(ebuf);
+            }
             return false;
         }
+        Log("[D3D12] Device D3D12 creato");
 
         // 2. Creazione Command Queue
+        Log("[D3D12] Creazione command queue...");
         D3D12_COMMAND_QUEUE_DESC queueDesc = {};
         queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&commandQueue)))) return false;
+        if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&commandQueue)))) { Log("[D3D12] CreateCommandQueue fallita"); return false; }
+        Log("[D3D12] Command queue creata");
 
         // 3. Creazione Swap Chain a doppio buffer
+        Log("[D3D12] Creazione swap chain " + std::to_string(w) + "x" + std::to_string(h) + "...");
         DXGI_SWAP_CHAIN_DESC1 scDesc = {};
         scDesc.BufferCount = 2;
         scDesc.Width = width;
@@ -352,34 +381,42 @@ public:
 
         IDXGISwapChain1* tempSwapChain = nullptr;
         if (FAILED(factory->CreateSwapChainForHwnd(commandQueue, hwnd, &scDesc, nullptr, nullptr, &tempSwapChain))) {
+            Log("[D3D12] CreateSwapChainForHwnd fallita");
             return false;
         }
         swapChain = static_cast<IDXGISwapChain3*>(tempSwapChain);
         frameIndex = swapChain->GetCurrentBackBufferIndex();
+        Log("[D3D12] Swap chain creata");
 
         // 4. Creazione RTV Heap
+        Log("[D3D12] Creazione RTV heap...");
         D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
         rtvHeapDesc.NumDescriptors = 2;
         rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        if (FAILED(device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)))) return false;
+        if (FAILED(device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)))) { Log("[D3D12] Creazione RTV heap fallita"); return false; }
 
         UINT rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle(rtvHeap->GetCPUDescriptorHandleForHeapStart());
 
         for (UINT n = 0; n < 2; n++) {
-            if (FAILED(swapChain->GetBuffer(n, IID_PPV_ARGS(&renderTargets[n])))) return false;
+            if (FAILED(swapChain->GetBuffer(n, IID_PPV_ARGS(&renderTargets[n])))) { Log("[D3D12] GetBuffer fallita"); return false; }
             device->CreateRenderTargetView(renderTargets[n], nullptr, rtvHandle);
             rtvHandle.ptr += rtvDescriptorSize;
         }
+        Log("[D3D12] RTV heap e render target pronti");
 
         // 5. Command Allocator & List
-        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&commandAllocator)))) return false;
-        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, commandAllocator, nullptr, IID_PPV_ARGS(&commandList)))) return false;
+        Log("[D3D12] Creazione command allocator/list...");
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&commandAllocator)))) { Log("[D3D12] CreateCommandAllocator fallita"); return false; }
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, commandAllocator, nullptr, IID_PPV_ARGS(&commandList)))) { Log("[D3D12] CreateCommandList fallita"); return false; }
         commandList->Close();
+        Log("[D3D12] Command allocator/list pronti");
 
         // 6. Fence per la sincronizzazione CPU-GPU
-        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
+        Log("[D3D12] Creazione fence...");
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) { Log("[D3D12] CreateFence fallita"); return false; }
         fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+        Log("[D3D12] Fence pronta");
 
         // 7. Pipeline grafica per XFB (External Framebuffer / libogc video)
         if (!CreateXfbPipeline()) {
@@ -397,6 +434,7 @@ public:
     bool Resize(uint32_t w, uint32_t h) {
         if (!device || !swapChain || !rtvHeap || w == 0 || h == 0) return false;
         if (w == width && h == height) return true;
+        Log("[D3D12] Resize backbuffer: " + std::to_string(width) + "x" + std::to_string(height) + " -> " + std::to_string(w) + "x" + std::to_string(h));
         // Attendi il completamento dei comandi in volo prima di ridimensionare.
         if (fence && fenceEvent) {
             const UINT64 cur = fenceValue;

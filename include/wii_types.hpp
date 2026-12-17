@@ -52,6 +52,13 @@ inline std::string HexStr(uint32_t val) {
     return std::string(buf);
 }
 
+#ifndef WII_BUILD_COMMIT
+#define WII_BUILD_COMMIT unknown
+#endif
+#define WII_STR_IMPL(x) #x
+#define WII_STR(x) WII_STR_IMPL(x)
+inline std::string BuildCommit() { return WII_STR(WII_BUILD_COMMIT); }
+
 
 inline uint64_t GetTimeBaseTicks() {
     static LARGE_INTEGER freq;

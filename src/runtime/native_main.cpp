@@ -40,6 +40,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
     switch (uMsg) {
         case WM_SIZE:
             if (wParam != SIZE_MINIMIZED) {
+                Log("[WINDOW] WM_SIZE " + std::to_string((uint32_t)LOWORD(lParam)) + "x" + std::to_string((uint32_t)HIWORD(lParam)));
                 g_Renderer.Resize((uint32_t)LOWORD(lParam), (uint32_t)HIWORD(lParam));
             }
             return 0;
@@ -52,6 +53,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_CLOSE:
+            Log("[WINDOW] WM_CLOSE ricevuto");
             if (g_StmPowerDeadlineMs.load() == 0 && g_Memory.ios.TriggerPowerEvent()) {
                 g_StmPowerDeadlineMs.store(GetTickCount64() + 2000ULL);
                 Log("[STM] Pulsante POWER: evento inviato a /dev/stm/eventhook...");
@@ -61,6 +63,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            Log("[WINDOW] WM_DESTROY: chiusura ciclo messaggi");
             g_IsRunning = false;
             PostQuitMessage(0);
             return 0;
@@ -73,6 +76,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 Log("[STM] Pulsante RESET (F9) inviato a /dev/stm/eventhook.");
             }
             if (wParam == VK_F10) {
+                Log("[INPUT] F10: richiesta chiusura runtime");
                 g_IsRunning = false;
                 DestroyWindow(hwnd);
             }
@@ -89,6 +93,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         case WM_MBUTTONDOWN: g_Input.msgMouseM = true; return 0;
         case WM_MBUTTONUP:   g_Input.msgMouseM = false; return 0;
         case WM_KILLFOCUS:
+            Log("[INPUT] WM_KILLFOCUS: reset stato tasti/mouse");
             for (bool& k : g_Input.msgKeys) k = false;
             g_Input.msgMouseL = g_Input.msgMouseR = g_Input.msgMouseM = false;
             return 0;
@@ -193,7 +198,10 @@ static bool SaveXfbBmp(const uint8_t* xfb, const std::string& filename, uint32_t
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     timeBeginPeriod(1);
     // Aggancia la console del processo genitore oppure alloca una nuova console companion
-    if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
+    const bool attachedParent = AttachConsole(ATTACH_PARENT_PROCESS) != FALSE;
+    const bool allocatedConsole = !attachedParent && AllocConsole() != FALSE;
+    const bool hasConsole = attachedParent || allocatedConsole;
+    if (hasConsole) {
         FILE* fp = nullptr;
         freopen_s(&fp, "CONOUT$", "w", stdout);
         freopen_s(&fp, "CONOUT$", "w", stderr);
@@ -202,12 +210,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     // Troncamento iniziale del log file
     FILE* fInit = fopen("native_runtime.log", "w");
+    const bool logTruncated = (fInit != nullptr);
     if (fInit) fclose(fInit);
 
+    Log("[BOOT] ============================================================");
+    Log(std::string("[BOOT] Game_Native build commit: ") + WiiPort::BuildCommit());
+    Log(std::string("[BOOT] Console: ") + (attachedParent ? "agganciata a processo genitore" : (allocatedConsole ? "allocata nuova console" : "nessuna console")));
+    Log(std::string("[BOOT] Log file native_runtime.log: ") + (logTruncated ? "troncato, scrittura verbosa attiva" : "non apribile in scrittura"));
+    Log("[PHASE 0/9] Avvio processo WinMain");
     Log("[MAIN] Avvio Wii Native Windows Runtime (WiiRecomp)...");
 
     // 0. Caricamento Configurazione
-    g_Config.LoadFromFile("config.ini");
+    Log("[PHASE 1/9] Caricamento configurazione");
+    Log("[CONFIG] Ricerca config.ini...");
+    if (!g_Config.LoadFromFile("config.ini")) {
+        Log("[CONFIG] config.ini non trovato: uso valori di default ("
+            + std::to_string(g_Config.windowWidth) + "x" + std::to_string(g_Config.windowHeight) +
+            " extension=" + g_Config.extension + ")");
+    }
     if (auto bt = g_Memory.ios.GetUsbBt()) {
         WiiPort::WiiExtType ext = WiiPort::WII_EXT_NUNCHUK;
         if (g_Config.extension == "classic") ext = WiiPort::WII_EXT_CLASSIC;
@@ -221,6 +241,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         const uint32_t scale = (uint32_t)std::clamp(std::atoi(ssaa), 1, (int)WiiPort::GXCommandProcessor::MAX_INTERNAL_SCALE);
         g_Memory.gx.SetInternalScale(scale);
         if (scale > 1) Log("[GX] Internal supersampling x" + std::to_string(scale));
+        else Log("[GX] WII_SSAA=" + std::string(ssaa) + " -> scala interna " + std::to_string(scale));
+    } else {
+        Log("[GX] WII_SSAA non impostato: scala interna default");
     }
 
     // 0c. Presentazione dell'interlacciato (XFB a campo singolo: TFBL == BFBL).
@@ -283,6 +306,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     }
 
     // 1. Creazione Finestra Win32 Nativa
+    Log("[PHASE 2/9] Creazione finestra Win32 nativa");
     const wchar_t CLASS_NAME[] = L"WiiNativeGameWindow";
 
     WNDCLASSW wc = {};
@@ -292,9 +316,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
 
-    RegisterClassW(&wc);
+    Log("[WINDOW] Registrazione classe finestra...");
+    ATOM classAtom = RegisterClassW(&wc);
+    Log("[WINDOW] RegisterClassW -> atom=" + std::to_string((unsigned)classAtom));
 
     const std::wstring initialTitle = FormatWiimoteWindowTitle(0, false);
+    Log("[WINDOW] CreateWindowExW " + std::to_string(g_Config.windowWidth) + "x" + std::to_string(g_Config.windowHeight) + "...");
     HWND hwnd = CreateWindowExW(
         0, CLASS_NAME, initialTitle.c_str(),
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -303,12 +330,19 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     );
 
     if (!hwnd) {
+        Log("[WINDOW] Creazione finestra fallita: GetLastError=" + std::to_string((unsigned long)GetLastError()));
         Log("[MAIN] Impossibile creare la finestra principale.");
         return 1;
+    }
+    {
+        char hbuf[96];
+        snprintf(hbuf, sizeof(hbuf), "[WINDOW] Finestra creata: hwnd=%p", (void*)hwnd);
+        Log(hbuf);
     }
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
+    Log("[WINDOW] ShowWindow e UpdateWindow completati");
 
     // 2. Inizializzazione Sottosistemi Hardware Windows
     // Backbuffer = client area effettiva (come Dolphin), non la dimensione esterna configurata.
@@ -316,14 +350,26 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     GetClientRect(hwnd, &clientRect);
     const uint32_t clientW = (clientRect.right > clientRect.left) ? (uint32_t)(clientRect.right - clientRect.left) : g_Config.windowWidth;
     const uint32_t clientH = (clientRect.bottom > clientRect.top) ? (uint32_t)(clientRect.bottom - clientRect.top) : g_Config.windowHeight;
+    Log("[WINDOW] Client area: " + std::to_string(clientW) + "x" + std::to_string(clientH));
+
+    Log("[PHASE 3/9] Inizializzazione DirectX 12");
     if (!g_Renderer.Initialize(hwnd, clientW, clientH)) {
+        Log("[D3D12] Inizializzazione DirectX 12 non riuscita, prosecuzione in modalita headless.");
         Log("[MAIN] Inizializzazione DirectX 12 non riuscita, prosecuzione in modalita headless.");
     } else {
         // Disegna subito il primo frame scuro per evitare qualsiasi flash bianco
+        Log("[D3D12] Render primo frame scuro...");
         g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer, nullptr);
+        Log("[D3D12] Primo frame scuro inviato al presenter");
     }
-    g_Audio.Initialize(48000);
+
+    Log("[PHASE 4/9] Inizializzazione audio, input, callback IOS e diagnostica crash");
+    if (!g_Audio.Initialize(48000)) {
+        Log("[AUDIO] Inizializzazione XAudio2 fallita: il gioco prosegue senza audio");
+    }
     g_Audio.SetMasterVolume(g_Config.masterVolume);
+    Log("[AUDIO] Volume master impostato: " + std::to_string(g_Config.masterVolume));
+    Log("[AUDIO] Registrazione callback AI DMA...");
     g_Memory.onAiDma = [](const int16_t* samples, uint32_t sampleCount, uint32_t sampleRate) {
         // AI_VOL: byte basso = L, byte alto = R (0xFF = pieno). aiVol==0 non
         // scritto dal gioco: trattato come unity per non azzerare titoli/homebrew.
@@ -339,7 +385,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         bt->onSpeakerSamples = [](const int16_t* samples, size_t count, uint32_t sampleRate) {
             g_Audio.StreamSpeakerSamples(samples, count, sampleRate);
         };
+        Log("[AUDIO] Callback speaker Wiimote registrata");
     }
+    Log("[AUDIO] Callback AI DMA registrata");
     {
         // Tastiera HID USB virtuale (/dev/usb/oh0 e /dev/usb/hid): report boot
         // da tastiera host (messaggi finestra + stato tasti con focus).
@@ -385,6 +433,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         };
         if (auto oh0 = g_Memory.ios.GetUsbOh0()) oh0->pollKeyboard = kbdReport;
         if (auto hid = g_Memory.ios.GetUsbHid()) hid->pollKeyboard = kbdReport;
+        Log("[INPUT] Callback tastiera USB virtuale (OH0/HID) registrata");
     }
     if (auto stm = g_Memory.ios.GetStm()) {
         stm->onPowerOff = []() {
@@ -395,9 +444,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             Log("[STM] HotReset ricevuto dal titolo su /dev/stm/immediate.");
             g_IsRunning = false;
         };
+        Log("[STM] Callback power/hot-reset registrati");
     }
 
     // Install unhandled exception / terminate diagnostics so silent thread exits are logged
+    Log("[CRASH] Installazione handler SEH e std::terminate...");
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* ep) -> LONG {
         DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
         void* addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
@@ -414,17 +465,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         Log(buf);
         std::abort();
     });
+    Log("[CRASH] Handler SEH e std::terminate installati");
 
     // 3. Avvio del thread CPU (Gioco Wii Ricompilato)
+    Log("[PHASE 5/9] Avvio thread CPU ricompilata");
     std::thread gameThread([]() {
         Log("[NATIVE] Avvio del thread CPU ricompilata...");
         try {
+            Log("[NATIVE] Chiamata StartRecompiledGame()...");
             int rc = StartRecompiledGame();
             char buf[160];
             snprintf(buf, sizeof(buf), "[NATIVE] StartRecompiledGame returned rc=%d guestPC=0x%08X lr=0x%08X",
                 rc, g_GameContext.pc, g_GameContext.lr);
             Log(buf);
             if (rc != 0) {
+                Log("[NATIVE] StartRecompiledGame con codice diverso da zero: richiesta chiusura runtime");
                 g_IsRunning = false;
             }
         } catch (const WiiPort::PPCLongJmpException& lj) {
@@ -438,10 +493,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             Log("[CRASH] Unknown exception in gameThread");
         }
     });
+    Log("[PHASE 5/9] Thread CPU avviato");
 
     // 4. Main Event Loop di Windows & Presenter Grafico / Input Polling
+    Log("[PHASE 6/9] Main loop Win32 / presenter / input");
+    bool firstLoopLogged = false;
+    bool firstFramePresentedLogged = false;
     MSG msg = {};
     while (g_IsRunning) {
+        if (!firstLoopLogged) {
+            firstLoopLogged = true;
+            Log("[LOOP] Primo giro del main loop");
+        }
         const ULONGLONG powerDeadline = g_StmPowerDeadlineMs.load();
         if (powerDeadline != 0 && GetTickCount64() >= powerDeadline) {
             Log("[STM] Timeout attesa shutdown ospite; chiusura runtime.");
@@ -450,6 +513,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         }
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
+                Log("[LOOP] WM_QUIT ricevuto");
                 g_IsRunning = false;
                 break;
             }
@@ -651,6 +715,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                                    xfbHostPtr,
                                    g_Memory.xfbWidth, g_Memory.xfbHeight, presentedSeq,
                                    fieldMode, g_Memory.viCurrentFieldTop);
+            if (!firstFramePresentedLogged) {
+                firstFramePresentedLogged = true;
+                Log("[LOOP] Primo frame guest presentato: XFB " + std::to_string(g_Memory.xfbWidth) + "x" +
+                    std::to_string(g_Memory.xfbHeight) + " seq=" + std::to_string(presentedSeq) +
+                    " fieldMode=" + (fieldMode ? "1" : "0"));
+            }
             g_Prof.usUiRender += ProfUs() - ur0;
             g_Prof.uiFrames++;
             s_LastRenderedXfbSeq = presentedSeq;
@@ -663,11 +733,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         static ULONGLONG s_LastProfTick = s_StartTick;
         static ULONGLONG s_LastBmpTick = s_StartTick;
         if (s_QuitAfterFrames != 0 && g_Prof.xfbCount.load(std::memory_order_relaxed) >= s_QuitAfterFrames) {
+            Log("[LOOP] WII_QUIT_AFTER=" + std::to_string(s_QuitAfterFrames) + " frame raggiunti: uscita");
             g_IsRunning = false;
         }
         if (const char* exMs = std::getenv("WII_EXIT_MS")) {
             ULONGLONG lim = std::strtoull(exMs, nullptr, 10);
             if (lim > 0 && (nowTick - s_StartTick) >= lim) {
+                Log("[LOOP] WII_EXIT_MS=" + std::string(exMs) + " raggiunti: uscita");
                 g_IsRunning = false;
             }
         }
@@ -797,7 +869,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         }
     }
 
+    Log("[PHASE 7/9] Uscita dal main loop");
     if (g_Memory.GetXfbHost()) {
+        Log("[LOOP] Salvataggio screenshot finale...");
         const uint32_t fbW = g_Memory.xfbWidth;
         const uint32_t fbH = g_Memory.xfbHeight;
         SaveXfbBmp(g_Memory.GetXfbHost(), "native_screenshot.bmp", fbW, fbH);
@@ -805,14 +879,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         if (envPath) {
             SaveXfbBmp(g_Memory.GetXfbHost(), envPath, fbW, fbH);
         }
+    } else {
+        Log("[LOOP] Nessun XFB disponibile: screenshot finale saltato");
     }
 
     if (gameThread.joinable()) {
+        Log("[PHASE 8/9] Rilascio thread CPU (detach)");
         gameThread.detach(); // Termina in sicurezza via _Exit senza distruggere g_Memory sotto il thread CPU
     }
 
+    Log("[PHASE 8/9] Arresto input...");
     g_Input.Shutdown();
+    Log("[INPUT] Input arrestato");
+    Log("[PHASE 8/9] Arresto audio...");
     g_Audio.Shutdown();
+    Log("[PHASE 9/9] Chiusura completata con successo.");
     Log("[MAIN] Chiusura completata con successo.");
     std::cout.flush();
     std::_Exit(0);

@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iostream>
 #include <algorithm>
+#include "wii_types.hpp"
 #include "recompiler_api.hpp"
 
 #pragma comment(lib, "comctl32.lib")
@@ -118,6 +119,15 @@ std::wstring g_SelectedDolPath;
 std::filesystem::path g_LastBuiltExe;
 std::filesystem::path g_ProjectRoot;
 bool g_HasRepoSources = false;
+
+static std::wstring AsciiToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (wlen <= 0) return std::wstring();
+    std::wstring out((size_t)wlen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), wlen);
+    return out;
+}
 
 void AppendConsoleLog(const std::wstring& line) {
     {
@@ -241,6 +251,7 @@ target_link_libraries(Game_Native PRIVATE d3d12 dxgi d3dcompiler ${WII_XAUDIO2} 
     std::ofstream f(ws / "CMakeLists.txt", std::ios::binary | std::ios::trunc);
     if (!f) return false;
     f << kCMake;
+    f << "add_compile_definitions(WII_BUILD_COMMIT=" << WiiPort::BuildCommit() << ")\n";
     return static_cast<bool>(f);
 }
 
@@ -669,6 +680,7 @@ static void UpdateUiState() {
 static void SetSelectedFile(const std::wstring& path) {
     g_SelectedDolPath = path;
     g_RunReady = false;
+    AppendConsoleLog(L"[GUI] File gioco selezionato: " + path);
     if (HasSelectedFile()) {
         g_StatusText = L"File pronto: avvia Ricompila in EXE.";
         g_StatusKind = StatusKind::Info;
@@ -746,6 +758,7 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
         AppendConsoleLog(L"[ERRORE] Impossibile avviare il processo: " + cmdLine);
         return false;
     }
+    AppendConsoleLog(L"[PROC] Avviato PID=" + std::to_wstring(pi.dwProcessId) + L": " + cmdLine);
 
     // Lettura dello stream in tempo reale
     CHAR chBuf[512];
@@ -784,6 +797,7 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
 
     DWORD exitCode = 0;
     GetExitCodeProcess(pi.hProcess, &exitCode);
+    AppendConsoleLog(L"[PROC] Terminato PID=" + std::to_wstring(pi.dwProcessId) + L" exitCode=" + std::to_wstring(exitCode));
 
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
@@ -840,12 +854,17 @@ static bool RunRecompilerInline(const std::filesystem::path& dolPath, const std:
     std::string splitArg = "--split=" + std::to_string(PhysicalCoreCount());
     char* argv[] = { const_cast<char*>("wiirecomp"), dolArg.data(), outArg.data(), splitArg.data(), nullptr };
 
+    AppendConsoleLog(L"[RECOMP] Avvio recompiler in-process: input=" + dolPath.wstring() +
+                    L" output=" + outPath.wstring() + L" split=" + std::to_wstring(PhysicalCoreCount()));
     GuiLogStreambuf capture;
     std::streambuf* oldOut = std::cout.rdbuf(&capture);
     std::streambuf* oldErr = std::cerr.rdbuf(&capture);
     int rc = RunWiiRecompiler(4, argv);
     std::cout.rdbuf(oldOut);
     std::cerr.rdbuf(oldErr);
+    std::cout.flush();
+    std::cerr.flush();
+    AppendConsoleLog(L"[RECOMP] Recompiler terminato rc=" + std::to_wstring(rc));
     return rc == 0;
 }
 
@@ -857,8 +876,10 @@ void CompilationTask(std::wstring dolPathStr) {
     AppendConsoleLog(L"============================================================");
     AppendConsoleLog(L"  AVVIO PIPELINE DI RICOMPILAZIONE WIIRECOMP");
     AppendConsoleLog(L"============================================================");
-    AppendConsoleLog(L"[INFO] File selezionato: " + dolPath.filename().wstring());
+    AppendConsoleLog(L"[BOOT] WiiRecomp Studio build commit: " + AsciiToWide(WiiPort::BuildCommit()));
+    AppendConsoleLog(L"[INFO] File selezionato: " + dolPath.filename().wstring() + L" (" + dolPath.wstring() + L")");
     AppendConsoleLog(L"[INFO] Directory radice progetto: " + root.wstring());
+    AppendConsoleLog(L"[INFO] Core logici=" + std::to_wstring(LogicalCoreCount()) + L" core fisici=" + std::to_wstring(PhysicalCoreCount()));
 
     // 1. Traduzione statica in-process: il motore del recompiler è linkato in questo exe.
     AppendConsoleLog(L"");
@@ -870,7 +891,12 @@ void CompilationTask(std::wstring dolPathStr) {
         PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
         return;
     }
-    AppendConsoleLog(L"[STEP 1/3] OK! File recompiled_game.cpp generato con successo.");
+    {
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(recompiledCpp, ec);
+        AppendConsoleLog(L"[STEP 1/3] OK! File recompiled_game.cpp generato con successo" +
+                         (ec ? L"." : L" (" + std::to_wstring((unsigned long long)sz) + L" byte)."));
+    }
 
     // 3. Collegamento risorse disco (game_path.txt per .wbfs/.iso oppure copia in boot.dol per .dol)
     AppendConsoleLog(L"");
@@ -889,13 +915,17 @@ void CompilationTask(std::wstring dolPathStr) {
         };
         WriteGamePathFile(root / "game_path.txt");
         WriteGamePathFile(root / "build" / "Release" / "game_path.txt");
+        AppendConsoleLog(L"[STEP 2/3] Scritto game_path.txt in root e build/Release: " + dolPath.wstring());
         if (extLower == L".dol") {
             AppendConsoleLog(L"[STEP 2/3] Copia delle sezioni statiche in build/Release/boot.dol...");
             std::filesystem::path destDol = root / "build" / "Release" / "boot.dol";
             std::filesystem::copy_file(dolPath, destDol, std::filesystem::copy_options::overwrite_existing);
-            AppendConsoleLog(L"[STEP 2/3] OK! File DOL aggiornato per il runtime.");
+            std::error_code ec;
+            auto sz = std::filesystem::file_size(destDol, ec);
+            AppendConsoleLog(L"[STEP 2/3] OK! File DOL aggiornato per il runtime" +
+                             (ec ? L"." : L" (" + std::to_wstring((unsigned long long)sz) + L" byte)."));
         } else {
-            AppendConsoleLog(L"[STEP 2/3] Immagine disco WBFS/ISO collegata direttamente a Game_Native.");
+            AppendConsoleLog(L"[STEP 2/3] Immagine disco WBFS/ISO collegata direttamente a Game_Native: " + dolPath.wstring());
         }
     } catch (const std::exception& e) {
         AppendConsoleLog(L"[ATTENZIONE] Preparazione percorso gioco: " + std::wstring(e.what(), e.what() + strlen(e.what())));
@@ -913,16 +943,20 @@ void CompilationTask(std::wstring dolPathStr) {
             std::filesystem::remove(root / "build" / "CMakeCache.txt", ec);
             std::filesystem::remove_all(root / "build" / "CMakeFiles", ec);
             std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build -G \"" + generators[gi] + L"\" -DCMAKE_BUILD_TYPE=Release";
+            AppendConsoleLog(L"[CMAKE-CFG] Tentativo generatore: " + std::wstring(generators[gi]));
             AppendConsoleLog(L"[CMAKE-CFG] " + cmdCfg);
             configured = RunProcessCapture(cmdCfg, root);
+            AppendConsoleLog(std::wstring(L"[CMAKE-CFG] Esito generatore ") + generators[gi] + L": " + (configured ? L"OK" : L"FALLITO"));
         }
         if (!configured) {
             std::error_code ec;
             std::filesystem::remove(root / "build" / "CMakeCache.txt", ec);
             std::filesystem::remove_all(root / "build" / "CMakeFiles", ec);
             std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build -DCMAKE_BUILD_TYPE=Release";
+            AppendConsoleLog(L"[CMAKE-CFG] Fallback generatore default");
             AppendConsoleLog(L"[CMAKE-CFG] " + cmdCfg);
             configured = RunProcessCapture(cmdCfg, root);
+            AppendConsoleLog(std::wstring(L"[CMAKE-CFG] Esito configurazione: ") + (configured ? L"OK" : L"FALLITO"));
         }
         if (!configured) {
             AppendConsoleLog(L"[FATALE] Configurazione CMake fallita! Installa CMake 3.20+ e un compilatore C++ (Visual Studio 2022 oppure MinGW-w64 GCC), poi riprova.");
@@ -948,6 +982,14 @@ void CompilationTask(std::wstring dolPathStr) {
         AppendConsoleLog(L"[FATALE] Compilazione C++ di Game_Native.exe fallita!");
         PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
         return;
+    }
+
+    std::filesystem::path builtExe = root / "build" / "Release" / "Game_Native.exe";
+    {
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(builtExe, ec);
+        AppendConsoleLog(L"[BUILD] Eseguibile nativo: " + builtExe.wstring() +
+                         (ec ? L" (file_size non disponibile)" : L" (" + std::to_wstring((unsigned long long)sz) + L" byte)"));
     }
 
     AppendConsoleLog(L"");
@@ -1044,10 +1086,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (std::filesystem::exists(gameExe)) {
                     g_LastBuiltExe = gameExe;
                     g_RunReady = HasSelectedFile();
+                    AppendConsoleLog(L"[GUI] Game_Native.exe trovato: " + gameExe.wstring());
                 }
             }
 
+            AppendConsoleLog(L"[GUI] Finestra inizializzata (DPI=" + std::to_wstring((unsigned)g_Dpi) + L").");
             UpdateUiState();
+            FlushConsoleQueueNow();
             return 0;
         }
 
@@ -1201,11 +1246,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
 
                 if (std::filesystem::exists(gameExe)) {
-                    ShellExecuteW(nullptr, L"open", gameExe.c_str(), nullptr, gameExe.parent_path().c_str(), SW_SHOW);
+                    AppendConsoleLog(L"[RUN] Avvio " + gameExe.wstring() + L" (workingDir=" + gameExe.parent_path().wstring() + L")");
+                    HINSTANCE hInst = ShellExecuteW(nullptr, L"open", gameExe.c_str(), nullptr, gameExe.parent_path().c_str(), SW_SHOW);
+                    if ((INT_PTR)hInst <= 32) {
+                        AppendConsoleLog(L"[RUN] Avvio fallito: ShellExecuteW=" + std::to_wstring((unsigned long long)(INT_PTR)hInst));
+                    } else {
+                        AppendConsoleLog(L"[RUN] Processo avviato: ShellExecuteW OK");
+                    }
                     g_StatusText = L"Gioco avviato.";
                     g_StatusKind = StatusKind::Success;
                     UpdateUiState();
                 } else {
+                    AppendConsoleLog(L"[RUN] Eseguibile non trovato: " + gameExe.wstring());
                     g_StatusText = L"Eseguibile non trovato: esegui prima Ricompila in EXE.";
                     g_StatusKind = StatusKind::Error;
                     UpdateUiState();
@@ -1286,6 +1338,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     g_hInstance = hInstance;
     g_ProjectRoot = FindProjectRoot(g_HasRepoSources);
+    AppendConsoleLog(L"[BOOT] WiiRecomp Studio commit=" + AsciiToWide(WiiPort::BuildCommit()));
+    AppendConsoleLog(L"[GUI] Radice progetto=" + g_ProjectRoot.wstring() + L" sorgentiRepo=" + (g_HasRepoSources ? L"si" : L"no"));
 
     // Rendi visibili gli strumenti del percorso tipico (scoop/MinGW) anche quando
     // l'exe viene lanciato da Explorer con un PATH minimo: servono a CMake e al compilatore.

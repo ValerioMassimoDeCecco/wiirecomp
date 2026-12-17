@@ -52,15 +52,21 @@ public:
 
     bool Initialize(uint32_t sampleRate = 48000) {
         hostRate = sampleRate;
+        Log("[AUDIO] Inizializzazione XAudio2 (host " + std::to_string(sampleRate) + " Hz)...");
         if (FAILED(XAudio2Create(&xaudio2, 0, XAUDIO2_DEFAULT_PROCESSOR))) {
             std::cerr << "[AUDIO] Errore inizializzazione XAudio2\n";
+            Log("[AUDIO] Errore inizializzazione XAudio2");
             return false;
         }
+        Log("[AUDIO] XAudio2 creato");
 
+        Log("[AUDIO] Creazione mastering voice...");
         if (FAILED(xaudio2->CreateMasteringVoice(&masteringVoice))) {
             std::cerr << "[AUDIO] Errore creazione Mastering Voice\n";
+            Log("[AUDIO] Errore creazione Mastering Voice");
             return false;
         }
+        Log("[AUDIO] Mastering voice creata");
 
         // Formato audio standard Wii: 16-bit Signed PCM, Stereo, 48000 Hz
         waveFormat.wFormatTag = WAVE_FORMAT_PCM;
@@ -71,13 +77,16 @@ public:
         waveFormat.nAvgBytesPerSec = waveFormat.nSamplesPerSec * waveFormat.nBlockAlign;
         waveFormat.cbSize = 0;
 
+        Log("[AUDIO] Creazione source voice stereo 16-bit...");
         if (FAILED(xaudio2->CreateSourceVoice(&sourceVoice, &waveFormat))) {
             std::cerr << "[AUDIO] Errore creazione Source Voice\n";
+            Log("[AUDIO] Errore creazione Source Voice");
             return false;
         }
 
         sourceVoice->Start(0);
         std::cout << "[AUDIO] XAudio2 pronto (PCM 16-bit Stereo @" << sampleRate << " Hz)\n";
+        Log("[AUDIO] XAudio2 pronto (PCM 16-bit Stereo @" + std::to_string(sampleRate) + " Hz)");
         return true;
     }
 
@@ -186,6 +195,7 @@ public:
     }
 
     void Shutdown() {
+        Log("[AUDIO] Arresto XAudio2...");
         {
             std::lock_guard<std::mutex> lk(spkMtx);
             if (spkVoice) {
@@ -208,6 +218,7 @@ public:
             xaudio2->Release();
             xaudio2 = nullptr;
         }
+        Log("[AUDIO] XAudio2 arrestato");
     }
 };
 

@@ -60,6 +60,7 @@ public:
     uint8_t* mem1;
     uint8_t* mem2;
     void (**dispatchTable)(PPCContext*);
+    size_t registeredFunctionCount = 0;
     PPCCodeCache jit; // historical name: generated code still calls g_Memory.jit.InvalidateRange
 
     GXCommandProcessor gx;
@@ -411,6 +412,7 @@ public:
         if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
             uint32_t idx = (ppcAddr & (MEM1_SIZE - 1)) >> 2;
             if (idx < (MEM1_SIZE / 4)) {
+                if (dispatchTable[idx] == nullptr) ++registeredFunctionCount;
                 dispatchTable[idx] = nativeFunc;
             }
         }
@@ -427,11 +429,15 @@ public:
     bool LoadDol(const std::string& filePath, DolExecutable* outDol = nullptr) {
         DolExecutable dol;
         std::vector<std::string> searchPaths = { filePath };
+        Log("[RUNTIME] LoadDol: ricerca gioco (path esplicito='" + filePath + "')");
         {
             std::ifstream gp("game_path.txt");
             std::string savedPath;
             if (gp.is_open() && std::getline(gp, savedPath) && !savedPath.empty()) {
+                Log("[RUNTIME] game_path.txt -> " + savedPath);
                 searchPaths.push_back(savedPath);
+            } else {
+                Log("[RUNTIME] game_path.txt assente o vuoto");
             }
         }
         searchPaths.push_back("boot.dol");
@@ -445,19 +451,29 @@ public:
         bool loaded = false;
         for (const auto& p : searchPaths) {
             if (p.empty()) continue;
+            Log("[RUNTIME] Provo percorso gioco: " + p);
             if (DiscImageReader::IsDiscImage(p)) {
+                Log("[RUNTIME] " + p + " e' un'immagine disco WBFS/ISO");
                 if (disc.Open(p)) {
+                    Log("[RUNTIME] Estrazione main.dol da " + p + "...");
                     std::vector<uint8_t> dolBytes;
                     if (disc.ExtractMainDol(dolBytes) && dol.LoadFromMemory(dolBytes.data(), dolBytes.size(), p)) {
                         ios.AttachDisc(&disc);
                         loaded = true;
+                        Log("[RUNTIME] Gioco caricato dall'immagine disco: " + p);
                         break;
                     }
+                    Log("[RUNTIME] Estrazione DOL fallita da " + p);
                     disc.Close();
+                } else {
+                    Log("[RUNTIME] Apertura immagine disco fallita: " + p);
                 }
             } else if (dol.Load(p)) {
                 loaded = true;
+                Log("[RUNTIME] Gioco caricato da file: " + p);
                 break;
+            } else {
+                Log("[RUNTIME] Percorso non utilizzabile: " + p);
             }
         }
         if (!loaded) {
@@ -470,6 +486,7 @@ public:
 
     bool LoadDolFromMemory(const uint8_t* data, size_t size, const std::string& label = "<memory>", DolExecutable* outDol = nullptr) {
         DolExecutable dol;
+        Log("[RUNTIME] LoadDolFromMemory: " + label + " (" + std::to_string(size) + " byte)");
         disc.Close();
         ios.AttachDisc(nullptr);
         if (!data || size == 0 || !dol.LoadFromMemory(data, size, label)) {
@@ -484,8 +501,10 @@ public:
         char buf[256];
         snprintf(buf, sizeof(buf), "[RUNTIME] Caricato %s in memoria... mem1=%p", disc.isOpen ? disc.gameId.c_str() : "DOL", (void*)mem1);
         Log(buf);
+        Log("[RUNTIME] Azzeramento MEM1 (" + std::to_string(MEM1_SIZE / (1024 * 1024)) + " MB) e MEM2 (" + std::to_string(MEM2_SIZE / (1024 * 1024)) + " MB)...");
         std::memset(mem1, 0, MEM1_SIZE);
         std::memset(mem2, 0, MEM2_SIZE);
+        Log("[RUNTIME] Reset stato CPU/GPU/audio/IRQ...");
         Reset();
         guestLoaded = true;
         lastSpinPumpTb = GetTimeBaseTicks();
@@ -497,10 +516,21 @@ public:
                 uint32_t offset = dol.bssAddress & (MEM1_SIZE - 1);
                 if (offset + dol.bssSize <= MEM1_SIZE) {
                     std::memset(mem1 + offset, 0, dol.bssSize);
+                    snprintf(buf, sizeof(buf), "[RUNTIME] BSS azzerata @ 0x%08X (size: %u)", dol.bssAddress, dol.bssSize);
+                    Log(buf);
+                } else {
+                    snprintf(buf, sizeof(buf), "[RUNTIME] BSS fuori MEM1, scartata @ 0x%08X (size: %u)", dol.bssAddress, dol.bssSize);
+                    Log(buf);
                 }
+            } else {
+                snprintf(buf, sizeof(buf), "[RUNTIME] BSS fuori regione gestita, scartata @ 0x%08X (size: %u)", dol.bssAddress, dol.bssSize);
+                Log(buf);
             }
+        } else {
+            Log("[RUNTIME] Nessuna BSS da azzerare");
         }
 
+        Log("[RUNTIME] Copia sezioni DOL in memoria: " + std::to_string(dol.sections.size()) + " sezioni");
         for (const auto& sec : dol.sections) {
             snprintf(buf, sizeof(buf), "[RUNTIME] Copia sezione @ 0x%08X (size: %u)", sec.address, sec.size);
             Log(buf);
@@ -509,18 +539,27 @@ public:
                 uint32_t offset = sec.address & (MEM1_SIZE - 1);
                 if (offset + sec.size <= MEM1_SIZE) {
                     std::memcpy(mem1 + offset, sec.data.data(), sec.size);
+                    Log("  -> copiata in MEM1 @ offset 0x" + HexStr(offset));
+                } else {
+                    Log("  -> SCARTATA: fuori MEM1");
                 }
             } else if (((sec.address >> 24) & 0xFC) == 0x90 || ((sec.address >> 24) & 0xFC) == 0xD0 || ((sec.address >> 24) & 0xFC) == 0x10) {
                 uint32_t offset = sec.address & (MEM2_SIZE - 1);
                 if (offset + sec.size <= MEM2_SIZE) {
                     std::memcpy(mem2 + offset, sec.data.data(), sec.size);
+                    Log("  -> copiata in MEM2 @ offset 0x" + HexStr(offset));
+                } else {
+                    Log("  -> SCARTATA: fuori MEM2");
                 }
+            } else {
+                Log("  -> SCARTATA: regione indirizzi non gestita");
             }
         }
 
         arenaLo = dol.bssAddress + dol.bssSize;
         if (arenaLo == 0) arenaLo = 0x80130000;
         arenaLo = (arenaLo + 0x1F) & ~0x1Fu;
+        Log("[RUNTIME] Calcolo arenaLo: " + HexStr(arenaLo));
 
         auto OverlapsDol = [&](uint32_t addr, uint32_t size) {
             for (const auto& s : dol.sections) {
@@ -531,14 +570,17 @@ public:
         };
 
         if (disc.isOpen && disc.isWiiDisc) {
+            Log("[RUNTIME] Setup low-memory Wii retail (MEM1 24 MB + MEM2 64 MB + IOS)");
             // Layout fedele Apploader/BS2 Wii (24 MB MEM1 + BI2 + FST + MEM2 64 MB)
             if (disc.bootAndBi2.size() >= 0x440) {
                 std::memcpy(mem1, disc.bootAndBi2.data(), 0x40);
+                Log("[RUNTIME] Low-memory: copiati 0x40 byte boot header");
             }
             uint32_t bi2Addr = 0x817FE000u;
             if (disc.bootAndBi2.size() >= 0x2440) {
                 std::memcpy(mem1 + (bi2Addr & 0x01FFFFFFu), disc.bootAndBi2.data() + 0x440, 0x2000);
                 Write32(0x800000F4u, bi2Addr);
+                Log("[RUNTIME] Low-memory: copiato bi2 @ " + HexStr(bi2Addr));
             }
             uint32_t fstBase = bi2Addr;
             if (!disc.fstData.empty() && disc.fstData.size() < 0x400000u) {
@@ -546,8 +588,10 @@ public:
                 std::memcpy(mem1 + (fstBase & 0x01FFFFFFu), disc.fstData.data(), disc.fstData.size());
                 Write32(0x80000038u, fstBase);
                 Write32(0x8000003Cu, (uint32_t)disc.fstData.size());
+                Log("[RUNTIME] Low-memory: FST copiato @ " + HexStr(fstBase) + " (" + std::to_string(disc.fstData.size()) + " byte)");
             } else {
                 Write32(0x80000038u, 0);
+                Log("[RUNTIME] Low-memory: FST assente");
             }
             Write32(0x80000020u, 0x0D15EA5Eu);
             Write32(0x80000024u, 0x00000001u);
@@ -561,6 +605,7 @@ public:
             Write32(0x800000F0u, 0x01800000u);
             Write32(0x800000F8u, 0x0E7BE2C0u);      // Bus Clock 243 MHz
             Write32(0x800000FCu, 0x2B73A840u);      // CPU Clock 729 MHz
+            Log("[RUNTIME] Low-memory: globals OS 0x80000020..0x800000FC scritti");
 
             if (!OverlapsDol(0x80003100u, 0x94u)) {
                 Write32(0x800030E4u, 0x00000002u);
@@ -587,8 +632,12 @@ public:
                 }
                 Write32(0x80003184u, 0x00000080u);
                 Write32(0x80003188u, 0x00381600u);
+                Log("[RUNTIME] Low-memory: struct OS 0x80003100..0x80003188 scritta");
+            } else {
+                Log("[RUNTIME] Low-memory: struct OS 0x80003100 sovrapposta al DOL, salto");
             }
         } else {
+            Log("[RUNTIME] Setup low-memory homebrew/libogc");
             // Setup Low Memory OS Globals per homebrew libogc
             Write32(0x80000020, 0x0D15EA5Eu);
             Write32(0x80000024, 0x00000001u);
@@ -602,6 +651,7 @@ public:
             Write32(0x800000F0, (uint32_t)MEM1_SIZE);
             Write32(0x800000F8, 0x0E7BE2C0u);
             Write32(0x800000FC, 0x2B73A840u);
+            Log("[RUNTIME] Low-memory: globals OS scritti");
 
             if (!OverlapsDol(0x80003100, 0x40)) {
                 Write32(0x80003100, 0x01800000u);
@@ -613,6 +663,9 @@ public:
                 Write32(0x80003124, 0x93400000u);
                 Write32(0x80003128, 0x933E0000u);
                 Write32(0x80003130, 0x933E0000u);
+                Log("[RUNTIME] Low-memory: struct OS 0x80003100 scritta");
+            } else {
+                Log("[RUNTIME] Low-memory: struct OS 0x80003100 sovrapposta al DOL, salto");
             }
         }
 

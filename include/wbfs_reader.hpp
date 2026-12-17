@@ -225,13 +225,16 @@ public:
         HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             std::cerr << "[DISC] Impossibile aprire immagine disco: " << path << "\n";
+            Log("[DISC] Impossibile aprire immagine disco: " + path);
             return false;
         }
         fileHandle = h;
         imagePath = path;
+        Log("[DISC] Aperto file immagine: " + path);
 
         uint8_t hdr[512] = {};
         if (!RawFileRead(0, hdr, 512)) {
+            Log("[DISC] Errore lettura header (512 byte) da " + path);
             Close();
             return false;
         }
@@ -241,14 +244,23 @@ public:
             nHdSec = ReadBE32(hdr + 4);
             hdSecSz = 1ULL << hdr[8];
             wbfsSecSz = 1ULL << hdr[9];
-            if (hdSecSz < 512 || wbfsSecSz < 0x8000ULL) { Close(); return false; }
+            Log("[DISC] Formato WBFS: nHdSec=" + std::to_string(nHdSec) +
+                " hdSecSz=" + std::to_string(hdSecSz) + " wbfsSecSz=" + std::to_string(wbfsSecSz));
+            if (hdSecSz < 512 || wbfsSecSz < 0x8000ULL) {
+                Log("[DISC] Geometria WBFS non valida");
+                Close(); return false;
+            }
 
             // Slot 0 attivo: cerchiamo il primo slot != 0 nella disc table a 0x0C
             int activeSlot = -1;
             for (int i = 0; i < 500 && (12 + i) < 512; ++i) {
                 if (hdr[12 + i] != 0) { activeSlot = i; break; }
             }
-            if (activeSlot < 0) { Close(); return false; }
+            if (activeSlot < 0) {
+                Log("[DISC] Nessuno slot WBFS attivo nella disc table");
+                Close(); return false;
+            }
+            Log("[DISC] Slot WBFS attivo: " + std::to_string(activeSlot));
 
             // Numero di settori WBFS per disco DL Wii (~8.7 GB = 143432*2 settori da 32KB)
             uint64_t nWbfsPerDisc = (143432ULL * 2ULL * 0x8000ULL) / wbfsSecSz;
@@ -260,40 +272,55 @@ public:
             if (!RawFileRead(slotOffset, slotBuf.data(), (uint32_t)slotBuf.size())) {
                 // Fallback su file più piccoli (es. header SL corto)
                 slotBuf.assign(0x100 + 4608 * 2, 0);
-                if (!RawFileRead(slotOffset, slotBuf.data(), (uint32_t)slotBuf.size())) { Close(); return false; }
+                if (!RawFileRead(slotOffset, slotBuf.data(), (uint32_t)slotBuf.size())) {
+                    Log("[DISC] Errore lettura tabella WLBA WBFS");
+                    Close(); return false;
+                }
             }
 
             wlbaTable.resize((slotBuf.size() - 0x100) / 2);
             for (size_t i = 0; i < wlbaTable.size(); ++i) {
                 wlbaTable[i] = ReadBE16(slotBuf.data() + 0x100 + i * 2);
             }
+            Log("[DISC] Tabella WBFS letta: " + std::to_string(wlbaTable.size()) + " settori");
         } else {
             isWbfs = false;
+            Log("[DISC] Formato ISO raw (nessun header WBFS)");
         }
 
         // Lettura disc header (virtual offset 0)
         uint8_t discHdr[0x100] = {};
-        if (!ReadDiscInternal(0, discHdr, sizeof(discHdr))) { Close(); return false; }
+        if (!ReadDiscInternal(0, discHdr, sizeof(discHdr))) {
+            Log("[DISC] Errore lettura disc header");
+            Close(); return false;
+        }
 
         gameId = std::string(reinterpret_cast<const char*>(discHdr), 6);
         const char* titlePtr = reinterpret_cast<const char*>(discHdr + 0x20);
         gameTitle = std::string(titlePtr, strnlen(titlePtr, 64));
         regionByte = (uint8_t)((gameId.size() >= 4 && gameId[3] == 'E') ? 1 : (gameId.size() >= 4 && gameId[3] == 'J') ? 0 : (gameId.size() >= 4 && gameId[3] == 'K') ? 4 : 2);
+        Log("[DISC] Disc header: id=" + gameId + " titolo=\"" + gameTitle + "\" regione=" + std::to_string((int)regionByte));
 
         uint32_t wiiMagic = ReadBE32(discHdr + 0x18);
         uint32_t gcMagic  = ReadBE32(discHdr + 0x1C);
         isWiiDisc = (wiiMagic == 0x5D1C9EA3u);
+        Log(std::string("[DISC] Piattaforma rilevata: ") + (isWiiDisc ? "Wii" : "GameCube"));
 
         if (!isWiiDisc && gcMagic != 0xC2339F3Du) {
             std::cerr << "[DISC] Magic disco non riconosciuto (" << gameId << ").\n";
+            Log("[DISC] Magic disco non riconosciuto (" + gameId + ")");
             Close();
             return false;
         }
 
         if (isWiiDisc) {
             // Cerca la partizione DATA (tipo 0) nella partition table @ 0x40000
+            Log("[DISC] Lettura partition table Wii @ 0x40000...");
             uint8_t ptbl[32] = {};
-            if (!ReadDiscInternal(0x40000ULL, ptbl, sizeof(ptbl))) { Close(); return false; }
+            if (!ReadDiscInternal(0x40000ULL, ptbl, sizeof(ptbl))) {
+                Log("[DISC] Errore lettura partition table");
+                Close(); return false;
+            }
             bool foundDataPart = false;
             for (int t = 0; t < 4 && !foundDataPart; ++t) {
                 uint32_t cnt = ReadBE32(ptbl + t * 8);
@@ -307,19 +334,28 @@ public:
                             if (pType == 0) {
                                 dataPartOffset = (uint64_t)pOff4 << 2;
                                 foundDataPart = true;
+                                Log("[DISC] Partizione DATA trovata a offset 0x" + std::to_string(dataPartOffset));
                                 break;
                             }
                         }
                     }
                 }
             }
-            if (!foundDataPart) { Close(); return false; }
+            if (!foundDataPart) {
+                Log("[DISC] Partizione DATA non trovata");
+                Close(); return false;
+            }
 
             // Ticket & TMD offsets all'inizio della partizione
+            Log("[DISC] Lettura ticket partizione DATA...");
             uint8_t tik[0x2C0] = {};
-            if (!ReadDiscInternal(dataPartOffset, tik, sizeof(tik))) { Close(); return false; }
+            if (!ReadDiscInternal(dataPartOffset, tik, sizeof(tik))) {
+                Log("[DISC] Errore lettura ticket partizione");
+                Close(); return false;
+            }
             dataPartDataOffset = (uint64_t)ReadBE32(tik + 0x2B8) << 2;
             dataPartDataSize   = (uint64_t)ReadBE32(tik + 0x2BC) << 2;
+            Log("[DISC] Data offset=0x" + std::to_string(dataPartDataOffset) + " size=0x" + std::to_string(dataPartDataSize));
 
             static const uint8_t kWiiCommonKey[16]   = { 0xEB,0xE4,0x2A,0x22,0x5E,0x85,0x93,0xE4,0x48,0xD9,0xC5,0x45,0x73,0x81,0xAA,0xF7 };
             static const uint8_t kKoreanCommonKey[16]= { 0x63,0xB8,0x2B,0xB4,0xF4,0x61,0x4E,0x2E,0x13,0xF2,0xFE,0xFB,0xBA,0x4C,0x9B,0x7E };
@@ -327,16 +363,28 @@ public:
 
             uint8_t iv[16] = {};
             std::memcpy(iv, tik + 0x1DC, 8);
-            if (!AesCbcDecryptOneShot(commonKey, iv, tik + 0x1BF, titleKey, 16)) { Close(); return false; }
+            if (!AesCbcDecryptOneShot(commonKey, iv, tik + 0x1BF, titleKey, 16)) {
+                Log("[DISC] Decrittazione title key fallita");
+                Close(); return false;
+            }
+            Log("[DISC] Title key decifrata");
 
             // Verifica se il cluster 0 e' cifrato o in chiaro (scrubbed/unencrypted)
             uint8_t cl0[CLUSTER_PHYS_SIZE] = {};
-            if (!ReadDiscInternal(dataPartOffset + dataPartDataOffset, cl0, (uint32_t)CLUSTER_PHYS_SIZE)) { Close(); return false; }
+            if (!ReadDiscInternal(dataPartOffset + dataPartDataOffset, cl0, (uint32_t)CLUSTER_PHYS_SIZE)) {
+                Log("[DISC] Errore lettura cluster 0");
+                Close(); return false;
+            }
             if (ReadBE32(cl0 + CLUSTER_HASH_SIZE + 0x18) == 0x5D1C9EA3u) {
                 isPartitionEncrypted = false;
+                Log("[DISC] Partizione DATA in chiaro (non cifrata)");
             } else {
                 isPartitionEncrypted = true;
-                if (!InitPersistentAesKey(titleKey)) { Close(); return false; }
+                Log("[DISC] Partizione DATA cifrata: inizializzo chiave AES persistente...");
+                if (!InitPersistentAesKey(titleKey)) {
+                    Log("[DISC] InitPersistentAesKey fallita");
+                    Close(); return false;
+                }
             }
         } else {
             // GameCube ISO: non cifrato, nessun offset partizione
@@ -344,6 +392,7 @@ public:
             dataPartOffset = 0;
             dataPartDataOffset = 0;
             dataPartDataSize = 1459978240ULL;
+            Log("[DISC] GameCube ISO: nessuna partizione cifrata");
         }
 
         // Leggi boot.bin + bi2.bin (0x2440 byte) dalla partizione decifrata
@@ -392,6 +441,14 @@ public:
         std::cout << "[DISC] Montato disco " << (isWbfs ? "WBFS" : "ISO") << ": " << gameId
                   << " '" << gameTitle << "' (DOL @ 0x" << std::hex << dolOffsetInPart
                   << ", FST @ 0x" << fstOffsetInPart << ", sz 0x" << fstSize << std::dec << ")\n";
+        {
+            char dlog[384];
+            snprintf(dlog, sizeof(dlog), "[DISC] Montato disco %s: %s \"%s\" (DOL @ 0x%llX, FST @ 0x%X, sz 0x%X, boot+bi2=%zu, fst=%zu)",
+                     isWbfs ? "WBFS" : "ISO", gameId.c_str(), gameTitle.c_str(),
+                     (unsigned long long)dolOffsetInPart, fstOffsetInPart, fstSize,
+                     bootAndBi2.size(), fstData.size());
+            Log(dlog);
+        }
         return true;
     }
 
@@ -427,9 +484,15 @@ public:
     }
 
     bool ExtractMainDol(std::vector<uint8_t>& outDol) const {
-        if (!isOpen || dolOffsetInPart == 0) return false;
+        if (!isOpen || dolOffsetInPart == 0) {
+            Log("[DISC] ExtractMainDol: disco non aperto o offset DOL mancante");
+            return false;
+        }
         uint8_t hdr[0x100] = {};
-        if (!ReadPartition(dolOffsetInPart, hdr, sizeof(hdr))) return false;
+        if (!ReadPartition(dolOffsetInPart, hdr, sizeof(hdr))) {
+            Log("[DISC] ExtractMainDol: lettura header DOL fallita");
+            return false;
+        }
         uint32_t maxEnd = 0x100;
         for (int i = 0; i < 18; ++i) {
             uint32_t off = ReadBE32(hdr + i * 4);
@@ -438,12 +501,18 @@ public:
                 maxEnd = off + sz;
             }
         }
-        if (maxEnd <= 0x100 || maxEnd > 64 * 1024 * 1024) return false;
+        if (maxEnd <= 0x100 || maxEnd > 64 * 1024 * 1024) {
+            Log("[DISC] ExtractMainDol: dimensione DOL non valida (" + std::to_string(maxEnd) + " byte)");
+            return false;
+        }
         outDol.resize(maxEnd);
         std::memcpy(outDol.data(), hdr, 0x100);
         if (maxEnd > 0x100) {
-            return ReadPartition(dolOffsetInPart + 0x100, outDol.data() + 0x100, maxEnd - 0x100);
+            bool ok = ReadPartition(dolOffsetInPart + 0x100, outDol.data() + 0x100, maxEnd - 0x100);
+            Log(std::string("[DISC] ExtractMainDol: ") + (ok ? "ok" : "lettura fallita") + ", " + std::to_string(maxEnd) + " byte");
+            return ok;
         }
+        Log("[DISC] ExtractMainDol: ok, 256 byte");
         return true;
     }
 };

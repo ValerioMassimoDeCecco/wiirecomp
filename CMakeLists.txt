@@ -12,6 +12,28 @@ endif()
 
 include_directories(include)
 
+# Commit incorporato nei tre eseguibili: la release CI verifica che i binari
+# pubblicati contengano esattamente lo SHA del tag.
+set(WII_BUILD_COMMIT "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _wii_git_commit
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _wii_git_rc)
+    if(_wii_git_rc EQUAL 0 AND NOT _wii_git_commit STREQUAL "")
+        set(WII_BUILD_COMMIT "${_wii_git_commit}")
+    endif()
+endif()
+if(DEFINED ENV{GITHUB_SHA} AND NOT "$ENV{GITHUB_SHA}" STREQUAL "")
+    set(WII_BUILD_COMMIT "$ENV{GITHUB_SHA}")
+endif()
+message(STATUS "WiiRecomp build commit: ${WII_BUILD_COMMIT}")
+add_compile_definitions(WII_BUILD_COMMIT=${WII_BUILD_COMMIT})
+
 if(MINGW)
     # Static runtime so the built .exe files do not need MinGW DLLs on the user machine.
     add_link_options(-static -static-libgcc -static-libstdc++)

@@ -5,6 +5,7 @@
 #include <sstream>
 #include <iostream>
 #include <cstdint>
+#include "wii_types.hpp"
 
 namespace WiiPort {
 
@@ -34,18 +35,35 @@ struct GameConfig {
     bool LoadFromFile(const std::string& path = "config.ini") {
         std::vector<std::string> searchPaths = { path, "config.ini", "../config.ini", "../../config.ini", "C:/Users/Valerio/Desktop/wiirecomp/config.ini" };
         std::ifstream file;
+        std::string loadedPath;
         for (const auto& p : searchPaths) {
+            Log("[CONFIG] Provo path: " + p);
             file.open(p);
-            if (file.is_open()) break;
+            if (file.is_open()) {
+                loadedPath = p;
+                break;
+            }
             file.clear();
         }
-        if (!file.is_open()) return false;
+        if (!file.is_open()) {
+            Log("[CONFIG] Nessun config.ini trovato: uso i valori di default");
+            return false;
+        }
+        Log("[CONFIG] File configurazione aperto: " + loadedPath);
 
         std::string line;
+        size_t lineNo = 0;
         while (std::getline(file, line)) {
-            if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+            ++lineNo;
+            if (line.empty() || line[0] == '#' || line[0] == ';') {
+                Log("[CONFIG] riga " + std::to_string(lineNo) + " ignorata (vuota/commento)");
+                continue;
+            }
             auto eq = line.find('=');
-            if (eq == std::string::npos) continue;
+            if (eq == std::string::npos) {
+                Log("[CONFIG] riga " + std::to_string(lineNo) + " ignorata (senza '='): " + line);
+                continue;
+            }
 
             std::string key = line.substr(0, eq);
             std::string val = line.substr(eq + 1);
@@ -54,6 +72,7 @@ struct GameConfig {
             while (!key.empty() && key.back() == ' ') key.pop_back();
             while (!val.empty() && val.front() == ' ') val.erase(val.begin());
             while (!val.empty() && (val.back() == ' ' || val.back() == '\r')) val.pop_back();
+            Log("[CONFIG] riga " + std::to_string(lineNo) + ": " + key + "=" + val);
 
             if (key == "width") windowWidth = std::stoul(val);
             else if (key == "height") windowHeight = std::stoul(val);
@@ -64,8 +83,14 @@ struct GameConfig {
             else if (key == "targetFps") targetFps = std::stoul(val);
             else if (key == "masterVolume") masterVolume = std::stof(val);
             else if (key == "extension") extension = val;
+            else Log("[CONFIG] chiave sconosciuta ignorata: " + key);
         }
 
+        Log("[CONFIG] Applicata configurazione " + loadedPath + ": " + std::to_string(windowWidth) + "x" +
+            std::to_string(windowHeight) + " fullscreen=" + (fullscreen ? "1" : "0") +
+            " vsync=" + (vsync ? "1" : "0") + " aspectRatio=" + std::to_string(aspectRatio) +
+            " deinterlace=" + deinterlace + " targetFps=" + std::to_string(targetFps) +
+            " masterVolume=" + std::to_string(masterVolume) + " extension=" + extension);
         std::cout << "[CONFIG] Caricata configurazione: " << windowWidth << "x" << windowHeight 
                   << " (VSync: " << (vsync ? "ON" : "OFF") << ")\n";
         return true;
@@ -73,7 +98,11 @@ struct GameConfig {
 
     void SaveToFile(const std::string& path = "config.ini") {
         std::ofstream file(path);
-        if (!file.is_open()) return;
+        if (!file.is_open()) {
+            Log("[CONFIG] Impossibile salvare configurazione su " + path);
+            return;
+        }
+        Log("[CONFIG] Salvataggio configurazione su " + path);
 
         file << "# Wii Native Windows Port - Configurazione\n";
         file << "width=" << windowWidth << "\n";

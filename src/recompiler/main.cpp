@@ -41,6 +41,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     std::cout << "=========================================================\n";
     std::cout << "    Wii Universal AOT Recompiler (PPC750CL -> C++)\n";
     std::cout << "=========================================================\n";
+    std::cout << "[BUILD] wiirecomp commit: " << WiiPort::BuildCommit() << "\n";
 
     if (argc < 2) {
         std::cout << "Uso: wiirecomp <file.dol|file.wbfs|file.iso> [output.cpp] [--symbols <map_file>] [--split N]\n";
@@ -67,29 +68,43 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         }
     }
 
+    std::cout << "[ARGS] input=" << dolPath << " output=" << outputPath
+              << " symbols=" << (symbolMapPath.empty() ? "<nessuno>" : symbolMapPath)
+              << " split=" << splitCount << "\n";
+
+    std::cout << "[PHASE 1/5] Caricamento eseguibile DOL...\n";
     WiiPort::DolExecutable dol;
     if (!dol.Load(dolPath)) {
         std::cerr << "Impossibile caricare il file DOL/WBFS/ISO specificato.\n";
         return 1;
     }
+    std::cout << "[DOL] Caricato: entry=0x" << std::hex << dol.entryPoint << std::dec
+              << " bss=0x" << std::hex << dol.bssAddress << " size=0x" << dol.bssSize << std::dec
+              << " sezioni=" << dol.sections.size() << "\n";
 
     const bool isDiscInput = WiiPort::DiscImageReader::IsDiscImage(dolPath);
     const bool isRetailSdk = dol.ContainsAsciiTag("<< RVL_SDK") || isDiscInput;
+    std::cout << "[PHASE 1/5] Analisi input completata: "
+              << (isRetailSdk ? "retail RVL_SDK" : "homebrew/libogc") << "\n";
 
     WiiPort::PPCLifter lifter(dol);
 
     // Importazione facoltativa della mappa dei simboli (Ghidra / Dolphin / CodeWarrior)
     if (!symbolMapPath.empty()) {
+        std::cout << "[PHASE 1/5] Importazione mappa simboli: " << symbolMapPath << "...\n";
         WiiPort::SymbolMapImporter symbols;
         if (symbols.LoadMapFile(symbolMapPath)) {
             for (const auto& [addr, name] : symbols.addressToName) {
                 lifter.AddSymbol(addr, name);
             }
+            std::cout << "[SYMBOLS] Importati " << symbols.addressToName.size() << " simboli\n";
         }
     }
 
+    std::cout << "[PHASE 2/5] Scoperta funzioni e ricostruzione grafo di controllo...\n";
     std::cout << "[CFG] Analisi delle funzioni e ricostruzione del grafo di controllo in corso...\n";
     lifter.DiscoverAllFunctions();
+    std::cout << "[CFG] Scoperta funzioni completata: " << lifter.discoveredFunctions.size() << " funzioni\n";
 
     // ------------------------------------------------------------------
     // 0. Risoluzione PER FIRMA delle funzioni libogc/newlib da agganciare.
@@ -97,6 +112,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     // ------------------------------------------------------------------
     WiiPort::LibogcResolveResult libogc;
     if (!isRetailSdk) {
+        std::cout << "[PHASE 2/5] Risoluzione firme libogc/newlib...\n";
         libogc = WiiPort::ResolveLibogcSymbols(dol);
         std::cout << "[LIBOGC] Funzioni libogc riconosciute: " << libogc.addr.size() << "/" << WiiPort::kLibogcSignatureCount;
         if (libogc.sameLayoutAsReference) std::cout << " (layout identico al DOL di riferimento)";
@@ -146,6 +162,8 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     }
 
     // 1. Rilevamento automatico di devkitPPC _start bootstrap
+    std::cout << "[PHASE 2/5] Rilevamento entry point, SDA, VSync e arena...\n";
+    std::cout << "[ENTRY] Ricerca bootstrap devkitPPC _start...\n";
     uint32_t devkitStartAddr = 0;
     const uint8_t startSig[] = { 0x94, 0x21, 0xFF, 0xF0, 0x7C, 0x08, 0x02, 0xA6, 0x42, 0x9F, 0x00, 0x05, 0x93, 0xC1, 0x00, 0x08 };
     for (const auto& sec : dol.sections) {
@@ -183,6 +201,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     }
 
     // 2. Rilevamento dinamico basi SDA (Small Data Area: r2 e r13)
+    std::cout << "[SDA] Ricerca basi SDA (r2/r13)...\n";
     uint32_t detectedR2 = 0;
     uint32_t detectedR13 = 0;
     for (const auto& sec : dol.sections) {
@@ -211,6 +230,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 
     // 3. VIDEO_WaitVSync: per giochi libogc usa firma/euristica. Sui giochi retail RVL_SDK,
     //    l'interrupt VI reale sveglia OSSleepThread(&retraceQueue) in modo nativo!
+    std::cout << "[VIDEO] Ricerca VIDEO_WaitVSync...\n";
     uint32_t waitVSyncAddr = libogc.Get("video_waitvsync");
     const bool waitVSyncInlined = libogc.IsInlined("video_waitvsync");
     if (waitVSyncInlined) waitVSyncAddr = 0; // inlined: il guest polla il registro beam da solo, nessun hook di sostituzione
@@ -252,6 +272,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     }
 
     // 3b. Rilevamento __VIRetraceHandler (gestisce retraceCount, flush shadow VI regs, pre/postRetraceCB come __console_vipostcb)
+    std::cout << "[VIDEO] Ricerca __VIRetraceHandler...\n";
     uint32_t viRetraceHandlerAddr = 0;
     for (const auto& sec : dol.sections) {
         if (!sec.isText || sec.size < 128) continue;
@@ -291,6 +312,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     //    SYS_GetArena1Lo/Hi ("lwz r3, d(r13)"). Servono a impostare l'arena MEM1 corretta.
     int32_t arena1LoOff = 0, arena1HiOff = 0;
     bool haveArenaOffsets = false;
+    std::cout << "[SYS] Ricerca offset SDA arena1...\n";
     if (libogc.Has("arena1lo") && libogc.Has("arena1hi")) {
         haveArenaOffsets = FindR13Load(dol, libogc.Get("arena1lo"), 16, 3, arena1LoOff) &&
                            FindR13Load(dol, libogc.Get("arena1hi"), 16, 3, arena1HiOff);
@@ -301,17 +323,30 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 
     std::cout << "[CFG] Scoperte " << std::to_string(lifter.discoveredFunctions.size()) << " funzioni uniche.\n";
 
+    std::cout << "[PHASE 3/5] Generazione codice C++ nativo in memoria per " << outputPath << "...\n";
     std::cout << "[LIFTER] Generazione codice C++ nativo su " << outputPath << "...\n";
 
     // Genera i corpi di tutte le funzioni in memoria: servono per ripartirli in
     // piu' TU compilabili in parallelo su tutti i core (--split N; default 1 = legacy).
     std::vector<std::string> bodies;
-    bodies.reserve(lifter.discoveredFunctions.size());
+    const size_t totalBodies = lifter.discoveredFunctions.size();
+    bodies.reserve(totalBodies);
+    size_t liftedCount = 0;
+    size_t liftedBytes = 0;
+    const size_t progressStep = (totalBodies >= 512) ? 256 : (totalBodies > 0 ? totalBodies : 1);
     for (uint32_t addr : lifter.discoveredFunctions) {
         bodies.push_back(lifter.LiftFunction(addr));
+        liftedBytes += bodies.back().size();
+        ++liftedCount;
+        if (liftedCount % progressStep == 0 || liftedCount == totalBodies) {
+            std::cout << "[LIFTER] " << liftedCount << "/" << totalBodies << " funzioni generate ("
+                      << (liftedBytes / 1024) << " KB di C++)...\n";
+        }
     }
     if (splitCount > 1 && bodies.size() < (size_t)splitCount) splitCount = (int)bodies.size();
     if (splitCount < 1) splitCount = 1;
+    std::cout << "[LIFTER] Generazione completata: " << bodies.size() << " funzioni, "
+              << bodies.size() << " corpi pronti\n";
 
     // Chunk bilanciati per dimensione dei corpi (chunk 0 = file principale).
     // Con --split 1 si conserva l'ordine originale: output identico al legacy.
@@ -333,8 +368,13 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         }
         for (auto& ch : chunks) std::sort(ch.begin(), ch.end());
     }
+    std::cout << "[SPLIT] Suddivisione in " << chunks.size() << " TU...\n";
+    for (size_t c = 0; c < chunks.size(); ++c) {
+        std::cout << "[SPLIT] TU " << c << ": " << chunks[c].size() << " funzioni\n";
+    }
 
     // Rimuove i file parte di generazioni precedenti (evita duplicati in link).
+    int removedOldParts = 0;
     {
         std::filesystem::path outFs(outputPath);
         std::filesystem::path dir = outFs.parent_path();
@@ -350,10 +390,14 @@ int RunWiiRecompiler(int argc, char* argv[]) {
             std::string mid = name.substr(prefix.size(), name.size() - prefix.size() - 4);
             if (!mid.empty() && std::all_of(mid.begin(), mid.end(),
                                             [](unsigned char ch) { return std::isdigit(ch); })) {
-                std::filesystem::remove(entry.path(), ec);
+                if (std::filesystem::remove(entry.path(), ec)) {
+                    ++removedOldParts;
+                    std::cout << "[CLEAN] Rimosso file parte precedente: " << entry.path().filename().string() << "\n";
+                }
             }
         }
     }
+    std::cout << "[CLEAN] File parte precedenti rimossi: " << removedOldParts << "\n";
 
     std::ostringstream out;
 
@@ -414,12 +458,14 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     // Generazione della funzione di inizializzazione della Dispatch Table
     out << "// Registrazione della Global Dispatch Table\n";
     out << "void InitializeGameDispatchTable() {\n";
+    out << "    Log(\"[PHASE] InitializeGameDispatchTable: registrazione funzioni...\");\n";
     for (uint32_t addr : lifter.discoveredFunctions) {
         out << "    g_Memory.RegisterFunction(" << H(addr) << ", &" << lifter.GetFunctionName(addr) << ");\n";
     }
     if (waitVSyncAddr != 0) {
         out << "    g_Memory.RegisterFunction(" << H(waitVSyncAddr) << ", &Hook_VIDEO_WaitVSync);\n";
     }
+    out << "    Log(\"[PHASE] InitializeGameDispatchTable: registrate \" + std::to_string(g_Memory.registeredFunctionCount) + \" funzioni\");\n";
     out << "}\n\n";
 
     // Patch alle variabili SDA di libogc (arena MEM1). Gli offset sono derivati dal codice del DOL;
@@ -451,20 +497,27 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     out << "}\n\n";
 
     out << "int StartRecompiledGame() {\n";
+    out << "    Log(\"[PHASE] StartRecompiledGame: avvio\");\n";
     out << "    // Il percorso del gioco non e' cotto nel codice generato: argv[1], poi WII_GAME_PATH.\n";
     out << "    std::string gamePath;\n";
     out << "    if (__argc >= 2) gamePath = __argv[1];\n";
     out << "    if (gamePath.empty()) {\n";
     out << "        if (const char* env = std::getenv(\"WII_GAME_PATH\")) gamePath = env;\n";
     out << "    }\n";
+    out << "    Log(\"[PHASE] StartRecompiledGame: caricamento gioco (path='\" + gamePath + \"')...\");\n";
     out << "    // Se gamePath e' vuoto, LoadDol usa game_path.txt (scritto dalla GUI) o boot.dol.\n";
     out << "    if (!g_Memory.LoadDol(gamePath)) {\n";
     out << "        Log(\"[NATIVE] Nessun gioco caricato: passa il percorso come primo argomento, imposta WII_GAME_PATH o usa la GUI.\");\n";
     out << "        return 1;\n";
     out << "    }\n";
+    out << "    Log(\"[PHASE] StartRecompiledGame: gioco caricato, inizializzo dispatch table...\");\n";
     out << "    InitializeGameDispatchTable();\n";
+    out << "    Log(\"[PHASE] StartRecompiledGame: dispatch table pronta\");\n";
     out << "    if (const char* relName = std::getenv(\"WII_REL_MODULE\")) {\n";
-    out << "        if (relName[0]) LoadRelModuleFromDisc(relName);\n";
+    out << "        if (relName[0]) {\n";
+    out << "            Log(std::string(\"[PHASE] Caricamento modulo REL: \") + relName);\n";
+    out << "            LoadRelModuleFromDisc(relName);\n";
+    out << "        }\n";
     out << "    }\n";
 
     // Riepilogo a runtime: rende evidente sulla console se gli hook sono stati applicati
@@ -479,6 +532,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         }
         out << "    LogConsole(\"" << summary << "\");\n";
     }
+    out << "    Log(\"[PHASE] StartRecompiledGame: hook runtime registrati\");\n";
 
     // Heap nativo: parte sopra il bss del DOL (non su un indirizzo fisso)
     out << "    static uint32_t s_NativeHeap = ((std::max)(0x80600000u, g_Memory.arenaLo + 0x00100000u) + 31u) & ~31u;\n";
@@ -1015,6 +1069,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         out << "        return false;\n";
         out << "    });\n";
     }
+    out << "    Log(\"[PHASE] StartRecompiledGame: preparazione contesto CPU e fiber...\");\n";
     out << "    PPCContext& ctx = g_GameContext;\n";
     out << "    g_Memory.EnsureBootFiber();\n";
     out << "    ctx.Reset();\n";
@@ -1024,6 +1079,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         if (detectedR13) out << "    ctx.r[13] = " << H(detectedR13) << ";\n";
         out << "    ApplyInitialSdaPatches(ctx.r[13]);\n";
     }
+    out << "    Log(\"[PHASE] StartRecompiledGame: contesto CPU pronto, avvio crt0...\");\n";
     out << "    Log(\"[NATIVE] Esecuzione crt0 / bootstrap / SYS_Init a " << H(dol.entryPoint) << "\");\n";
     out << "    " << lifter.GetFunctionName(dol.entryPoint) << "(&ctx);\n";
     // crt0 classici (es. cube.dol) terminano con rfi verso _start: la funzione C++
@@ -1052,17 +1108,22 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         out << "        LogConsole(\"[LONGJMP] Eccezione PPCLongJmpException non gestita, targetLr=\" + HexStr(lj.targetLr));\n";
         out << "    }\n";
     }
+    out << "    Log(\"[PHASE] StartRecompiledGame: bootstrap completato, ritorno 0\");\n";
     out << "    return 0;\n";
     out << "}\n";
 
     // Scrittura del file principale (preambolo + dispatch/init + corpi del chunk 0)
     {
+        std::cout << "[PHASE 4/5] Scrittura file principale: " << outputPath << "...\n";
+        std::string mainText = out.str();
         std::ofstream mainFile(outputPath);
         if (!mainFile.is_open()) {
             std::cerr << "Impossibile creare il file di output: " << outputPath << "\n";
             return 1;
         }
-        mainFile << out.str();
+        mainFile << mainText;
+        mainFile.close();
+        std::cout << "[OUTPUT] Scritto " << outputPath << " (" << mainText.size() << " byte)\n";
     }
 
     // File parte: stesso preambolo alleggerito + tutti i prototipi + corpi del chunk.
@@ -1097,17 +1158,21 @@ int RunWiiRecompiler(int argc, char* argv[]) {
             for (size_t idx : chunks[c]) part << bodies[idx];
             std::filesystem::path partPath =
                 outFs.parent_path() / (outFs.stem().string() + "_" + std::to_string(c) + ".cpp");
+            std::string partText = part.str();
             std::ofstream pf(partPath);
             if (!pf.is_open()) {
                 std::cerr << "Impossibile creare il file parte: " << partPath.string() << "\n";
                 return 1;
             }
-            pf << part.str();
+            pf << partText;
+            pf.close();
+            std::cout << "[OUTPUT] Scritto file parte " << partPath.string() << " (" << partText.size() << " byte)\n";
         }
         std::cout << "[LIFTER] Output suddiviso in " << splitCount
                   << " TU per la compilazione parallela su tutti i core.\n";
     }
 
+    std::cout << "[PHASE 5/5] Generazione completata\n";
     std::cout << "[COMPLETATO] Generazione completata con successo in " << outputPath << "!\n";
     return 0;
 }

@@ -96,6 +96,11 @@ jobs:
             $path = Join-Path out $name
             if (-not (Test-Path $path)) { throw "manca $name tra gli artifact" }
             if ((Get-Item $path).Length -lt 100KB) { throw "$name sospetto: $((Get-Item $path).Length) byte" }
+            $ascii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($path))
+            if (-not $ascii.Contains($env:GITHUB_SHA)) {
+              throw "$name non contiene il commit $($env:GITHUB_SHA): binario non corrispondente al progetto"
+            }
+            Write-Host "$name contiene il commit $($env:GITHUB_SHA)"
           }
       - name: Upload binaries to the release
         shell: pwsh
