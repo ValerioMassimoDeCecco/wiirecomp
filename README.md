@@ -313,6 +313,11 @@ cmake --build build --config Release --target Game_Native
 
 ## ⚙️ Runtime configuration (`config.ini`)
 
+For `cube_wiimote.dol`, move the pointer within the focused game window to press
+the corresponding Wiimote directions. The central 30% of each axis is neutral.
+The left and right mouse buttons map to A and B. Recompile the DOL in Studio
+after updating WiiRecomp to include the runtime changes.
+
 The `config.ini` file lets you customize the execution experience:
 
 ```ini

@@ -205,6 +205,9 @@ if(WII_BUILD_TESTS)
     add_executable(test_libogc_resolver tests/test_libogc_resolver.cpp)
     target_include_directories(test_libogc_resolver PRIVATE include)
     add_test(NAME libogc_resolver COMMAND test_libogc_resolver)
+    add_executable(test_ppc_compat tests/test_ppc_compat.cpp)
+    target_include_directories(test_ppc_compat PRIVATE include)
+    add_test(NAME ppc_compat COMMAND test_ppc_compat)
 
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.
     add_library(rel_runtime_compile_check OBJECT tests/rel_runtime_compile.cpp)

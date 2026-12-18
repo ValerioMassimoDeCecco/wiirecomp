@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include "wii_mouse_input.hpp"
 
 #pragma comment(lib, "xinput.lib")
 
@@ -18,6 +19,7 @@ struct VirtualWiimoteState {
     // Puntatore Infrarossi (IR Pointing su schermo, normalizzato 0.0f .. 1.0f)
     float irX = 0.5f;
     float irY = 0.5f;
+    uint16_t mouseDpad = 0;
 
     // Tasti Wiimote
     bool btnA     = false;
@@ -129,6 +131,7 @@ public:
     }
 
     static void ResetSlotInputs(VirtualWiimoteState& s) {
+        s.mouseDpad = 0;
         s.btnA = s.btnB = s.btn1 = s.btn2 = false;
         s.btnPlus = s.btnMinus = s.btnHome = false;
         s.dpadUp = s.dpadDown = s.dpadLeft = s.dpadRight = false;
@@ -277,6 +280,7 @@ public:
 
                 if (mx >= 0.0f && mx <= 1.0f && my >= 0.0f && my <= 1.0f) {
                     mouseInside = true;
+                    if (hasFocus) st.mouseDpad = MouseDpadButtons(mx, my);
                     if (prevMouseX == LONG_MIN) {
                         prevMouseX = mousePos.x;
                         prevMouseY = mousePos.y;

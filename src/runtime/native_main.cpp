@@ -505,6 +505,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             if (st.btnA)      b |= 0x0800u;
             if (st.btnMinus)  b |= 0x1000u;
             if (st.btnHome)   b |= 0x8000u;
+            g_Memory.wpadButtons.store(b | st.mouseDpad, std::memory_order_relaxed);
             static uint16_t s_lastLoggedButtons = 0;
             if (b != s_lastLoggedButtons) {
                 char ibuf[64];

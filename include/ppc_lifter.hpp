@@ -8,6 +8,7 @@
 #include "wii_types.hpp"
 #include "dol_loader.hpp"
 #include "ppc_bitops.hpp"
+#include "ppc_compat.hpp"
 #include "mod_engine.hpp"
 
 namespace WiiPort {
@@ -248,6 +249,9 @@ public:
                     if ((prev & 0xFFFF0000) == 0x38210000 || (prev2 & 0xFFFF0000) == 0x38210000) isTailCall = true;
                     if (prev == 0x7C0803A6 || prev2 == 0x7C0803A6) isTailCall = true;
                     if (discoveredFunctions.count(pc) || discoveredFunctions.count(pc - 4)) isTailCall = true;
+                    // A startup routine may tail-branch immediately before the next entry,
+                    // without restoring a stack frame first.
+                    if (discoveredFunctions.count(pc + 4)) isTailCall = true;
 
                     // Un salto all'indietro (target <= pc) e' un tail-call SOLO se il target ha un prologo di funzione (stwu r1 o mflr r0)
                     // altrimenti e' un salto a un epilogo comune o a un loop interno e NON deve spezzare la funzione!
@@ -476,6 +480,17 @@ public:
 
         const bool inRfiCaller = (rfiCallers.count(funcAddress) != 0);
 
+        // __OSSwitchContext restores LR and r1 from another OSContext before blr.
+        const uint32_t switchPrefix[] = {0x7C0004AC, 0x4C00012C, 0x38000010};
+        bool isContextSwitch = true;
+        for (size_t i = 0; i < 3; ++i) {
+            uint32_t w = 0;
+            if (!dol.ReadInstruction(funcAddress + (uint32_t)i * 4, w) || w != switchPrefix[i]) isContextSwitch = false;
+        }
+        uint32_t saveSp = 0, loadSp = 0;
+        isContextSwitch = isContextSwitch && dol.ReadInstruction(funcAddress + 16, saveSp) &&
+            dol.ReadInstruction(funcAddress + 20, loadSp) && saveSp == 0x90230010 && loadSp == 0x80240010;
+
         // Pass 2: Generazione del corpo C++
         uint32_t pc = funcAddress;
         uint32_t lastInstr = 0;
@@ -485,6 +500,7 @@ public:
             }
 
             std::string stmt = LiftInstruction(instr, pc, internalLabels, inRfiCaller);
+            if (isContextSwitch && instr == 0x4E800020) out << "    g_Memory.SwitchGuestContext(ctx);\n";
             if (isLongjmpFn) {
                 size_t pos = stmt.find("return;");
                 if (pos != std::string::npos) {
@@ -914,7 +930,11 @@ private:
 
                 if (lk) {
                     s = "ctx->lr = " + HexStr(pc + 4) + "; ";
-                    if (discoveredFunctions.count(target)) {
+                    // This variant expects a precomputed fallback in r4. The 64-bit
+                    // caller passes the low word instead, so compute its leading zeros.
+                    if (IsIncompleteClz64Call(pc, target, [this](uint32_t a, uint32_t& w) { return dol.ReadInstruction(a, w); })) {
+                        s += "{ UpdateCRField(ctx, 0, (int32_t)ctx->r[3], 0); ctx->r[3] = CountLeadingZeros64(ctx->r[3], ctx->r[4]); }";
+                    } else if (discoveredFunctions.count(target)) {
                         s += GetFunctionName(target) + "(ctx);";
                     } else {
                         s += "g_Memory.DispatchIndirectBranch(ctx, " + HexStr(target) + ");";

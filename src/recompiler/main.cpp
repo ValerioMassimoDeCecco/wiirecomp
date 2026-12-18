@@ -634,9 +634,6 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 )HK");
     emitHook("lwp_dispatch_b", "__lwp_thread_dispatch (B)", R"HK(        return true;
 )HK");
-    emitHook("lwp_misc", "Schedulatore LWP", R"HK(        ctx->r[3] = 0;
-        return true;
-)HK");
 
     // ---- WPAD ----
     emitHook("wpad_init", "WPAD_Init", R"HK(        Log("[WPAD] WPAD_Init bypass: ritorno OK (0)");
@@ -660,7 +657,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         if ((GetAsyncKeyState(VK_OEM_PLUS) & 0x8000) || (GetAsyncKeyState('E') & 0x8000)) cur |= 0x1000; // PLUS
         if ((GetAsyncKeyState(VK_OEM_MINUS) & 0x8000) || (GetAsyncKeyState('Q') & 0x8000)) cur |= 0x0010; // MINUS
         { // stato tasti runtime (btPadInput e' nel layout wiiuse upstream): converti nel layout libogc tuxedo
-            uint16_t pad = g_Memory.ios.btPadInput[0].buttons;
+            uint16_t pad = g_Memory.wpadButtons.load(std::memory_order_relaxed);
             if (pad & 0x0800) cur |= 0x0008; // A
             if (pad & 0x0400) cur |= 0x0004; // B
             if (pad & 0x0200) cur |= 0x0002; // ONE
@@ -692,7 +689,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         if ((GetAsyncKeyState(VK_OEM_PLUS) & 0x8000) || (GetAsyncKeyState('E') & 0x8000)) cur |= 0x1000; // PLUS
         if ((GetAsyncKeyState(VK_OEM_MINUS) & 0x8000) || (GetAsyncKeyState('Q') & 0x8000)) cur |= 0x0010; // MINUS
         { // stato tasti runtime -> layout libogc tuxedo
-            uint16_t pad = g_Memory.ios.btPadInput[0].buttons;
+            uint16_t pad = g_Memory.wpadButtons.load(std::memory_order_relaxed);
             if (pad & 0x0800) cur |= 0x0008; // A
             if (pad & 0x0400) cur |= 0x0004; // B
             if (pad & 0x0200) cur |= 0x0002; // ONE
@@ -714,11 +711,6 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 )HK");
 
     // ---- IOS / IPC / DSP ----
-    emitHook("ipc_a", "IOS IPC (A)", R"HK(        ctx->r[3] = 0;
-        return true;
-)HK");
-    emitHook("ipc_b", "IOS IPC (B)", R"HK(        return true;
-)HK");
     emitHook("ipc_init", "__ipc_init", R"HK(        Log("[IPC] Hook __ipc_init bypass: simulazione IPC/DI hardware completata");
         ctx->r[3] = 0;
         return true;
@@ -735,6 +727,12 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 )HK");
 
     // ---- allocatori / newlib ----
+    emitHook("memset", "memset: wrapper ricorsivo", R"HK(        uint32_t dst = ctx->r[3];
+        uint8_t value = (uint8_t)ctx->r[4];
+        uint32_t size = ctx->r[5];
+        for (uint32_t i = 0; i < size; ++i) g_Memory.Write8(dst + i, value);
+        return true;
+)HK");
     emitHook("memalign", "memalign", R"HK(        uint32_t align = ctx->r[3];
         uint32_t size = ctx->r[4];
         uint32_t prev = nativeAlloc(align, size, true);

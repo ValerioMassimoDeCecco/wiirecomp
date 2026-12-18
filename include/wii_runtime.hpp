@@ -14,12 +14,14 @@
 #include <deque>
 #include <iostream>
 #include <mutex>
+#include <unordered_map>
 #include "wii_types.hpp"
 #include "gx_fifo.hpp"
 #include "ios_ipc.hpp"
 #include "dol_loader.hpp"
 #include "wbfs_reader.hpp"
 #include "ppc_bitops.hpp"
+#include "ppc_compat.hpp"
 
 namespace WiiPort {
 
@@ -71,6 +73,7 @@ public:
     uint32_t currentFramebufferAddress = 0;
     bool frameReady = false;
     std::atomic<uint64_t> xfbSeq{0};
+    std::atomic<uint16_t> wpadButtons{0};
     uint32_t arenaLo = 0x80130000;   // inizio arena MEM1 libera (dopo il bss del DOL)
 
     // Dimensioni XFB correnti (aggiornate dinamicamente da VI/GX; YUYV 4:2:2, 2 byte per pixel)
@@ -81,7 +84,7 @@ public:
     uint32_t entryPoint = 0x80004000;
     uint32_t beamPos = 0x100;
     uint64_t viBeamEpochTb = 0; // epoca timebase per la beam position letta a tempo reale
-    uint16_t dspCsr = 0x0020;
+    uint16_t dspCsr = 0;
     bool dspDmaDone = false;
     bool dspMailReady = false;
     std::deque<uint32_t> dspOutMails;
@@ -280,6 +283,10 @@ public:
     uint32_t wokeResumePc = 0;
     uint32_t idleResumePc = 0;
     std::unordered_map<uint32_t, GuestFiber> fibers;
+    std::unordered_map<uint32_t, LPVOID> switchedContexts;
+    uint32_t activeSwitchedContext = 0;
+
+    void SwitchGuestContext(PPCContext* ctx);
 
     void EnsureBootFiber() {
         if (!bootFiber) {
@@ -312,10 +319,12 @@ public:
         currentFramebufferAddress = 0;
         frameReady = false;
         xfbSeq = 0;
+        wpadButtons.store(0, std::memory_order_relaxed);
         xfbWidth = 640;
         xfbHeight = 480;
         xfbChangeLogCount = 0;
-        dspCsr = disc.isOpen ? 0x0004u : 0x0020u;
+        // ARINT is raised when a DMA completes, never at reset.
+        dspCsr = disc.isOpen ? 0x0004u : 0u;
         dspDmaDone = false;
         dspMailReady = false;
         dspOutMails.clear();
@@ -381,6 +390,11 @@ public:
         activeGuestThread = 0;
         deliveringIrq = false;
         fibers.clear();
+        for (const auto& entry : switchedContexts) {
+            if (entry.second != bootFiber && (!IsThreadAFiber() || entry.second != GetCurrentFiber())) DeleteFiber(entry.second);
+        }
+        switchedContexts.clear();
+        activeSwitchedContext = 0;
         ResetSi();
         gx.ResetState();
         jit.Reset();
@@ -1270,7 +1284,7 @@ public:
             count -= chunk;
         }
         dspDmaDone = true;
-        if (disc.isOpen) dspCsr |= 0x0020u; // ARINT
+        dspCsr |= 0x0020u; // ARINT
     }
 
     // Mixer AX Wii (ucode "new": PB senza campo updates, filtro biquad presente).
@@ -2449,6 +2463,27 @@ inline void NativeWiiRuntime::Write8Slow(uint32_t addr, uint8_t val) {
 extern NativeWiiRuntime g_Memory;
 extern PPCContext g_GameContext;
 
+inline void CALLBACK GuestContextTrampoline(LPVOID pc) {
+    g_Memory.DispatchIndirectBranch(&g_GameContext, (uint32_t)(uintptr_t)pc);
+    if (g_Memory.bootFiber && GetCurrentFiber() != g_Memory.bootFiber) SwitchToFiber(g_Memory.bootFiber);
+}
+
+inline void NativeWiiRuntime::SwitchGuestContext(PPCContext* ctx) {
+    const uint32_t next = ctx->r[4];
+    if ((next & 3u) || next < 0x80000000u || next >= 0x80000000u + MEM1_SIZE || !IsValidCodeTarget(ctx->lr)) return;
+    EnsureBootFiber();
+    if (!activeSwitchedContext) {
+        activeSwitchedContext = ctx->r[3];
+        switchedContexts[activeSwitchedContext] = GetCurrentFiber();
+    }
+    if (next == activeSwitchedContext) return;
+    LPVOID& target = switchedContexts[next];
+    if (!target) target = CreateFiber(2 * 1024 * 1024, GuestContextTrampoline, (LPVOID)(uintptr_t)ctx->lr);
+    if (!target) return;
+    activeSwitchedContext = next;
+    SwitchToFiber(target);
+}
+
 inline void CALLBACK GuestFiberTrampoline(LPVOID) {
     uint32_t startPc = g_Memory.pendingFiberStartPc;
     g_Memory.DispatchIndirectBranch(&g_GameContext, startPc);
@@ -2718,6 +2753,14 @@ WII_FORCEINLINE void PumpInterruptsIfNeeded(PPCContext* ctx) {
 inline void PPC_SetMSR(PPCContext* ctx, uint32_t newMsr) {
     uint32_t oldMsr = ctx->msr;
     ctx->msr = newMsr;
+    if (newMsr & 0x00040000u) {
+        // The guest idle loop requests power saving until an interrupt arrives.
+        ctx->msr &= ~0x00040000u;
+        if ((++g_Memory.spinLoopCounter & 0x3FFu) == 0) {
+            g_Memory.CheckPendingInterrupts(ctx);
+            Sleep(0);
+        }
+    }
     if ((newMsr & 0x8000u) && g_Memory.disc.isOpen && g_Memory.Read32(0x800000E4u) == 0u &&
         g_Memory.activeGuestThread != 0 && GetCurrentFiber() != g_Memory.idleFiber) {
         uint32_t sleepingThread = g_Memory.activeGuestThread;
@@ -3321,6 +3364,14 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, NativeWii
             uint32_t target = (instr & 2) ? li : (ctx->pc + li);
             if (instr & 1) {
                 ctx->lr = next_pc;
+                if (IsValidCodeTarget(target) && IsIncompleteClz64Call(ctx->pc, target, [this](uint32_t a, uint32_t& w) {
+                    if (!IsValidCodeTarget(a)) return false;
+                    w = Read32(a); return true;
+                })) {
+                    UpdateCRField(ctx, 0, (int32_t)ctx->r[3], 0);
+                    ctx->r[3] = CountLeadingZeros64(ctx->r[3], ctx->r[4]);
+                    break;
+                }
                 if (target != next_pc) {
                     uint32_t flatTarget = DispatchCallInLoop(target);
                     if (rfiUnwind) { if (outReturned) *outReturned = true; return true; }
