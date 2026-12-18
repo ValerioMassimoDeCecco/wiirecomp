@@ -39,7 +39,7 @@ jobs:
           $output = New-Item -ItemType Directory -Force build/installer
           $env:WII_STUDIO_VERSION = $version
           $env:WII_STUDIO_EXE = $studio
-          & $iscc "--output-dir=$($output.FullName)" installer/WiiRecompStudio.iss
+          & $iscc "/O$($output.FullName)" installer/WiiRecompStudio.iss
           if ($LASTEXITCODE -ne 0) { throw "Compilazione installer fallita" }
           if (-not (Test-Path build/installer/WiiRecomp_Studio_Setup.exe)) { throw "Installer mancante" }
       - name: Test Studio installer
