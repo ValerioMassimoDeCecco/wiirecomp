@@ -43,7 +43,9 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     std::cout << "=========================================================\n";
 
     if (argc < 2) {
-        std::cout << "Uso: wiirecomp <file.dol|file.wbfs|file.iso> [output.cpp] [--symbols <map_file>] [--split N]\n";
+        std::cout << "Uso: wiirecomp <file.dol|file.wbfs|file.iso> [output.cpp] [--symbols <map_file>] [--split N] [--verbose]\n"
+                     "  --verbose  log di compilazione riga per riga: una riga per ogni istruzione liftata\n"
+                     "             (indirizzo, parola macchina e C++ generato). Output molto lungo.\n";
         return 1;
     }
 
@@ -51,6 +53,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     std::string outputPath = "recompiled_game.cpp";
     std::string symbolMapPath = "";
     int splitCount = 1; // TU in cui suddividere i corpi generati (1 = file unico, legacy)
+    bool verbose = false; // --verbose: log riga per riga della compilazione
 
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
@@ -62,8 +65,18 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         } else if (arg.rfind("--split=", 0) == 0) {
             splitCount = std::atoi(arg.substr(8).c_str());
             if (splitCount < 1) splitCount = 1;
+        } else if (arg == "--verbose" || arg == "-v") {
+            verbose = true;
         } else if (arg[0] != '-') {
             outputPath = arg;
+        }
+    }
+
+    // Il flag si puo' dare anche da ambiente: vale sia per wiirecomp.exe sia per la GUI,
+    // che esegue lo stesso RunWiiRecompiler e ne cattura stdout.
+    if (!verbose) {
+        if (const char* env = std::getenv("WIIRECOMP_VERBOSE")) {
+            verbose = (env[0] == '1' || env[0] == 'y' || env[0] == 'Y' || env[0] == 't' || env[0] == 'T');
         }
     }
 
@@ -73,10 +86,25 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         return 1;
     }
 
+    if (verbose) {
+        for (const auto& sec : dol.sections) {
+            std::cout << "[DOL] sezione " << (sec.isText ? "TEXT" : "DATA") << " " << H(sec.address)
+                      << " size " << H(sec.size) << " file off " << H(sec.offset) << "\n";
+        }
+        std::cout << "[DOL] entry point " << H(dol.entryPoint) << ", bss " << H(dol.bssAddress)
+                  << " size " << H(dol.bssSize) << "\n";
+    }
+
     const bool isDiscInput = WiiPort::DiscImageReader::IsDiscImage(dolPath);
     const bool isRetailSdk = dol.ContainsAsciiTag("<< RVL_SDK") || isDiscInput;
 
     WiiPort::PPCLifter lifter(dol);
+    lifter.verbose = verbose;
+    if (verbose) {
+        std::cout << "[LOG] Compilazione dettagliata (--verbose / WIIRECOMP_VERBOSE=1):"
+                     " una riga di log per ogni istruzione liftata e per ogni riga generata"
+                     " (indirizzo, parola macchina, C++ prodotto).\n";
+    }
 
     // Importazione facoltativa della mappa dei simboli (Ghidra / Dolphin / CodeWarrior)
     if (!symbolMapPath.empty()) {
@@ -1079,6 +1107,16 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         }
         std::cout << "[LIFTER] Output suddiviso in " << splitCount
                   << " TU per la compilazione parallela su tutti i core.\n";
+    }
+
+    if (verbose) {
+        size_t codeLines = 0, codeBytes = 0;
+        for (const auto& b : bodies) {
+            codeLines += (size_t)std::count(b.begin(), b.end(), '\n');
+            codeBytes += b.size();
+        }
+        std::cout << "[LOG] Funzioni liftate: " << bodies.size() << ", righe di codice generate: "
+                  << codeLines << ", byte: " << codeBytes << ", TU: " << splitCount << "\n";
     }
 
     std::cout << "[COMPLETATO] Generazione completata con successo in " << outputPath << "!\n";

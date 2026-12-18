@@ -28,6 +28,8 @@ public:
     std::map<uint32_t, std::string> symbolNames;
     uint32_t setjmpAddr = 0;
     uint32_t longjmpAddr = 0;
+    // --verbose: una riga di log per ogni riga generata (istruzione o etichetta).
+    bool verbose = false;
 
     PPCLifter(const DolExecutable& exec) : dol(exec) {
         if (dol.entryPoint != 0) {
@@ -457,12 +459,22 @@ public:
 
         const bool inRfiCaller = (rfiCallers.count(funcAddress) != 0);
 
+        if (verbose) {
+            std::cout << "[LIFT] " << fname << " " << HexStr(funcAddress) << "-" << HexStr(funcEnd)
+                      << ": " << ((funcEnd - funcAddress) / 4) << " istruzioni, "
+                      << internalLabels.size() << " etichette, "
+                      << (termPc != 0 ? "terminatore " + HexStr(termPc - 4) : std::string("nessun terminatore"))
+                      << (hasSetjmp ? ", setjmp/longjmp" : "") << (inRfiCaller ? ", rfi" : "") << "\n";
+        }
+
         // Pass 2: Generazione del corpo C++
         uint32_t pc = funcAddress;
         uint32_t lastInstr = 0;
+        unsigned lineNo = 0; // solo per il log --verbose
         while (pc < funcEnd && dol.ReadInstruction(pc, instr)) {
             if (internalLabels.count(pc)) {
                 out << "loc_0x" << std::hex << pc << ":\n";
+                if (verbose) std::cout << "[LIFT]   " << std::dec << ++lineNo << " loc_0x" << HexStr(pc).substr(2) << ":\n";
             }
 
             std::string stmt = LiftInstruction(instr, pc, internalLabels, inRfiCaller);
@@ -474,6 +486,10 @@ public:
             }
             out << "    /* " << HexStr(pc) << ": " << HexStr(instr) << " */ "
                 << stmt << "\n";
+            if (verbose) {
+                std::cout << "[LIFT]   " << std::dec << ++lineNo << ' ' << HexStr(pc) << ' '
+                          << HexStr(instr) << "  " << stmt << "\n";
+            }
 
             lastInstr = instr;
             pc += 4;
@@ -489,6 +505,11 @@ public:
                     out << "    throw WiiPort::PPCLongJmpException{ctx->lr};\n";
                 } else {
                     out << "    " << GetFunctionName(nextFuncAddr) << "(ctx); return;\n";
+                }
+                if (verbose) {
+                    std::cout << "[LIFT]   " << std::dec << ++lineNo << " (fallthrough) "
+                              << (isLongjmpFn ? std::string("throw PPCLongJmpException")
+                                              : GetFunctionName(nextFuncAddr) + "(ctx); return;") << "\n";
                 }
             }
         }

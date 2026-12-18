@@ -263,6 +263,17 @@ If you prefer command-line tools or want to script the pipeline:
 .\build\Release\wiirecomp.exe path\to\game.dol recompiled_game.cpp --symbols symbols.map
 ```
 
+*Optional:* an exhaustive translation log, one line per generated line — loader sections, the
+function header (range, instruction/label counts, terminator) and then, for every lifted
+instruction, the runtime address, the machine word and the C++ it produced:
+```powershell
+.\build\Release\wiirecomp.exe path\to\game.dol recompiled_game.cpp --verbose > lift.log
+```
+`WIIRECOMP_VERBOSE=1` turns the same log on without arguments, which is also the way to get it
+inside the Studio window (the GUI runs the same recompiler and captures its stdout). The log is
+verbose by construction: a few hundred thousand lines for a retail DOL, and the run is slower
+because every line goes through `std::cout`.
+
 ### 2. Copy the DOL file for the static sections
 ```powershell
 Copy-Item path\to\game.dol build\Release\boot.dol -Force
