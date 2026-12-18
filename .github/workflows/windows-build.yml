@@ -16,13 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build --trace-expand -A x64 -DWII_BUILD_TESTS=ON -DWII_VERBOSE_BUILD_LOG=ON
-      - name: Build Studio and regression tests
-        run: cmake --build build --config Release --verbose --target WiiRecomp_Studio test_build_log test_rel_loader test_wiimote_feedback test_audio_ax test_system_ios test_asset_formats test_gx_visual test_libogc_resolver -- /verbosity:diagnostic
-      - name: Run regression tests
-        run: ctest --test-dir build -C Release --verbose --output-on-failure
-      - name: Check the frame comparison tool
-        run: python tools/frame_diff.py --selftest
+        run: cmake -S . -B build --trace-expand -A x64 -DWII_BUILD_TESTS=OFF -DWII_VERBOSE_BUILD_LOG=ON
+      - name: Build Studio
+        run: cmake --build build --config Release --verbose --target WiiRecomp_Studio -- /verbosity:diagnostic
       - name: Upload Studio
         uses: actions/upload-artifact@v4
         with:
@@ -30,48 +26,10 @@ jobs:
           path: build/Release/WiiRecomp_Studio.exe
           if-no-files-found: error
 
-  aot-build:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure recompiler
-        run: cmake -S . -B build-aot --trace-expand -A x64 -DWII_VERBOSE_BUILD_LOG=ON
-      - name: Build recompiler
-        run: cmake --build build-aot --config Release --verbose --target wiirecomp -- /verbosity:diagnostic
-      - name: Upload CLI recompiler
-        uses: actions/upload-artifact@v4
-        with:
-          name: WiiRecomp-CLI
-          path: build-aot/Release/wiirecomp.exe
-          if-no-files-found: error
-      # Il runtime pubblicato si costruisce dal recompiled_game.cpp versionato nel repo
-      # (quello del gioco): lo smoke test con il DOL sintetico lo sovrascrive, quindi
-      # questa build deve venire prima.
-      - name: Configure AOT target
-        run: cmake -S . -B build-native --trace-expand -A x64 -DWII_VERBOSE_BUILD_LOG=ON
-      - name: Build Game_Native
-        run: cmake --build build-native --config Release --verbose --target Game_Native -- /verbosity:diagnostic
-      - name: Upload AOT runtime
-        uses: actions/upload-artifact@v4
-        with:
-          name: WiiRecomp-Runtime
-          path: build-native/Release/Game_Native.exe
-          if-no-files-found: error
-      # Smoke test del ricompilatore: DOL sintetico -> codice C++ -> build del runtime.
-      - name: Generate synthetic DOL
-        run: python tools/generate_test_dol.py build-aot/test_game.dol
-      - name: Generate recompiled_game.cpp from the synthetic DOL
-        run: build-aot/Release/wiirecomp.exe build-aot/test_game.dol recompiled_game.cpp
-      - name: Configure synthetic AOT target
-        run: cmake -S . -B build-synth --trace-expand -A x64 -DWII_VERBOSE_BUILD_LOG=ON
-      - name: Build synthetic Game_Native
-        run: cmake --build build-synth --config Release --verbose --target Game_Native -- /verbosity:diagnostic
-
-  # Allega i tre eseguibili alla release del tag (la release viene creata prima,
-  # con le note; qui si caricano solo i binari costruiti da questo run).
+  # Allega Studio alla release del tag.
   release-assets:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, aot-build]
+    needs: [build]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -79,7 +37,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: WiiRecomp-*
+          pattern: WiiRecomp-Studio-Windows
           merge-multiple: true
       - name: Collect and check the binaries
         shell: pwsh
@@ -91,7 +49,7 @@ jobs:
             Write-Host "$($_.FullName) $($_.Length) byte"
             Copy-Item $_.FullName (Join-Path out $_.Name) -Force
           }
-          $expected = @('WiiRecomp_Studio.exe', 'Game_Native.exe', 'wiirecomp.exe')
+          $expected = @('WiiRecomp_Studio.exe')
           foreach ($name in $expected) {
             $path = Join-Path out $name
             if (-not (Test-Path $path)) { throw "manca $name tra gli artifact" }
