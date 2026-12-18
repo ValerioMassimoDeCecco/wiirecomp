@@ -121,6 +121,25 @@ void TestBilinearWrapModes() {
     CHECK(R(seam) >= 189u && R(seam) <= 193u); // 255 * 0.75 = 191.25
 }
 
+void TestBilinearAllWeights() {
+    const uint32_t tex[] = {Pack(0, 255, 17), Pack(255, 0, 230),
+                            Pack(31, 127, 255), Pack(254, 128, 0)};
+    for (int fy = 0; fy < 256; ++fy) {
+        for (int fx = 0; fx < 256; ++fx) {
+            const int weights[] = {(256 - fx) * (256 - fy), fx * (256 - fy),
+                                   (256 - fx) * fy, fx * fy};
+            uint32_t expected = 0xFF000000u;
+            for (int shift = 0; shift < 24; shift += 8) {
+                int value = 32768;
+                for (int i = 0; i < 4; ++i) value += (int)((tex[i] >> shift) & 255u) * weights[i];
+                expected |= (uint32_t)(value >> 16) << shift;
+            }
+            CHECK(GXCommandProcessor::SampleBilinearFp(tex, 2, 2, 0, 0,
+                  32768 + (fx << 8), 32768 + (fy << 8)) == expected);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -129,6 +148,7 @@ int main() {
     TestBilinearExactTexels();
     TestBilinearMidpoints();
     TestBilinearWrapModes();
+    TestBilinearAllWeights();
     std::printf("ALL GX VISUAL TESTS PASSED\n");
     return 0;
 }

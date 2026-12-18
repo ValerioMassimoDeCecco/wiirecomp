@@ -1739,15 +1739,17 @@ public:
         const uint32_t t01 = rgba[r1 + (size_t)x0], t11 = rgba[r1 + (size_t)x1];
         const int32_t w00 = (256 - fx) * (256 - fy), w10 = fx * (256 - fy);
         const int32_t w01 = (256 - fx) * fy,         w11 = fx * fy;
-        uint32_t out = 0xFF000000u;
-        for (int sh = 0; sh < 24; sh += 8) {
-            const int32_t c00 = (int32_t)((t00 >> sh) & 0xFF), c10 = (int32_t)((t10 >> sh) & 0xFF);
-            const int32_t c01 = (int32_t)((t01 >> sh) & 0xFF), c11 = (int32_t)((t11 >> sh) & 0xFF);
-            int32_t v = (c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11 + 32768) >> 16;
-            v = v < 0 ? 0 : (v > 255 ? 255 : v);
-            out |= (uint32_t)v << sh;
-        }
-        return out;
+        // Separate two channels by 32 bits. Their weighted sums fit in 24 bits.
+        const auto pair = [](uint32_t t) -> uint64_t {
+            return ((uint64_t)(t & 0xFF00u) << 24) | (t & 0xFFu);
+        };
+        const uint64_t rg = pair(t00) * w00 + pair(t10) * w10 +
+                            pair(t01) * w01 + pair(t11) * w11 +
+                            ((uint64_t)0x8000 << 32) + 0x8000;
+        const uint32_t b = ((t00 >> 16) & 0xFFu) * w00 + ((t10 >> 16) & 0xFFu) * w10 +
+                           ((t01 >> 16) & 0xFFu) * w01 + ((t11 >> 16) & 0xFFu) * w11;
+        return 0xFF000000u | (uint32_t)((rg >> 16) & 0xFFu) |
+               (uint32_t)((rg >> 40) & 0xFF00u) | (((b + 32768u) >> 16) << 16);
     }
 
     // Flipper dithering on the RGBA6 EFB write: 2x2 Bayer bias
