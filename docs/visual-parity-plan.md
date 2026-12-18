@@ -16,7 +16,7 @@ posizione, propone un ordine di lavoro con stime.
 | **F0 — harness** | **parziale** | `tools/frame_diff.py` (BMP/PNG, allineamento ±N px, MAE/RMSE/P99, quote entro 1/2/4/8 LSB, errore strutturale, SSIM, errore pesato Y'CbCr) con `--selftest` in CI; cattura deterministica nel runtime: `WII_DUMP_FRAME=<N>`, `WII_XFB_DUMP=<path>`, `WII_QUIT_AFTER=<N>`. **Manca** la baseline CSV: richiede la build Windows, un DOL sintetico (S1–S5) e le catture Dolphin pinnate |
 | **F1 — filtro + dither** | **fatto** | filtro bilineare a 4 tap su `TX_SETMODE0` (`mag_filter` bit 4, `min_filter` bit 7) e dithering 2x2 Bayer con quantizzazione RGBA6 su `CMODE0` bit 2; test in `tests/test_gx_visual.cpp` |
 | **F2 — mip/LOD** | da fare | nessuna selezione di livello: `TX_SETMODE1` non è decodificato, `lod_bias` non è letto |
-| **F3 — formato EFB + copy filter** | da fare | `efbPixelFormat` serve solo alla copia con alpha; la quantizzazione avviene solo insieme al dithering |
+| **F3 — formato EFB + copy filter** | **parziale** | le scritture EFB quantizzano RGB8, RGBA6 e RGB565, anche senza dither; restano il filtro di copia e la reinterpretazione dei dati al cambio di formato |
 | **F4 — fill rule e split dei quad** | da fare | — |
 | **F5 — gamma e catena colore** | da fare | — |
 | **F6 — presenter (rescale, deinterlace, formati)** | da fare | — |
@@ -145,7 +145,7 @@ in misura. Stime in giorni-uomo, indicative.
 | **G3** | Aliasing e shimmering su pavimenti/terreni in movimento: nessun mip | nessuna selezione di livello LOD, `lodBias` mai letto (stessa sede di G2) | A | 3–5 g | S3 |
 | **G4** | Nitidezza/sfarfallio diversi in interlacciato; il testo "vibra" come non dovrebbe | filtro di copia GX (deflicker, `GX_SetCopyFilter`) assente: nessuna occorrenza di `deflicker`/`CopyFilter` in `include/` e `src/` | B | 3–5 g | S6 |
 | **G5** | Colori globalmente più chiari/scuri o contrastati se il gioco imposta gamma ≠ 1 | nessuna gestione gamma in tutta la catena (nessuna occorrenza di `gamma`); i campi gamma/deflicker di `VI_DISPLAY_CONFIG` non sono applicati dal presenter | B | 2–3 g | S1 |
-| **G6** | Sfumature troppo fini (nessuna quantizzazione) e assenza di dithering conseguente | `efbPixelFormat` (BP 0x43, `include/gx_fifo.hpp:135,878`) è usato **solo** per decidere se la copia ha alpha (`:3605`): RGBA6/RGB565 non quantizzano le scritture EFB | B | 3–4 g | S1, S5 |
+| **G6** **parziale** | Sfumature troppo fini e assenza di dithering conseguente | `efbPixelFormat` quantizza ora le scritture RGB8, RGBA6 e RGB565 nei percorsi generici e ottimizzati. Il formato e il dither sono salvati per i triangoli accodati. Restano la reinterpretazione al cambio di formato e il confronto con l'hardware | B | 3–4 g | S1, S5 |
 | **G7** | Differenze di 1 LSB su superfici illuminate o sfumate | catena TEV/interpolazione in interi con arrotondamenti propri (`EvaluateTEV*`, `RunScanlinePE`); non è mai stata confrontata con l'hardware | C→B | 2–4 g (misura) | S1, S4 |
 | **G8** | Immagine più morbida di Dolphin quando la finestra non è alla risoluzione nativa | sampler `D3D12_FILTER_MIN_MAG_MIP_LINEAR` (`include/native_renderer_d3d12.hpp:137`) + letterbox (`:555`, `include/wii_types.hpp:233`) | B | 0,5–1 g | S2 a 2 risoluzioni |
 | **G9** | Righe orizzontali "a pettine" in movimento dove Dolphin mostra altro | deinterlacciamento `weave` per default (`include/wii_types.hpp:257-284`, `native_renderer_d3d12.hpp:463-476`) | B | 0,5 g (opzione) | S6 |
@@ -244,7 +244,7 @@ rate sono un trade-off, non un assioma.
 | `src/runtime/native_main.cpp:206-232` | `WII_SSAA`, `WII_PRESENT_DUMP` (throttle 500 ms) |
 | assenza di `deflicker`/`CopyFilter`/`gamma` in `include/` e `src/` | filtro di copia e gamma non implementati |
 | `include/gx_fifo.hpp` (`ApplyEfbDither`, `SampleBilinearFp`, `magFilter`/`minFilter`, `ditherEnabled`) | **F1**: dither RGBA6 e filtro bilineare applicati |
-| `tests/test_gx_visual.cpp` | test di dither (matrice, canali, quantizzazione) e bilineare (centri texel, punti medi, wrap) |
+| `tests/test_gx_visual.cpp` | test di dither, quantizzazione e scritture EFB via FIFO (blend, alpha, texture e clear), più bilineare |
 | `tools/frame_diff.py` | confronto frame con `--selftest` (round-trip BMP/PNG, allineamento, metriche) eseguito in CI |
 | `src/runtime/native_main.cpp` (`SaveXfbRaw`, `WII_DUMP_FRAME`, `WII_QUIT_AFTER`) | cattura deterministica dell'XFB grezzo |
 

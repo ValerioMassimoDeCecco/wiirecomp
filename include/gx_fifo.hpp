@@ -437,6 +437,8 @@ private:
         bool zEnable = true, zUpdate = true;
         uint8_t zFunc = 3;
         bool blendEnable = false, colorUpdate = true, alphaUpdate = true;
+        uint8_t efbPixelFormat = 1;
+        bool ditherEnabled = false;
         uint8_t srcFactor = 4, dstFactor = 5, blendSubtract = 0;
         uint8_t alphaComp0 = 7, alphaComp1 = 7, alphaLogic = 0, alphaRef0 = 0, alphaRef1 = 0;
         float fogA = 0.0f, fogC = 0.0f;
@@ -806,7 +808,7 @@ private:
 
     void HandleBPRegister(uint8_t reg, uint32_t val) {
         if (reg == 0x00 || (reg >= 0x06 && reg <= 0x1F) || reg == 0x20 || reg == 0x21 ||
-            (reg >= 0x25 && reg <= 0x2F) || reg == 0x40 || reg == 0x41 ||
+            (reg >= 0x25 && reg <= 0x2F) || reg == 0x40 || reg == 0x41 || reg == 0x43 ||
             (reg >= 0x64 && reg <= 0xBB) || (reg >= 0xC0 && reg <= 0xFD)) {
             stateDirty = true;
         }
@@ -1755,17 +1757,29 @@ public:
     // Flipper dithering on the RGBA6 EFB write: 2x2 Bayer bias
     //   v' = (v - (v >> 6)) + ((x ^ y) << 1) + y
     // followed by the 6-bit quantisation the hardware applies, expanded back to 8 bits.
-    // shortcut: quantisation runs only when dithering is on; without it the EFB keeps
-    // 8 bits (EFB pixel format quantisation is still open in the parity plan).
     static WII_FORCEINLINE uint32_t ApplyEfbDither(uint32_t rgba, int32_t x, int32_t y) {
         const uint32_t bias = (uint32_t)((((x & 1) ^ (y & 1)) << 1) + (y & 1));
         uint32_t out = rgba & 0xFF000000u;
         for (int sh = 0; sh < 24; sh += 8) {
             uint32_t v = ((rgba >> sh) & 0xFFu);
             v = (v - (v >> 6)) + bias;
-            v = (v > 255u) ? 255u : (v >> 2);
+            v = std::min(v, 255u) >> 2;
             out |= ((v << 2) | (v >> 4)) << sh;
         }
+        return out;
+    }
+
+    static WII_FORCEINLINE uint32_t QuantizeEfbColor(uint32_t rgba, uint8_t format, bool dither, int32_t x, int32_t y) {
+        if (format == 0) return rgba | 0xFF000000u; // RGB8 has no stored alpha.
+        if (format != 1 && format != 2) return rgba;
+        uint32_t out = (format == 1) ? 0u : 0xFF000000u;
+        const uint32_t rgb = (format == 1 && dither) ? ApplyEfbDither(rgba, x, y) : rgba;
+        for (int sh = 0; sh < 24; sh += 8) {
+            const uint32_t v = (rgb >> sh) & 255u;
+            const uint32_t q = (format == 2 && sh != 8) ? ((v & 0xF8u) | (v >> 5)) : ((v & 0xFCu) | (v >> 6));
+            out |= q << sh;
+        }
+        if (format == 1) out |= (((rgba >> 24) & 0xFCu) | (rgba >> 30)) << 24;
         return out;
     }
 
@@ -2326,12 +2340,21 @@ private:
         }
     }
 
-    // Dithering happens at the EFB write (as on hardware), so the raw writer keeps its fast paths.
+    WII_FORCEINLINE void FinishEfbWrite(size_t idx, const QueuedState& st) {
+        if (st.efbPixelFormat > 2 || (!st.colorUpdate && (st.efbPixelFormat != 1 || !st.alphaUpdate))) return;
+        const bool dither = st.colorUpdate && st.ditherEnabled && st.efbPixelFormat == 1;
+        const int32_t x = dither ? (int32_t)(idx % efbW / internalScale) : 0;
+        const int32_t y = dither ? (int32_t)(idx / efbW / internalScale) : 0;
+        const uint32_t q = QuantizeEfbColor(efbColor[idx], st.efbPixelFormat, dither, x, y);
+        const uint32_t mask = (st.colorUpdate ? 0x00FFFFFFu : 0u) |
+                              ((st.efbPixelFormat == 1 ? st.alphaUpdate : st.colorUpdate) ? 0xFF000000u : 0u);
+        efbColor[idx] = (efbColor[idx] & ~mask) | (q & mask);
+    }
+
     inline void WriteColorEFB(size_t idx, const QueuedState& st, const uint8_t srcIn[4], uint32_t z24 = 0) {
+        if (!st.colorUpdate && st.efbPixelFormat != 1 && st.efbPixelFormat <= 2) return;
         if (!WriteColorEFBRaw(idx, st, srcIn, z24)) return;
-        // Hardware dithers colour writes into an RGBA6 EFB; alpha-only writes are left alone.
-        if (!st.colorUpdate || !ditherEnabled || efbPixelFormat != 1u) return;
-        efbColor[idx] = ApplyEfbDither(efbColor[idx], (int32_t)(idx % efbW), (int32_t)(idx / efbW));
+        FinishEfbWrite(idx, st);
     }
 
     inline bool WriteColorEFBRaw(size_t idx, const QueuedState& st, const uint8_t srcIn[4], uint32_t z24 = 0) {
@@ -2394,6 +2417,7 @@ private:
         }
         uint32_t dstPx = efbColor[idx];
         uint8_t dst[4] = {(uint8_t)dstPx, (uint8_t)(dstPx >> 8), (uint8_t)(dstPx >> 16), (uint8_t)(dstPx >> 24)};
+        if (st.efbPixelFormat == 0 || st.efbPixelFormat == 2) dst[3] = 255;
         uint8_t out[4] = {src[0], src[1], src[2], src[3]};
         if (st.blendEnable) {
             auto Factor = [&](uint8_t f, bool isDst, uint8_t o[3]) {
@@ -2679,6 +2703,7 @@ private:
         st.activeTevStages = activeTevStages; st.numTexGens = numTexGens;
         st.zEnable = zEnable; st.zUpdate = zUpdate; st.zFunc = zFunc;
         st.blendEnable = blendEnable; st.colorUpdate = colorUpdate; st.alphaUpdate = alphaUpdate;
+        st.efbPixelFormat = efbPixelFormat; st.ditherEnabled = ditherEnabled;
         st.srcFactor = srcFactor; st.dstFactor = dstFactor; st.blendSubtract = blendSubtract;
         st.alphaComp0 = alphaComp0; st.alphaComp1 = alphaComp1; st.alphaLogic = alphaLogic;
         st.alphaRef0 = alphaRef0; st.alphaRef1 = alphaRef1;
@@ -2992,6 +3017,7 @@ private:
             if constexpr (ZMode == 1 || ZMode == 2) efbDepth24[i] = z24;
             if constexpr (Blend45) BlendSrcAlphaInvSrcAlpha(efbColor[i], px, true);
             else efbColor[i] = PackRGBA(px);
+            FinishEfbWrite(i, st);
         };
         if constexpr (ZMode == 0) {
             for (int32_t x = sx0; x <= sx1; ++x, ++idx) {
@@ -3028,7 +3054,10 @@ private:
         auto EmitAlphaZ = [&](size_t i, uint32_t z24, const uint8_t px[4]) {
             if constexpr (HasAT) { if (px[3] <= st.alphaGtThresh) return; }
             efbDepth24[i] = z24;
-            efbColor[i] = (efbColor[i] & 0x00FFFFFFu) | ((uint32_t)px[3] << 24);
+            if (st.efbPixelFormat == 1 || st.efbPixelFormat > 2) {
+                efbColor[i] = (efbColor[i] & 0x00FFFFFFu) | ((uint32_t)px[3] << 24);
+                FinishEfbWrite(i, st);
+            }
         };
         if (flatZ) {
             for (int32_t x = sx0; x <= sx1; ++x, ++idx) { uint8_t px[4]; evalTev(px); EmitAlphaZ(idx, flatZ24, px); stepAll(); }
@@ -3074,7 +3103,7 @@ private:
 
     template <int ZMode, bool Blend45, typename SampleTexFn, typename StepFn>
     WII_FORCEINLINE void RunTexReplaceTpl(int32_t sx0, int32_t sx1, size_t idx, double z, double dz,
-                                          bool flatZ, uint32_t flatZ24,
+                                          bool flatZ, uint32_t flatZ24, const QueuedState& st,
                                           SampleTexFn&& sampleTex0, StepFn&& stepAll) {
         auto StorePx = [&](size_t i, uint32_t c) {
             if constexpr (Blend45) {
@@ -3083,6 +3112,7 @@ private:
             } else {
                 efbColor[i] = c;
             }
+            FinishEfbWrite(i, st);
         };
         if constexpr (ZMode == 0) {
             for (int32_t x = sx0; x <= sx1; ++x, ++idx) { StorePx(idx, sampleTex0()); stepAll(); }
@@ -3126,14 +3156,14 @@ private:
                                          bool flatZ, uint32_t flatZ24, const QueuedState& st,
                                          SampleTexFn&& sampleTex0, StepFn&& stepAll) {
         switch (st.peFastKind) {
-            case 0:  RunTexReplaceTpl<0, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
-            case 2:  RunTexReplaceTpl<0, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
-            case 4:  RunTexReplaceTpl<1, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
-            case 6:  RunTexReplaceTpl<1, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
-            case 8:  RunTexReplaceTpl<2, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
-            case 10: RunTexReplaceTpl<2, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
-            case 12: RunTexReplaceTpl<3, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
-            default: RunTexReplaceTpl<3, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, sampleTex0, stepAll); return;
+            case 0:  RunTexReplaceTpl<0, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, sampleTex0, stepAll); return;
+            case 2:  RunTexReplaceTpl<0, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, sampleTex0, stepAll); return;
+            case 4:  RunTexReplaceTpl<1, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, sampleTex0, stepAll); return;
+            case 6:  RunTexReplaceTpl<1, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, sampleTex0, stepAll); return;
+            case 8:  RunTexReplaceTpl<2, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, sampleTex0, stepAll); return;
+            case 10: RunTexReplaceTpl<2, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, sampleTex0, stepAll); return;
+            case 12: RunTexReplaceTpl<3, false>(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, sampleTex0, stepAll); return;
+            default: RunTexReplaceTpl<3, true >(sx0, sx1, idx, z, dz, flatZ, flatZ24, st, sampleTex0, stepAll); return;
         }
     }
 
@@ -3788,6 +3818,7 @@ private:
 
         if (clearAfter) {
             uint32_t cc = clearColor[0] | (clearColor[1] << 8) | (clearColor[2] << 16) | ((uint32_t)clearColor[3] << 24);
+            cc = QuantizeEfbColor(cc, efbPixelFormat, false, 0, 0);
 #if defined(_MSC_VER)
             __stosd(reinterpret_cast<unsigned long*>(efbColor.data()), cc, efbColor.size());
             __stosd(reinterpret_cast<unsigned long*>(efbDepth24.data()), clearZ, efbDepth24.size());

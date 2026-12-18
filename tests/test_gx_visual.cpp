@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "gx_fifo.hpp"
@@ -31,6 +32,121 @@ uint32_t R(uint32_t px) { return px & 0xFFu; }
 uint32_t G(uint32_t px) { return (px >> 8) & 0xFFu; }
 uint32_t B(uint32_t px) { return (px >> 16) & 0xFFu; }
 uint32_t A(uint32_t px) { return (px >> 24) & 0xFFu; }
+
+void TestEfbFormats() {
+    const uint32_t px = Pack(125, 70, 201, 131);
+    CHECK(GXCommandProcessor::QuantizeEfbColor(px, 0, true, 0, 0) == Pack(125, 70, 201));
+    CHECK(GXCommandProcessor::QuantizeEfbColor(px, 1, false, 0, 0) == Pack(125, 69, 203, 130));
+    CHECK(GXCommandProcessor::QuantizeEfbColor(px, 2, true, 0, 0) == Pack(123, 69, 206));
+    CHECK(A(GXCommandProcessor::QuantizeEfbColor(px, 1, true, 1, 0)) == 130);
+    CHECK(GXCommandProcessor::QuantizeEfbColor(px, 7, true, 0, 0) == px);
+    for (uint32_t v = 0; v < 256; ++v) {
+        const uint32_t gray = Pack(v, v, v, v);
+        const uint32_t six = (v & 0xFCu) | (v >> 6);
+        const uint32_t five = (v & 0xF8u) | (v >> 5);
+        CHECK(GXCommandProcessor::QuantizeEfbColor(gray, 1, false, 0, 0) == Pack(six, six, six, six));
+        CHECK(GXCommandProcessor::QuantizeEfbColor(gray, 2, false, 0, 0) == Pack(five, six, five));
+    }
+}
+
+void AppendWord(std::vector<uint8_t>& bytes, uint32_t word) {
+    for (int shift = 24; shift >= 0; shift -= 8) bytes.push_back((uint8_t)(word >> shift));
+}
+
+void SendRegister(GXCommandProcessor& gx, uint8_t command, uint8_t reg, uint32_t value) {
+    std::vector<uint8_t> bytes = {command, reg};
+    AppendWord(bytes, value);
+    if (command == 0x61) bytes.erase(bytes.begin() + 2);
+    gx.PushData(bytes.data(), bytes.size());
+}
+
+void DrawTriangle(GXCommandProcessor& gx, float x, float y, uint32_t color) {
+    std::vector<uint8_t> bytes = {0x90, 0, 3};
+    const float positions[3][3] = {{x, y, 0}, {x + 8, y, 0}, {x, y + 8, 0}};
+    for (const auto& pos : positions) {
+        for (float f : pos) {
+            uint32_t bits;
+            std::memcpy(&bits, &f, sizeof(bits));
+            AppendWord(bytes, bits);
+        }
+        for (int shift = 0; shift < 32; shift += 8) bytes.push_back((uint8_t)(color >> shift));
+    }
+    gx.PushData(bytes.data(), bytes.size());
+}
+
+void TestEfbWrites() {
+    GXCommandProcessor gx;
+    SendRegister(gx, 0x08, 0x50, (1u << 9) | (1u << 13)); // direct position and color
+    SendRegister(gx, 0x08, 0x70, 1u | (4u << 1) | (5u << 14)); // XYZ floats, RGBA8
+    SendRegister(gx, 0x61, 0x40, 0); // no depth test
+    SendRegister(gx, 0x61, 0x41, 0x18); // color and alpha
+    const uint32_t px = Pack(125, 70, 201, 131);
+    SendRegister(gx, 0x61, 0x43, 1);
+    DrawTriangle(gx, 4, 4, px);
+    SendRegister(gx, 0x61, 0x43, 2);
+    DrawTriangle(gx, 16, 4, px);
+    SendRegister(gx, 0x61, 0x43, 0);
+    DrawTriangle(gx, 28, 4, px);
+    SendRegister(gx, 0x61, 0x45, 0); // flush queued triangles
+    CHECK(gx.efbColor[5 * gx.efbW + 5] == Pack(125, 69, 203, 130));
+    CHECK(gx.efbColor[5 * gx.efbW + 17] == Pack(123, 69, 206));
+    CHECK(gx.efbColor[5 * gx.efbW + 29] == Pack(125, 70, 201));
+
+    SendRegister(gx, 0x61, 0x43, 1);
+    SendRegister(gx, 0x61, 0x40, 0x1F); // always pass and update depth
+    SendRegister(gx, 0x61, 0x41, 0x10); // alpha only
+    DrawTriangle(gx, 4, 4, Pack(1, 2, 3, 87));
+    SendRegister(gx, 0x61, 0x45, 0);
+    CHECK(gx.efbColor[5 * gx.efbW + 5] == Pack(125, 69, 203, 85));
+
+    SendRegister(gx, 0x61, 0x40, 0);
+    SendRegister(gx, 0x61, 0x41, 0x1C); // color, alpha and dither
+    DrawTriangle(gx, 40, 4, px);
+    SendRegister(gx, 0x61, 0x45, 0);
+    for (int y = 5; y < 7; ++y)
+        for (int x = 41; x < 43; ++x)
+            CHECK(gx.efbColor[(size_t)y * gx.efbW + x] ==
+                  GXCommandProcessor::QuantizeEfbColor(px, 1, true, x, y));
+
+    SendRegister(gx, 0x61, 0x41, 0x18);
+    DrawTriangle(gx, 52, 4, Pack(0, 0, 0));
+    DrawTriangle(gx, 64, 4, Pack(0, 0, 0));
+    SendRegister(gx, 0x61, 0x41, 0x18 | 1 | (5u << 5) | (4u << 8));
+    DrawTriangle(gx, 52, 4, Pack(255, 128, 64, 128)); // fast blend
+    SendRegister(gx, 0x61, 0x41, 0x08 | 1 | (5u << 5) | (4u << 8));
+    DrawTriangle(gx, 64, 4, Pack(255, 128, 64, 128)); // generic blend, preserve alpha
+    SendRegister(gx, 0x61, 0x45, 0);
+    CHECK(gx.efbColor[5 * gx.efbW + 53] == Pack(130, 65, 32, 130));
+    CHECK(gx.efbColor[5 * gx.efbW + 65] == Pack(130, 65, 32, 255));
+
+    SendRegister(gx, 0x61, 0x43, 2);
+    SendRegister(gx, 0x61, 0x40, 0x1F);
+    SendRegister(gx, 0x61, 0x41, 0x10); // no alpha storage in RGB565
+    DrawTriangle(gx, 64, 4, Pack(0, 0, 0, 0));
+    SendRegister(gx, 0x61, 0x45, 0);
+    CHECK(gx.efbColor[5 * gx.efbW + 65] == Pack(130, 65, 32, 255));
+
+    std::vector<uint8_t> memory(128);
+    memory[32] = 131; memory[33] = 125; // AR and GB planes of a one-texel RGBA8 tile
+    memory[64] = 70; memory[65] = 201;
+    gx.BindMemory(memory.data(), memory.size(), nullptr, 0, {});
+    SendRegister(gx, 0x61, 0x94, 1);
+    SendRegister(gx, 0x61, 0x88, 6u << 20);
+    SendRegister(gx, 0x61, 0x28, 1u << 6);
+    SendRegister(gx, 0x61, 0xC0, (1u << 19) | (15u << 12) | (15u << 8) | (15u << 4) | 8u);
+    SendRegister(gx, 0x61, 0xC1, (1u << 19) | (7u << 13) | (7u << 10) | (7u << 7) | (4u << 4));
+    SendRegister(gx, 0x61, 0x40, 0);
+    SendRegister(gx, 0x61, 0x41, 0x18);
+    SendRegister(gx, 0x61, 0x43, 1);
+    DrawTriangle(gx, 76, 4, Pack(255, 255, 255));
+    SendRegister(gx, 0x61, 0x45, 0);
+    CHECK(gx.efbColor[5 * gx.efbW + 77] == Pack(125, 69, 203, 130));
+
+    SendRegister(gx, 0x61, 0x4F, (131u << 8) | 125u);
+    SendRegister(gx, 0x61, 0x50, (70u << 8) | 201u);
+    SendRegister(gx, 0x61, 0x52, 1u << 11); // copy clear
+    CHECK(gx.efbColor[5 * gx.efbW + 77] == Pack(125, 69, 203, 130));
+}
 
 // Flipper dithers into the 6-bit EFB with a 2x2 Bayer matrix:
 //   v' = (v - (v >> 6)) + ((x ^ y) << 1) + y, then quantised to 6 bits and expanded to 8.
@@ -143,6 +259,8 @@ void TestBilinearAllWeights() {
 } // namespace
 
 int main() {
+    TestEfbFormats();
+    TestEfbWrites();
     TestEfbDitherPattern();
     TestEfbDitherChannelsAndQuantisation();
     TestBilinearExactTexels();
