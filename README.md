@@ -210,6 +210,25 @@ To build the toolchain, the GUI and the game executable in **Release** configura
 cmake --build build --config Release
 ```
 
+For detailed build diagnostics, configure and build with the following commands
+when using the Visual Studio generator.
+
+```powershell
+cmake -S . -B build --trace-expand -DWII_VERBOSE_BUILD_LOG=ON
+cmake --build build --config Release --verbose -- /verbosity:diagnostic
+```
+
+For Ninja or MinGW Makefiles, omit `-- /verbosity:diagnostic`. The option enables
+compiler and linker diagnostics. CMake's expanded trace shows configuration
+operations line by line. Compiler and linker output depends on the toolchain.
+Parallel jobs can interleave their output.
+
+Studio enables these diagnostics automatically and saves each run as UTF-8 in
+`logs/compilazione-*.log` under the project or Studio workspace. The console
+shows the log path at the start. GitHub Actions also runs with detailed
+diagnostics. Logs can be large and may contain local paths or environment
+values. Review them before sharing.
+
 When the build finishes, `build/Release/` contains:
 
 1. `WiiRecomp_Studio.exe`: GUI to select the `.dol` and start the build.

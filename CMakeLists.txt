@@ -4,6 +4,17 @@ project(WiiUniversalRecompiler CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(WII_VERBOSE_BUILD_LOG "Show compiler and linker diagnostics" OFF)
+if(WII_VERBOSE_BUILD_LOG)
+    if(MSVC)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/showIncludes>)
+        add_link_options($<$<LINK_LANGUAGE:CXX>:/VERBOSE>)
+    else()
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-v> $<$<COMPILE_LANGUAGE:CXX>:-ftime-report>)
+        add_link_options($<$<LINK_LANGUAGE:CXX>:LINKER:--verbose>)
+    endif()
+endif()
+
 # Single-config generators (Ninja/MinGW) have no per-config subdirectory; keep the
 # documented build/Release layout used by the GUI, the README and CI.
 if(NOT MSVC)
@@ -150,6 +161,9 @@ target_link_libraries(WiiRecomp_Studio PRIVATE
 option(WII_BUILD_TESTS "Build regression tests" ON)
 if(WII_BUILD_TESTS)
     enable_testing()
+
+    add_executable(test_build_log tests/test_build_log.cpp)
+    add_test(NAME build_log COMMAND test_build_log)
 
     add_executable(test_rel_loader tests/test_rel_loader.cpp)
     target_include_directories(test_rel_loader PRIVATE include)

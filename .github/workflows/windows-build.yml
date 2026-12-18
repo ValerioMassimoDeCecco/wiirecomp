@@ -16,11 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -A x64 -DWII_BUILD_TESTS=ON
+        run: cmake -S . -B build --trace-expand -A x64 -DWII_BUILD_TESTS=ON -DWII_VERBOSE_BUILD_LOG=ON
       - name: Build Studio and regression tests
-        run: cmake --build build --config Release --target WiiRecomp_Studio test_rel_loader test_wiimote_feedback test_audio_ax test_system_ios test_asset_formats test_gx_visual test_libogc_resolver
+        run: cmake --build build --config Release --verbose --target WiiRecomp_Studio test_build_log test_rel_loader test_wiimote_feedback test_audio_ax test_system_ios test_asset_formats test_gx_visual test_libogc_resolver -- /verbosity:diagnostic
       - name: Run regression tests
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --verbose --output-on-failure
       - name: Check the frame comparison tool
         run: python tools/frame_diff.py --selftest
       - name: Upload Studio
@@ -35,9 +35,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure recompiler
-        run: cmake -S . -B build-aot -A x64
+        run: cmake -S . -B build-aot --trace-expand -A x64 -DWII_VERBOSE_BUILD_LOG=ON
       - name: Build recompiler
-        run: cmake --build build-aot --config Release --target wiirecomp
+        run: cmake --build build-aot --config Release --verbose --target wiirecomp -- /verbosity:diagnostic
       - name: Upload CLI recompiler
         uses: actions/upload-artifact@v4
         with:
@@ -48,9 +48,9 @@ jobs:
       # (quello del gioco): lo smoke test con il DOL sintetico lo sovrascrive, quindi
       # questa build deve venire prima.
       - name: Configure AOT target
-        run: cmake -S . -B build-native -A x64
+        run: cmake -S . -B build-native --trace-expand -A x64 -DWII_VERBOSE_BUILD_LOG=ON
       - name: Build Game_Native
-        run: cmake --build build-native --config Release --target Game_Native
+        run: cmake --build build-native --config Release --verbose --target Game_Native -- /verbosity:diagnostic
       - name: Upload AOT runtime
         uses: actions/upload-artifact@v4
         with:
@@ -63,9 +63,9 @@ jobs:
       - name: Generate recompiled_game.cpp from the synthetic DOL
         run: build-aot/Release/wiirecomp.exe build-aot/test_game.dol recompiled_game.cpp
       - name: Configure synthetic AOT target
-        run: cmake -S . -B build-synth -A x64
+        run: cmake -S . -B build-synth --trace-expand -A x64 -DWII_VERBOSE_BUILD_LOG=ON
       - name: Build synthetic Game_Native
-        run: cmake --build build-synth --config Release --target Game_Native
+        run: cmake --build build-synth --config Release --verbose --target Game_Native -- /verbosity:diagnostic
 
   # Allega i tre eseguibili alla release del tag (la release viene creata prima,
   # con le note; qui si caricano solo i binari costruiti da questo run).

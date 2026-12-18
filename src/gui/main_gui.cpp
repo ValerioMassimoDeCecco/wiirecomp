@@ -23,6 +23,7 @@
 #include <algorithm>
 #include "wii_types.hpp"
 #include "recompiler_api.hpp"
+#include "build_log.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -114,6 +115,8 @@ StatusKind g_StatusKind = StatusKind::None;
 
 std::mutex g_LogMutex;
 std::queue<std::wstring> g_LogQueue;
+bool g_LogMessagePending = false;
+std::ofstream g_BuildLog;
 std::thread g_WorkerThread;
 std::wstring g_SelectedDolPath;
 std::filesystem::path g_LastBuiltExe;
@@ -130,14 +133,63 @@ static std::wstring AsciiToWide(const std::string& s) {
 }
 
 void AppendConsoleLog(const std::wstring& line) {
+    bool notify;
     {
         std::lock_guard<std::mutex> lock(g_LogMutex);
+        notify = g_hWndMain && !g_LogMessagePending;
+        if (notify) g_LogMessagePending = true;
         g_LogQueue.push(line);
+        if (g_BuildLog.is_open()) {
+            std::wstring record = line + L"\r\n";
+            int size = WideCharToMultiByte(CP_UTF8, 0, record.data(), (int)record.size(), nullptr, 0, nullptr, nullptr);
+            std::string bytes(size, '\0');
+            if (size) WideCharToMultiByte(CP_UTF8, 0, record.data(), (int)record.size(), bytes.data(), size, nullptr, nullptr);
+            g_BuildLog.write(bytes.data(), bytes.size());
+            if (!g_BuildLog) {
+                g_BuildLog.close();
+                g_LogQueue.push(L"[ATTENZIONE] Scrittura del log su disco fallita.");
+            }
+        }
     }
-    if (g_hWndMain) {
+    if (notify && g_hWndMain) {
         PostMessageW(g_hWndMain, WM_APP_APPEND_LOG, 0, 0);
     }
 }
+
+struct BuildLog {
+    explicit BuildLog(const std::filesystem::path& root) {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        auto dir = root / L"logs";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        auto name = L"compilazione-" + std::to_wstring(now.wYear) + L"-" +
+            std::to_wstring(now.wMonth) + L"-" + std::to_wstring(now.wDay) + L"-" +
+            std::to_wstring(now.wHour) + L"-" + std::to_wstring(now.wMinute) + L"-" +
+            std::to_wstring(now.wSecond) + L"-" + std::to_wstring(now.wMilliseconds) +
+            L"-" + std::to_wstring(GetCurrentProcessId()) + L".log";
+        bool opened;
+        {
+            std::lock_guard<std::mutex> lock(g_LogMutex);
+            if (!ec) g_BuildLog.open(dir / name, std::ios::binary | std::ios::out);
+            opened = g_BuildLog.is_open();
+        }
+        AppendConsoleLog(opened ? L"[LOG] " + (dir / name).wstring()
+                                : L"[ATTENZIONE] Impossibile aprire il log su disco.");
+    }
+    ~BuildLog() {
+        bool failed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_LogMutex);
+            if (g_BuildLog.is_open()) {
+                g_BuildLog.close();
+                failed = !g_BuildLog;
+            }
+        }
+        if (failed) AppendConsoleLog(L"[ATTENZIONE] Chiusura del log su disco fallita.");
+    }
+};
+
 
 static std::filesystem::path ExeDirectory() {
     wchar_t buf[MAX_PATH] = {};
@@ -224,6 +276,16 @@ static bool WriteWorkspaceCMakeLists(const std::filesystem::path& ws) {
 project(WiiRecompWorkspace CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+option(WII_VERBOSE_BUILD_LOG "Show compiler and linker diagnostics" OFF)
+if(WII_VERBOSE_BUILD_LOG)
+    if(MSVC)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/showIncludes>)
+        add_link_options($<$<LINK_LANGUAGE:CXX>:/VERBOSE>)
+    else()
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-v> $<$<COMPILE_LANGUAGE:CXX>:-ftime-report>)
+        add_link_options($<$<LINK_LANGUAGE:CXX>:LINKER:--verbose>)
+    endif()
+endif()
 if(NOT MSVC)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release")
 endif()
@@ -699,6 +761,7 @@ static void FlushConsoleQueueNow() {
             textToAppend += g_LogQueue.front() + L"\r\n";
             g_LogQueue.pop();
         }
+        g_LogMessagePending = false;
     }
     if (!textToAppend.empty() && g_hEditConsole) {
         int len = GetWindowTextLengthW(g_hEditConsole);
@@ -761,22 +824,16 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
     AppendConsoleLog(L"[PROC] Avviato PID=" + std::to_wstring(pi.dwProcessId) + L": " + cmdLine);
 
     // Lettura dello stream in tempo reale
-    CHAR chBuf[512];
+    CHAR chBuf[16384];
     DWORD dwRead;
     std::string lineAccumulator;
 
     while (ReadFile(hChildStd_OUT_Rd, chBuf, sizeof(chBuf) - 1, &dwRead, nullptr) && dwRead > 0) {
-        chBuf[dwRead] = '\0';
         for (DWORD i = 0; i < dwRead; ++i) {
             char c = chBuf[i];
             if (c == '\r') continue;
             if (c == '\n') {
-                int wlen = MultiByteToWideChar(CP_UTF8, 0, lineAccumulator.c_str(), -1, nullptr, 0);
-                if (wlen > 0) {
-                    std::wstring wline(wlen - 1, L'\0');
-                    MultiByteToWideChar(CP_UTF8, 0, lineAccumulator.c_str(), -1, &wline[0], wlen);
-                    AppendConsoleLog(wline);
-                }
+                AppendConsoleLog(DecodeOutputLine(lineAccumulator));
                 lineAccumulator.clear();
             } else {
                 lineAccumulator.push_back(c);
@@ -785,12 +842,7 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
     }
 
     if (!lineAccumulator.empty()) {
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, lineAccumulator.c_str(), -1, nullptr, 0);
-        if (wlen > 0) {
-            std::wstring wline(wlen - 1, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, lineAccumulator.c_str(), -1, &wline[0], wlen);
-            AppendConsoleLog(wline);
-        }
+        AppendConsoleLog(DecodeOutputLine(lineAccumulator));
     }
 
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -835,14 +887,7 @@ protected:
     }
 private:
     void FlushLine() {
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, line_.c_str(), -1, nullptr, 0);
-        if (wlen > 1) {
-            std::wstring wline(wlen - 1, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, line_.c_str(), -1, wline.data(), wlen);
-            AppendConsoleLog(wline);
-        } else {
-            AppendConsoleLog(L"");
-        }
+        AppendConsoleLog(DecodeOutputLine(line_));
         line_.clear();
     }
     std::string line_;
@@ -860,6 +905,8 @@ static bool RunRecompilerInline(const std::filesystem::path& dolPath, const std:
     std::streambuf* oldOut = std::cout.rdbuf(&capture);
     std::streambuf* oldErr = std::cerr.rdbuf(&capture);
     int rc = RunWiiRecompiler(4, argv);
+    std::cout.flush();
+    std::cerr.flush();
     std::cout.rdbuf(oldOut);
     std::cerr.rdbuf(oldErr);
     std::cout.flush();
@@ -872,6 +919,7 @@ static bool RunRecompilerInline(const std::filesystem::path& dolPath, const std:
 void CompilationTask(std::wstring dolPathStr) {
     std::filesystem::path dolPath(dolPathStr);
     std::filesystem::path root = g_ProjectRoot;
+    BuildLog log(root);
 
     AppendConsoleLog(L"============================================================");
     AppendConsoleLog(L"  AVVIO PIPELINE DI RICOMPILAZIONE WIIRECOMP");
@@ -942,7 +990,7 @@ void CompilationTask(std::wstring dolPathStr) {
             std::error_code ec;
             std::filesystem::remove(root / "build" / "CMakeCache.txt", ec);
             std::filesystem::remove_all(root / "build" / "CMakeFiles", ec);
-            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build -G \"" + generators[gi] + L"\" -DCMAKE_BUILD_TYPE=Release";
+            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build --trace-expand -G \"" + generators[gi] + L"\" -DCMAKE_BUILD_TYPE=Release -DWII_VERBOSE_BUILD_LOG=ON";
             AppendConsoleLog(L"[CMAKE-CFG] Tentativo generatore: " + std::wstring(generators[gi]));
             AppendConsoleLog(L"[CMAKE-CFG] " + cmdCfg);
             configured = RunProcessCapture(cmdCfg, root);
@@ -952,7 +1000,7 @@ void CompilationTask(std::wstring dolPathStr) {
             std::error_code ec;
             std::filesystem::remove(root / "build" / "CMakeCache.txt", ec);
             std::filesystem::remove_all(root / "build" / "CMakeFiles", ec);
-            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build -DCMAKE_BUILD_TYPE=Release";
+            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build --trace-expand -DCMAKE_BUILD_TYPE=Release -DWII_VERBOSE_BUILD_LOG=ON";
             AppendConsoleLog(L"[CMAKE-CFG] Fallback generatore default");
             AppendConsoleLog(L"[CMAKE-CFG] " + cmdCfg);
             configured = RunProcessCapture(cmdCfg, root);
@@ -963,12 +1011,13 @@ void CompilationTask(std::wstring dolPathStr) {
             PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
             return;
         }
-    }
-
-    // Se il generatore Ninja e' usato, abilita il log completo dei comandi in caso di fallimento:
-    // si puo' rieseguire con --verbose per vedere ogni comando per-core.
-    if (std::filesystem::exists(root / "build" / "build.ninja")) {
-        AppendConsoleLog(L"[INFO] Generatore Ninja attivo: in caso di errore, riesegui con -v per il log completo dei comandi.");
+    } else {
+        std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build --trace-expand -DWII_VERBOSE_BUILD_LOG=ON";
+        if (!LogAndRun(L"[CMAKE-CFG]", cmdCfg, root)) {
+            AppendConsoleLog(L"[FATALE] Configurazione CMake fallita!");
+            PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
+            return;
+        }
     }
 
     // 5. Compilazione C++ con CMake / MSBuild in Release
@@ -976,7 +1025,15 @@ void CompilationTask(std::wstring dolPathStr) {
     AppendConsoleLog(L"[STEP 3/3] Compilazione eseguibile nativo Game_Native.exe con CMake / DirectX 12 (parallela su " + std::to_wstring(LogicalCoreCount()) + L" core)...");
     AppendConsoleLog(L"[INFO] Processi paralleli attivi: " + std::to_wstring(LogicalCoreCount()) + L" core logici;");
     AppendConsoleLog(L"[INFO] Uscita di compilazione in tempo reale in basso (ogni comando per-core e' tracciato).");
-    std::wstring cmdBuildGame = L"\"" + cmakeExe + L"\" --build build --config Release -v --parallel " + std::to_wstring(LogicalCoreCount()) + L" --target Game_Native";
+    std::wstring cmdBuildGame = L"\"" + cmakeExe + L"\" --build build --config Release --verbose --parallel " + std::to_wstring(LogicalCoreCount()) + L" --target Game_Native";
+    std::error_code ec;
+    for (const wchar_t* solution : {L"WiiUniversalRecompiler.sln", L"WiiUniversalRecompiler.slnx",
+                                    L"WiiRecompWorkspace.sln", L"WiiRecompWorkspace.slnx"}) {
+        if (std::filesystem::exists(root / "build" / solution, ec)) {
+            cmdBuildGame += L" -- /verbosity:diagnostic";
+            break;
+        }
+    }
 
     if (!LogAndRun(L"[BUILD]", cmdBuildGame, root)) {
         AppendConsoleLog(L"[FATALE] Compilazione C++ di Game_Native.exe fallita!");
