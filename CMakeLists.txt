@@ -127,7 +127,7 @@ endif()
 # Incorpora i sorgenti del runtime nativo come risorse RCDATA numeriche (gli ID
 # stringa vengono uniti da windres): la risorsa 1 e' un manifesto con i percorsi
 # relativi, la 1001+i contiene l'i-esimo file. Senza la cartella del repo, la
-# GUI li estrae in WiiRecomp_Workspace accanto all'exe e compila li'.
+# GUI li estrae nel workspace utente e compila li'.
 file(GLOB WII_RUNTIME_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp")
 list(APPEND WII_RUNTIME_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/native_main.cpp")
 set(_wii_rc "${CMAKE_CURRENT_BINARY_DIR}/embedded_runtime.rc")

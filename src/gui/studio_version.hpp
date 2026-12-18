@@ -3,9 +3,10 @@
 #include <array>
 #include <charconv>
 #include <optional>
+#include <string>
 #include <string_view>
 
-inline constexpr char kStudioVersion[] = "0.4.8";
+inline constexpr char kStudioVersion[] = "0.4.9";
 
 inline std::optional<std::array<unsigned, 3>> ParseStudioVersion(std::string_view text) {
     if (!text.empty() && text.front() == 'v') text.remove_prefix(1);
@@ -22,4 +23,10 @@ inline std::optional<std::array<unsigned, 3>> ParseStudioVersion(std::string_vie
         }
     }
     return parts;
+}
+
+inline std::optional<std::string> StudioInstallerPath(std::string_view tag) {
+    if (!ParseStudioVersion(tag)) return std::nullopt;
+    return "/ValerioMassimoDeCecco/wiirecomp/releases/download/" + std::string(tag) +
+           "/WiiRecomp_Studio_Setup.exe";
 }

@@ -245,7 +245,8 @@ in this one.
 
 **WiiRecomp Studio** simplifies the process from a `.dol` file to a recompiled Windows executable:
 
-1. Launch `build/Release/WiiRecomp_Studio.exe` from the project folder.
+1. Download and run `WiiRecomp_Studio_Setup.exe` from the GitHub release, then launch Studio
+   from the Start menu. For a source build, launch `build/Release/WiiRecomp_Studio.exe`.
 2. Drag a `.dol` (or `.wbfs`/`.iso`) into the window or click **"1. Sfoglia..."** (Browse).
 3. Click **"2. Ricompila in EXE (AOT)"** (Recompile to EXE):
    - the system performs the static PowerPC → C++ translation;
@@ -256,13 +257,16 @@ in this one.
 There is no compiler-free mode: CMake and an installed C++ toolchain are always required.
 `WiiRecomp_Studio.exe` is fully self-contained, though: the static recompiler is linked into it
 and the native runtime sources are embedded as resources. Launched inside a repository checkout
-it builds there; launched on its own (e.g. from the download folder) it extracts the runtime into
-a `WiiRecomp_Workspace/versions/<version>-<commit>` folder next to the executable, configures the build on first use, and
+it builds there; launched on its own it extracts the runtime into
+`%LOCALAPPDATA%\WiiRecomp\versions\<version>-<commit>`, configures the build on first use, and
 works there — no separate source tree or `wiirecomp.exe` needed.
 
-Use **Controlla aggiornamenti** in the Studio menu to check the latest GitHub release.
-Each Studio build uses its own workspace. Previous workspaces and their files remain
-available in `WiiRecomp_Workspace`.
+Use **Controlla aggiornamenti** in the Studio window to check GitHub. When an update is
+available, choose **Aggiorna ora** to download and install it, or **Apri pagina della release**
+to view it on GitHub. Studio restarts after installation. Versions before 0.4.9 require
+installing the first setup manually. The installer is per-user and can be removed from
+Windows Settings. Each Studio build uses its own workspace. Previous workspaces and their
+files remain available, including older `WiiRecomp_Workspace` folders next to older copies.
 
 Compilation uses every core: the generated C++ is split into one translation unit per physical
 core (balanced by function size), the runtime headers are precompiled (PCH), and the build runs

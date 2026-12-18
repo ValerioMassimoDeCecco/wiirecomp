@@ -8,5 +8,8 @@ int main() {
     if (ParseStudioVersion("v0.4.7-beta") || ParseStudioVersion("0.4") ||
         ParseStudioVersion("0.4.7junk") || ParseStudioVersion("")) return 2;
     if (ParseStudioVersion("0.10.0") <= a) return 3;
+    const auto installer = StudioInstallerPath("v0.4.9");
+    if (!installer || *installer != "/ValerioMassimoDeCecco/wiirecomp/releases/download/v0.4.9/WiiRecomp_Studio_Setup.exe") return 5;
+    if (StudioInstallerPath("../v0.4.9") || StudioInstallerPath("v0.4.9-beta")) return 6;
     return 0;
 }
