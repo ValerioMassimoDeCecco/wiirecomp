@@ -16,6 +16,8 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <array>
+#include <cstring>
 #include <mutex>
 #include <queue>
 #include <sstream>
@@ -26,6 +28,7 @@
 #include "wii_types.hpp"
 #include "recompiler_api.hpp"
 #include "build_log.hpp"
+#include "studio_log_view.hpp"
 #include "studio_version.hpp"
 
 #pragma comment(lib, "comctl32.lib")
@@ -51,6 +54,11 @@
 #define IDC_EDIT_CONSOLE    105
 #define IDC_BTN_COMPILE     107
 #define IDC_CHECK_UPDATES   108
+#define IDC_LOG_INFO        109
+#define IDC_LOG_WARNING     110
+#define IDC_LOG_ERROR       111
+#define IDC_LOG_COPY        112
+#define IDC_LOG_CLEAR       113
 #define IDT_MARQUEE         1
 
 // Palette della scheda (proposta E)
@@ -72,6 +80,13 @@ static const int kRowHeight    = 44;
 static const int kButtonHeight = 38;
 static const int kButtonGap    = 16;
 static const int kLogGap       = 48;
+
+struct LogButtonSpec { int id; const wchar_t* label; int width; };
+static constexpr std::array<LogButtonSpec, 5> kLogButtons{{
+    {IDC_LOG_INFO, L"Info", 72}, {IDC_LOG_WARNING, L"Warning", 92},
+    {IDC_LOG_ERROR, L"Errori", 76}, {IDC_LOG_COPY, L"Copia log", 96},
+    {IDC_LOG_CLEAR, L"Pulisci log", 104}
+}};
 
 // DPI corrente della finestra (96 = 100%).
 static UINT g_Dpi = 96;
@@ -125,6 +140,8 @@ std::mutex g_LogMutex;
 std::queue<std::wstring> g_LogQueue;
 bool g_LogMessagePending = false;
 std::ofstream g_BuildLog;
+StudioLogView g_StudioLog;
+std::array<HWND, kLogButtons.size()> g_hLogButtons{};
 std::thread g_WorkerThread;
 std::thread g_UpdateThread;
 std::wstring g_UpdateResult;
@@ -600,7 +617,10 @@ static void ApplyUiFonts() {
     if (g_hBtnBrowse) SendMessageW(g_hBtnBrowse, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
     if (g_hBtnCompile) SendMessageW(g_hBtnCompile, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
     if (g_hBtnRun) SendMessageW(g_hBtnRun, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
-    if (g_hEditConsole) SendMessageW(g_hEditConsole, WM_SETFONT, (WPARAM)g_hFontConsole, TRUE);
+    if (g_hBtnUpdate) SendMessageW(g_hBtnUpdate, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
+    for (HWND button : g_hLogButtons)
+        if (button) SendMessageW(button, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
+    g_StudioLog.SetFont(g_hFontConsole, g_Dpi);
 }
 
 static void DestroyUiResources() {
@@ -657,6 +677,8 @@ struct UiLayout {
     RECT logBand;
     RECT logEdit;
     RECT updateButton;
+    RECT filterLabel;
+    std::array<RECT, kLogButtons.size()> logButtons;
     int labelWidth;
 };
 
@@ -673,7 +695,7 @@ static UiLayout ComputeLayout(HWND hwnd) {
     if (card < Dp(240)) card = std::max(1, w - 2 * m);
 
     // Spazio verticale: il log deve restare visibile.
-    const int minBand = Dp(120);
+    const int minBand = Dp(190);
     const int maxCardH = h - 2 * m - Dp(20) - minBand;
     if (card > maxCardH) card = std::max(Dp(200), maxCardH);
 
@@ -699,7 +721,14 @@ static UiLayout ComputeLayout(HWND hwnd) {
     if (bandTop > h) bandTop = h;
     L.logBand = {0, bandTop, w, h};
     L.updateButton = {w - m - Dp(184), bandTop + Dp(5), w - m, bandTop + Dp(35)};
-    const int logTop = bandTop + Dp(44);
+    L.filterLabel = {m, bandTop + Dp(40), m + Dp(52), bandTop + Dp(70)};
+    int x = m + Dp(56);
+    for (size_t i = 0; i < kLogButtons.size(); ++i) {
+        const int right = x + Dp(kLogButtons[i].width);
+        L.logButtons[i] = {x, bandTop + Dp(40), right, bandTop + Dp(70)};
+        x = right + Dp(8);
+    }
+    const int logTop = bandTop + Dp(80);
     L.logEdit = {m, logTop, w - m, std::max(logTop + Dp(10), h - Dp(16))};
     L.labelWidth = (w - m - rightX >= Dp(520)) ? Dp(136) : Dp(92);
     return L;
@@ -732,6 +761,10 @@ static void LayoutUi(HWND hwnd) {
         const RECT b = L.updateButton;
         MoveWindow(g_hBtnUpdate, b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE);
     }
+    for (size_t i = 0; i < g_hLogButtons.size(); ++i) {
+        const RECT b = L.logButtons[i];
+        if (g_hLogButtons[i]) MoveWindow(g_hLogButtons[i], b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE);
+    }
     int bw = (int)(L.buttons.right - L.buttons.left - Dp(kButtonGap)) / 2;
     if (bw < Dp(80)) bw = Dp(80);
     if (g_hBtnCompile) {
@@ -747,6 +780,14 @@ static void LayoutUi(HWND hwnd) {
     }
 }
 
+static BuildLogLevel LogFilterLevel(int id) {
+    if (id == IDC_LOG_WARNING) return BuildLogLevel::Warning;
+    if (id == IDC_LOG_ERROR) return BuildLogLevel::Error;
+    return BuildLogLevel::Info;
+}
+
+static bool IsLogFilter(int id) { return id >= IDC_LOG_INFO && id <= IDC_LOG_ERROR; }
+
 static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     if (!dis) return;
     HDC dc = dis->hDC;
@@ -754,7 +795,8 @@ static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     const bool focused = (dis->itemState & ODS_FOCUS) != 0 && !disabled;
-    const bool filled = dis->CtlID == FilledButtonId();
+    const bool filled = dis->CtlID == FilledButtonId() ||
+                        (IsLogFilter((int)dis->CtlID) && g_StudioLog.Enabled(LogFilterLevel((int)dis->CtlID)));
     const int rad = Dp(8);
 
     HGDIOBJ oldPen = nullptr;
@@ -909,6 +951,8 @@ static void PaintUi(HWND hwnd, HDC dc) {
     SetTextColor(dc, kColorSecondary);
     DrawTextW(dc, L"Output di compilazione", -1, &logTitle,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT filterLabel = L.filterLabel;
+    DrawTextW(dc, L"Mostra", -1, &filterLabel, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     HGDIOBJ lp = SelectObject(dc, g_hBorderPen);
     MoveToEx(dc, L.logBand.left, L.logBand.top, nullptr);
     LineTo(dc, L.logBand.right, L.logBand.top);
@@ -952,21 +996,43 @@ static void SetSelectedFile(const std::wstring& path) {
 }
 
 static void FlushConsoleQueueNow() {
-    std::wstring textToAppend;
+    std::queue<std::wstring> pending;
     {
         std::lock_guard<std::mutex> lock(g_LogMutex);
-        while (!g_LogQueue.empty()) {
-            textToAppend += g_LogQueue.front() + L"\r\n";
-            g_LogQueue.pop();
-        }
+        pending.swap(g_LogQueue);
         g_LogMessagePending = false;
     }
-    if (!textToAppend.empty() && g_hEditConsole) {
-        int len = GetWindowTextLengthW(g_hEditConsole);
-        SendMessageW(g_hEditConsole, EM_SETSEL, (WPARAM)len, (LPARAM)len);
-        SendMessageW(g_hEditConsole, EM_REPLACESEL, FALSE, (LPARAM)textToAppend.c_str());
-        SendMessageW(g_hEditConsole, EM_SCROLLCARET, 0, 0);
+    g_StudioLog.Append(pending);
+}
+
+static void ClearConsoleNow() {
+    {
+        std::lock_guard<std::mutex> lock(g_LogMutex);
+        std::queue<std::wstring> empty;
+        g_LogQueue.swap(empty);
+        g_LogMessagePending = false;
     }
+    g_StudioLog.Clear();
+}
+
+static void CopyConsole() {
+    FlushConsoleQueueNow();
+    const std::wstring text = g_StudioLog.VisibleText();
+    if (text.empty()) return;
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+    bool copied = false;
+    if (data) {
+        if (void* dest = GlobalLock(data)) {
+            std::memcpy(dest, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(data);
+            if (OpenClipboard(g_hWndMain)) {
+                if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data)) copied = true;
+                CloseClipboard();
+            }
+        }
+        if (!copied) GlobalFree(data);
+    }
+    if (!copied) MessageBoxW(g_hWndMain, L"Impossibile copiare il log negli appunti.", L"Console", MB_OK | MB_ICONWARNING);
 }
 
 // Esegue un comando da riga di comando e cattura stdout/stderr in streaming
@@ -1263,6 +1329,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CREATE: {
             g_hWndMain = hwnd;
             g_Dpi = QueryWindowDpi(hwnd);
+            if (!LoadLibraryW(L"Msftedit.dll")) {
+                MessageBoxW(hwnd, L"Impossibile inizializzare la console di Studio.", L"Studio", MB_OK | MB_ICONERROR);
+                return -1;
+            }
 
             // Barra del titolo nativa di Windows, tema scuro.
             BOOL darkMode = TRUE;
@@ -1281,11 +1351,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hBtnUpdate = CreateWindowW(L"BUTTON", L"Controlla aggiornamenti",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
                 hwnd, (HMENU)IDC_CHECK_UPDATES, g_hInstance, nullptr);
+            for (size_t i = 0; i < kLogButtons.size(); ++i) {
+                g_hLogButtons[i] = CreateWindowW(L"BUTTON", kLogButtons[i].label,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
+                    hwnd, (HMENU)(INT_PTR)kLogButtons[i].id, g_hInstance, nullptr);
+            }
 
-            g_hEditConsole = CreateWindowExW(0, L"EDIT", L"",
-                WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+            g_hEditConsole = CreateWindowExW(WS_EX_CLIENTEDGE, L"RICHEDIT50W", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
+                ES_AUTOVSCROLL | ES_READONLY | ES_NOHIDESEL | ES_DISABLENOSCROLL,
                 0, 0, 0, 0, hwnd, (HMENU)IDC_EDIT_CONSOLE, g_hInstance, nullptr);
-            SendMessageW(g_hEditConsole, EM_SETLIMITTEXT, (WPARAM)0x7FFFFFFE, 0);
+            if (!g_hEditConsole) {
+                MessageBoxW(hwnd, L"Impossibile creare la console di Studio.", L"Studio", MB_OK | MB_ICONERROR);
+                return -1;
+            }
+            g_StudioLog.Attach(g_hEditConsole);
             ApplyUiFonts();
 
             // Abilita Drag and Drop
@@ -1408,7 +1488,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DRAWITEM: {
             const int id = (int)wParam;
-            if (id == IDC_BTN_BROWSE || id == IDC_BTN_COMPILE || id == IDC_BTN_RUN || id == IDC_CHECK_UPDATES) {
+            if (id == IDC_BTN_BROWSE || id == IDC_BTN_COMPILE || id == IDC_BTN_RUN ||
+                id == IDC_CHECK_UPDATES || (id >= IDC_LOG_INFO && id <= IDC_LOG_CLEAR)) {
                 DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
                 return TRUE;
             }
@@ -1434,20 +1515,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
-        case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLOREDIT: {
-            HDC hdcCtl = (HDC)wParam;
-            HWND hCtl = (HWND)lParam;
-            if (hCtl == g_hEditConsole) {
-                SetTextColor(hdcCtl, kColorText);
-                SetBkColor(hdcCtl, kColorLogBg);
-                return (LRESULT)g_hLogBrush;
-            }
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-
         case WM_COMMAND: {
             int id = LOWORD(wParam);
+            if (IsLogFilter(id)) {
+                g_StudioLog.Toggle(LogFilterLevel(id));
+                InvalidateRect((HWND)lParam, nullptr, FALSE);
+                return 0;
+            }
+            if (id == IDC_LOG_COPY) { CopyConsole(); return 0; }
+            if (id == IDC_LOG_CLEAR) { ClearConsoleNow(); return 0; }
             if (id == IDC_CHECK_UPDATES) {
                 if (!g_Compiling && !g_UpdateBusy && !g_UpdateThread.joinable()) {
                     g_UpdateBusy = true;
@@ -1499,7 +1575,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_StatusText = L"Compilazione in corso...";
                 g_StatusKind = StatusKind::Info;
                 g_MarqueePos = 0;
-                SetWindowTextW(g_hEditConsole, L"");
+                ClearConsoleNow();
                 if (!g_MarqueeTimer) g_MarqueeTimer = SetTimer(hwnd, IDT_MARQUEE, 30, nullptr);
                 UpdateUiState();
 

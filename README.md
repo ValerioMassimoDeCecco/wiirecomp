@@ -252,6 +252,10 @@ in this one.
    - the system performs the static PowerPC → C++ translation;
    - it invokes CMake and the C++ compiler to produce `Game_Native.exe`;
    - every step and all compiler output appear in real time in the lower console.
+     Use **Info**, **Warning**, and **Errori** to show or hide each level. Messages are
+     white, yellow, and red respectively. The console scrolls vertically.
+     **Copia log** copies the visible messages, and **Pulisci log** clears the console.
+     The complete build log remains on disk.
 4. When done, click **"3. Avvia Gioco (.exe)"** (Launch game).
 
 There is no compiler-free mode: CMake and an installed C++ toolchain are always required.
