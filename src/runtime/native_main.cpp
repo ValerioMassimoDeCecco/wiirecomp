@@ -153,46 +153,14 @@ static bool SaveXfbBmp(const uint8_t* xfb, const std::string& filename, uint32_t
 
     out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
 
-    std::vector<uint32_t> bgra(width * height);
-    const uint8_t* pSrc = xfb;
-    uint32_t* pDst = bgra.data();
-
-    for (uint32_t y = 0; y < height; ++y) {
-        for (uint32_t x = 0; x < width; x += 2) {
-            uint8_t y0 = pSrc[0];
-            uint8_t u  = pSrc[1];
-            uint8_t y1 = pSrc[2];
-            uint8_t v  = pSrc[3];
-            pSrc += 4;
-
-            if ((y0 | u | y1 | v) == 0) {
-                pDst[y * width + x]     = 0xFF000000u;
-                pDst[y * width + x + 1] = 0xFF000000u;
-                continue;
-            }
-
-            int c0 = (int)y0 - 16; if (c0 < 0) c0 = 0;
-            int c1 = (int)y1 - 16; if (c1 < 0) c1 = 0;
-            int d = (int)u - 128;
-            int e = (int)v - 128;
-
-            auto ToBgra = [](int c, int d, int e) -> uint32_t {
-                int r = (298 * c + 409 * e + 128) >> 8;
-                int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-                int b = (298 * c + 516 * d + 128) >> 8;
-                if (r < 0) r = 0; else if (r > 255) r = 255;
-                if (g < 0) g = 0; else if (g > 255) g = 255;
-                if (b < 0) b = 0; else if (b > 255) b = 255;
-                return (0xFF000000u) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-            };
-
-            pDst[y * width + x]     = ToBgra(c0, d, e);
-            pDst[y * width + x + 1] = ToBgra(c1, d, e);
-        }
-    }
-
-    out.write(reinterpret_cast<const char*>(bgra.data()), imageSize);
-    return true;
+    std::vector<uint32_t> pixels((size_t)width * height);
+    ConvertXfbToRgba(xfb, width, height, pixels.data(), width, false, true,
+                     XfbDeinterlace::Weave, true);
+    // BMP stores BGRA, while the presenter uses RGBA.
+    for (uint32_t& p : pixels)
+        p = (p & 0xFF00FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu);
+    out.write(reinterpret_cast<const char*>(pixels.data()), imageSize);
+    return out.good();
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
