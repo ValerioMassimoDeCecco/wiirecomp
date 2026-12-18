@@ -289,6 +289,11 @@ inline uint32_t ViFrameSourceLine(uint32_t outRow, uint32_t fbHeight, XfbDeinter
     return (src < fbHeight) ? src : (fbHeight - 1u);
 }
 
+// Direct XFB writes need a periodic refresh even when the VI sequence is unchanged.
+inline constexpr bool XfbRefreshDue(uint64_t now, uint64_t lastPresent) {
+    return now - lastPresent >= 16u;
+}
+
 // Converte un XFB YUYV 4:2:2 in RGBA8 con R nel byte basso (layout dell'upload D3D12).
 // `dst` ha `dstStrideWords` uint32 per riga; le righe scritte sono quelle del frame
 // (fbHeight) oppure meta' in fieldMode (il solo campo corrente). Nessuna riga viene

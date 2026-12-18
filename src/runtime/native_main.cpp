@@ -603,12 +603,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             }
         }
 
-        // Presentazione lockstep col guest: un upload+Present(1) per ogni nuovo frame
-        // (seq TFBL cambiata), flip allo vsync del display. Niente re-present periodici:
-        // ri-uploadavano lo stesso buffer (con fence stall sul thread UI) e, sui titoli
-        // a buffer singolo, potevano ricopiare un frame a meta' disegno = tearing.
+        // Il guest puo' scrivere direttamente nell'XFB senza cambiare la seq VI.
+        // In quel caso ripresenta al ritmo del display per rendere visibili le modifiche.
         static uint64_t s_LastRenderedXfbSeq = ~0ULL;
         static uint64_t s_LastFieldSeq = 0;
+        static ULONGLONG s_LastPresentTick = 0;
         const uint64_t curXfbSeq = g_Memory.xfbSeq.load(std::memory_order_acquire);
         const ULONGLONG nowTick = GetTickCount64();
         const bool xfbChanged = (curXfbSeq != s_LastRenderedXfbSeq);
@@ -636,7 +635,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         const bool fieldMode = fieldSeparated && s_FieldsSeparate;
         const uint64_t curFieldSeq = fieldMode ? g_Memory.viFieldSeq.load(std::memory_order_acquire) : 0;
         const bool fieldChanged = fieldMode && curFieldSeq != s_LastFieldSeq;
-        if (g_Renderer.device && (xfbChanged || fieldChanged || g_Renderer.resizeDirty)) {
+        const bool refreshDue = WiiPort::XfbRefreshDue(nowTick, s_LastPresentTick);
+        if (g_Renderer.device && (xfbChanged || fieldChanged || g_Renderer.resizeDirty || refreshDue)) {
             float dispAspect = g_Config.aspectRatio;
             if (dispAspect == 0.0f || (dispAspect < 0.0f && dispAspect > -1.5f)) {
                 // Presenter stile Dolphin (CalculateDrawAspectRatio):
@@ -683,6 +683,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                                    xfbHostPtr,
                                    g_Memory.xfbWidth, g_Memory.xfbHeight, presentedSeq,
                                    fieldMode, g_Memory.viCurrentFieldTop);
+            s_LastPresentTick = nowTick;
             if (!firstFramePresentedLogged) {
                 firstFramePresentedLogged = true;
                 Log("[LOOP] Primo frame guest presentato: XFB " + std::to_string(g_Memory.xfbWidth) + "x" +

@@ -614,6 +614,10 @@ void TestViFieldAddressing() {
 // del fix il presenter riempiva di nero le righe del campo non corrente, dimezzando la
 // risoluzione verticale (testo con righe mancanti e sfarfallio a 30 Hz).
 void TestXfbPresentation() {
+    static_assert(!XfbRefreshDue(115, 100));
+    static_assert(XfbRefreshDue(116, 100));
+    static_assert(XfbRefreshDue(200, 100));
+    static_assert(XfbRefreshDue(4, UINT64_MAX - 11));
     auto sampleR = [](uint32_t px) -> uint32_t { return px & 0xFFu; };
     auto alphaOf = [](uint32_t px) -> uint32_t { return (px >> 24) & 0xFFu; };
 
