@@ -257,8 +257,12 @@ There is no compiler-free mode: CMake and an installed C++ toolchain are always 
 `WiiRecomp_Studio.exe` is fully self-contained, though: the static recompiler is linked into it
 and the native runtime sources are embedded as resources. Launched inside a repository checkout
 it builds there; launched on its own (e.g. from the download folder) it extracts the runtime into
-a `WiiRecomp_Workspace` folder next to the executable, configures the build on first use, and
+a `WiiRecomp_Workspace/versions/<version>-<commit>` folder next to the executable, configures the build on first use, and
 works there — no separate source tree or `wiirecomp.exe` needed.
+
+Use **Controlla aggiornamenti** in the Studio menu to check the latest GitHub release.
+Each Studio build uses its own workspace. Previous workspaces and their files remain
+available in `WiiRecomp_Workspace`.
 
 Compilation uses every core: the generated C++ is split into one translation unit per physical
 core (balanced by function size), the runtime headers are precompiled (PCH), and the build runs

@@ -155,6 +155,7 @@ target_link_libraries(WiiRecomp_Studio PRIVATE
     comdlg32
     dwmapi
     shell32
+    winhttp
 )
 
 # 5. Test di regressione (REL loader, Wiimote feedback, asset, IOS, audio AX)
@@ -164,6 +165,8 @@ if(WII_BUILD_TESTS)
 
     add_executable(test_build_log tests/test_build_log.cpp)
     add_test(NAME build_log COMMAND test_build_log)
+    add_executable(test_studio_version tests/test_studio_version.cpp)
+    add_test(NAME studio_version COMMAND test_studio_version)
 
     add_executable(test_rel_loader tests/test_rel_loader.cpp)
     target_include_directories(test_rel_loader PRIVATE include)

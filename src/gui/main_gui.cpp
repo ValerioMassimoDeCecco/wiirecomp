@@ -11,6 +11,7 @@
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <string>
 #include <vector>
 #include <thread>
@@ -24,6 +25,7 @@
 #include "wii_types.hpp"
 #include "recompiler_api.hpp"
 #include "build_log.hpp"
+#include "studio_version.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -38,12 +40,14 @@
 // Custom Window Messages
 #define WM_APP_APPEND_LOG   (WM_APP + 1)
 #define WM_APP_BUILD_DONE   (WM_APP + 2)
+#define WM_APP_UPDATE_DONE  (WM_APP + 3)
 
 // UI IDs
 #define IDC_BTN_BROWSE      102
 #define IDC_BTN_RUN         104
 #define IDC_EDIT_CONSOLE    105
 #define IDC_BTN_COMPILE     107
+#define IDC_CHECK_UPDATES   108
 #define IDT_MARQUEE         1
 
 // Palette della scheda (proposta E)
@@ -118,6 +122,9 @@ std::queue<std::wstring> g_LogQueue;
 bool g_LogMessagePending = false;
 std::ofstream g_BuildLog;
 std::thread g_WorkerThread;
+std::thread g_UpdateThread;
+std::wstring g_UpdateResult;
+bool g_UpdateAvailable = false;
 std::wstring g_SelectedDolPath;
 std::filesystem::path g_LastBuiltExe;
 std::filesystem::path g_ProjectRoot;
@@ -130,6 +137,59 @@ static std::wstring AsciiToWide(const std::string& s) {
     std::wstring out((size_t)wlen, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), wlen);
     return out;
+}
+
+static void CheckStudioUpdates(HWND hwnd) {
+    g_UpdateAvailable = false;
+    g_UpdateResult = L"Impossibile controllare gli aggiornamenti. Verifica la connessione e riprova.";
+    HINTERNET session = WinHttpOpen(L"WiiRecomp-Studio",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET host = nullptr, request = nullptr;
+    std::string body;
+    if (session) {
+        WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);
+        host = WinHttpConnect(session, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    }
+    if (host) request = WinHttpOpenRequest(host, L"GET",
+        L"/repos/ValerioMassimoDeCecco/wiirecomp/releases/latest", nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    DWORD status = 0, statusSize = sizeof(status);
+    bool ok = request && WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+              WinHttpReceiveResponse(request, nullptr) &&
+              WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX) &&
+              status == 200;
+    if (ok) {
+        char buffer[4096];
+        DWORD count = 0;
+        do {
+            if (!WinHttpReadData(request, buffer, sizeof(buffer), &count)) { ok = false; break; }
+            body.append(buffer, count);
+            if (body.size() > 262144) { ok = false; break; }
+        } while (count);
+    }
+    if (request) WinHttpCloseHandle(request);
+    if (host) WinHttpCloseHandle(host);
+    if (session) WinHttpCloseHandle(session);
+    if (ok) {
+        const auto key = body.find("\"tag_name\"");
+        const auto colon = key == std::string::npos ? key : body.find(':', key + 10);
+        const auto start = colon == std::string::npos ? colon : body.find('"', colon + 1);
+        const auto end = start == std::string::npos ? start : body.find('"', start + 1);
+        if (end != std::string::npos) {
+            const auto tag = body.substr(start + 1, end - start - 1);
+            const auto latest = ParseStudioVersion(tag);
+            const auto current = ParseStudioVersion(kStudioVersion);
+            if (latest && current) {
+                g_UpdateAvailable = *latest > *current;
+                g_UpdateResult = g_UpdateAvailable
+                    ? L"È disponibile WiiRecomp Studio " + AsciiToWide(tag) + L". Aprire la pagina della release?"
+                    : L"Studio è aggiornato. Versione installata " + AsciiToWide(kStudioVersion) + L".";
+            }
+        }
+    }
+    PostMessageW(hwnd, WM_APP_UPDATE_DONE, 0, 0);
 }
 
 void AppendConsoleLog(const std::wstring& line) {
@@ -201,7 +261,8 @@ static std::filesystem::path ExeDirectory() {
 // Cartella di lavoro accanto all'exe quando i sorgenti del repo non ci sono:
 // contiene il runtime nativo estratto dalle risorse incorporate (RCDATA).
 static std::filesystem::path WorkspacePath() {
-    return ExeDirectory() / L"WiiRecomp_Workspace";
+    return ExeDirectory() / L"WiiRecomp_Workspace" / L"versions" /
+           (AsciiToWide(kStudioVersion) + L"-" + AsciiToWide(WiiPort::BuildCommit()));
 }
 
 // Trova la root del progetto cercando CMakeLists.txt:
@@ -211,7 +272,8 @@ static std::filesystem::path WorkspacePath() {
 std::filesystem::path FindProjectRoot(bool& outHasRepo) {
     auto searchUp = [](std::filesystem::path cur) {
         for (int i = 0; i < 5; ++i) {
-            if (std::filesystem::exists(cur / "CMakeLists.txt")) return cur;
+            if (std::filesystem::exists(cur / "CMakeLists.txt") &&
+                std::filesystem::exists(cur / "src/gui/main_gui.cpp")) return cur;
             if (cur.has_parent_path() && cur.parent_path() != cur) cur = cur.parent_path();
             else break;
         }
@@ -220,10 +282,8 @@ std::filesystem::path FindProjectRoot(bool& outHasRepo) {
     std::filesystem::path found = searchUp(std::filesystem::current_path());
     if (found.empty()) found = searchUp(ExeDirectory());
     if (!found.empty()) { outHasRepo = true; return found; }
-    std::filesystem::path ws = WorkspacePath();
-    if (std::filesystem::exists(ws / "CMakeLists.txt")) { outHasRepo = true; return ws; }
     outHasRepo = false;
-    return std::filesystem::current_path();
+    return WorkspacePath();
 }
 
 // --- Runtime incorporato -------------------------------------------------
@@ -253,22 +313,37 @@ static bool ExtractEmbeddedRuntime(const std::filesystem::path& baseDir) {
         if (rel.empty()) continue;
         HRSRC res = FindResourceW(g_hInstance, MAKEINTRESOURCEW(1001 + idx), kRcData);
         ++idx;
-        if (!res) continue;
+        if (!res) return false;
         HGLOBAL h = LoadResource(g_hInstance, res);
-        if (!h) continue;
+        if (!h) return false;
         const void* data = LockResource(h);
         DWORD size = SizeofResource(g_hInstance, res);
-        if (!data || size == 0) continue;
+        if (!data || size == 0) return false;
         std::filesystem::path out = baseDir / std::filesystem::path(rel);
         std::error_code ec;
         std::filesystem::create_directories(out.parent_path(), ec);
         std::ofstream f(out, std::ios::binary | std::ios::trunc);
-        if (f) {
-            f.write(static_cast<const char*>(data), size);
-            if (f) any = true;
-        }
+        if (!f) return false;
+        f.write(static_cast<const char*>(data), size);
+        f.close();
+        if (!f) return false;
+        any = true;
     }
     return any;
+}
+
+static bool WriteWorkspaceCMakeLists(const std::filesystem::path& ws);
+
+static bool PrepareStudioWorkspace(const std::filesystem::path& ws) {
+    std::error_code ec;
+    const auto ready = ws / ".studio-ready";
+    if (std::filesystem::exists(ready, ec) && std::filesystem::exists(ws / "CMakeLists.txt", ec))
+        return true;
+    if (!ExtractEmbeddedRuntime(ws) || !WriteWorkspaceCMakeLists(ws)) return false;
+    std::ofstream marker(ready, std::ios::binary);
+    marker << WiiPort::BuildCommit();
+    marker.close();
+    return static_cast<bool>(marker);
 }
 
 static bool WriteWorkspaceCMakeLists(const std::filesystem::path& ws) {
@@ -1071,6 +1146,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
 
             CreateUiResources();
+            HMENU menu = CreateMenu();
+            if (menu) {
+                AppendMenuW(menu, MF_STRING, IDC_CHECK_UPDATES, L"Controlla aggiornamenti...");
+                SetMenu(hwnd, menu);
+            }
 
             g_hBtnBrowse = CreateWindowW(L"BUTTON", L"Sfoglia...",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
@@ -1095,7 +1175,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g_HasRepoSources) {
                 AppendConsoleLog(L"[INFO] Cartella sorgenti del progetto non trovata: uso il runtime integrato nell'exe.");
                 std::filesystem::path ws = WorkspacePath();
-                if (ExtractEmbeddedRuntime(ws) && WriteWorkspaceCMakeLists(ws)) {
+                if (PrepareStudioWorkspace(ws)) {
                     g_ProjectRoot = ws;
                     g_HasRepoSources = true;
                     AppendConsoleLog(L"[INFO] Runtime estratto in: " + ws.wstring());
@@ -1244,6 +1324,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
+            if (id == IDC_CHECK_UPDATES) {
+                if (!g_UpdateThread.joinable()) {
+                    EnableMenuItem(GetMenu(hwnd), IDC_CHECK_UPDATES, MF_BYCOMMAND | MF_GRAYED);
+                    g_UpdateThread = std::thread(CheckStudioUpdates, hwnd);
+                }
+                return 0;
+            }
             if (id == IDC_BTN_BROWSE) {
                 if (g_Compiling) return 0;
                 wchar_t szFile[MAX_PATH] = L"";
@@ -1340,6 +1427,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_APP_UPDATE_DONE: {
+            if (g_UpdateThread.joinable()) g_UpdateThread.join();
+            EnableMenuItem(GetMenu(hwnd), IDC_CHECK_UPDATES, MF_BYCOMMAND | MF_ENABLED);
+            const int answer = MessageBoxW(hwnd, g_UpdateResult.c_str(), L"Aggiornamenti Studio",
+                MB_ICONINFORMATION | (g_UpdateAvailable ? MB_YESNO : MB_OK));
+            if (g_UpdateAvailable && answer == IDYES)
+                ShellExecuteW(hwnd, L"open",
+                    L"https://github.com/ValerioMassimoDeCecco/wiirecomp/releases/latest",
+                    nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+
         case WM_APP_BUILD_DONE: {
             BOOL ok = (BOOL)wParam;
             g_Compiling = false;
@@ -1362,6 +1461,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY: {
+            if (g_UpdateThread.joinable()) g_UpdateThread.join();
             if (g_MarqueeTimer) {
                 KillTimer(hwnd, IDT_MARQUEE);
                 g_MarqueeTimer = 0;
@@ -1457,10 +1557,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     RegisterClassW(&wc);
 
+    const std::wstring windowTitle = L"WiiRecomp Studio " + AsciiToWide(kStudioVersion);
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         CLASS_NAME,
-        L"WiiRecomp Studio - Recompilazione Statica Wii → Windows (AOT)",
+        windowTitle.c_str(),
         WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
         winX, winY, winW, winH,
         nullptr, nullptr, hInstance, nullptr
