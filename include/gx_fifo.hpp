@@ -116,6 +116,7 @@ public:
     uint32_t efbCopySrcW = 640, efbCopySrcH = 480;
     uint32_t xfbCopyDstAddr = 0;
     uint32_t xfbCopyStrideBytes = 640 * 2;
+    uint32_t copyFilterLo = 0x595000, copyFilterHi = 0x15;
     uint8_t  clearColor[4] = {0, 0, 0, 255}; // R, G, B, A
     uint32_t clearZ = 0x00FFFFFF;
 
@@ -258,6 +259,8 @@ public:
         std::memset(fogRangeK, 0, sizeof(fogRangeK));
         efbPixelFormat = 1;
         ditherEnabled = false;
+        copyFilterLo = 0x595000;
+        copyFilterHi = 0x15;
         for (int i = 0; i < 4; ++i) {
             tevReg[i][0] = tevReg[i][1] = tevReg[i][2] = tevReg[i][3] = 255;
             tevKonst[i][0] = tevKonst[i][1] = tevKonst[i][2] = tevKonst[i][3] = 255;
@@ -913,6 +916,10 @@ private:
             clearZ = val & 0x00FFFFFFu;
         } else if (reg == 0x52) { // PE_COPY_EXECUTE (GX_CopyDisp / GX_CopyTex)
             ExecuteEFBCopy(val);
+        } else if (reg == 0x53) { // COPY_FILTER weights 0..3
+            copyFilterLo = val;
+        } else if (reg == 0x54) { // COPY_FILTER weights 4..6
+            copyFilterHi = val;
         } else if (reg == 0x64) { // LOAD_TLUT0
             tmemToTlut[0].addr = (val & 0x00FFFFFFu) << 5;
         } else if (reg == 0x65) { // LOAD_TLUT1
@@ -3671,11 +3678,16 @@ private:
             uint32_t h = std::min<uint32_t>(efbCopySrcH, EFB_MAX_H - std::min(efbCopySrcY, EFB_MAX_H));
             uint32_t stride = xfbCopyStrideBytes ? xfbCopyStrideBytes : (w * 2);
             uint8_t* dstBase = GuestPtrMut(xfbCopyDstAddr, (size_t)h * stride);
-            if (dstBase && w >= 2) {
+            if (dstBase && w >= 2 && h > 0) {
                 const uint32_t n = internalScale * internalScale;
-                auto SampleLogical = [&](uint32_t x, uint32_t y, int& r, int& g, int& b) {
+                const uint32_t topWeight = (copyFilterLo & 63u) + ((copyFilterLo >> 6) & 63u);
+                const uint32_t midWeight = ((copyFilterLo >> 12) & 63u) + ((copyFilterLo >> 18) & 63u) + (copyFilterHi & 63u);
+                const uint32_t bottomWeight = ((copyFilterHi >> 6) & 63u) + ((copyFilterHi >> 12) & 63u);
+                const int minY = (val & 1u) ? (int)efbCopySrcY : 0;
+                const int maxY = (val & 2u) ? (int)(efbCopySrcY + h - 1) : (int)EFB_MAX_H - 1;
+                auto SampleLogical = [&](uint32_t x, uint32_t y) {
                     const uint32_t sx = (efbCopySrcX + x) * internalScale;
-                    const uint32_t sy = (efbCopySrcY + y) * internalScale;
+                    const uint32_t sy = y * internalScale;
                     uint32_t sr = 0, sg = 0, sb = 0;
                     for (uint32_t yy = 0; yy < internalScale; ++yy) {
                         const uint32_t* rowp = &efbColor[(size_t)std::min<uint32_t>(sy + yy, efbH - 1) * efbW];
@@ -3684,14 +3696,29 @@ private:
                             sr += p & 0xFF; sg += (p >> 8) & 0xFF; sb += (p >> 16) & 0xFF;
                         }
                     }
-                    r = (int)(sr / n); g = (int)(sg / n); b = (int)(sb / n);
+                    return (sr / n) | ((sg / n) << 8) | ((sb / n) << 16);
+                };
+                auto SampleFiltered = [&](uint32_t x, uint32_t y) {
+                    const int sy = (int)(efbCopySrcY + y);
+                    const uint32_t mid = SampleLogical(x, (uint32_t)sy);
+                    if (!topWeight && !bottomWeight && midWeight == 64) return mid;
+                    const uint32_t top = topWeight ? SampleLogical(x, (uint32_t)std::clamp(sy - 1, minY, maxY)) : 0u;
+                    const uint32_t bottom = bottomWeight ? SampleLogical(x, (uint32_t)std::clamp(sy + 1, minY, maxY)) : 0u;
+                    uint32_t result = 0;
+                    for (int shift = 0; shift < 24; shift += 8) {
+                        const uint32_t sum = ((top >> shift) & 255u) * topWeight +
+                                             ((mid >> shift) & 255u) * midWeight +
+                                             ((bottom >> shift) & 255u) * bottomWeight;
+                        result |= std::min((sum >> 6) & 0x1FFu, 255u) << shift;
+                    }
+                    return result;
                 };
                 for (uint32_t y = 0; y < h; ++y) {
                     uint8_t* row = dstBase + (size_t)y * stride;
                     for (uint32_t x = 0; x + 1 < w; x += 2) {
-                        int r0, g0, b0, r1, g1, b1;
-                        SampleLogical(x, y, r0, g0, b0);
-                        SampleLogical(x + 1, y, r1, g1, b1);
+                        const uint32_t p0 = SampleFiltered(x, y), p1 = SampleFiltered(x + 1, y);
+                        const int r0 = p0 & 255u, g0 = (p0 >> 8) & 255u, b0 = (p0 >> 16) & 255u;
+                        const int r1 = p1 & 255u, g1 = (p1 >> 8) & 255u, b1 = (p1 >> 16) & 255u;
                         const int rAvg = (r0 + r1) >> 1, gAvg = (g0 + g1) >> 1, bAvg = (b0 + b1) >> 1;
 
                         const uint32_t y0 = (uint32_t)(16 + ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8));

@@ -16,7 +16,7 @@ posizione, propone un ordine di lavoro con stime.
 | **F0 — harness** | **parziale** | `tools/frame_diff.py` (BMP/PNG, allineamento ±N px, MAE/RMSE/P99, quote entro 1/2/4/8 LSB, errore strutturale, SSIM, errore pesato Y'CbCr) con `--selftest` in CI; cattura deterministica nel runtime: `WII_DUMP_FRAME=<N>`, `WII_XFB_DUMP=<path>`, `WII_QUIT_AFTER=<N>`. **Manca** la baseline CSV: richiede la build Windows, un DOL sintetico (S1–S5) e le catture Dolphin pinnate |
 | **F1 — filtro + dither** | **fatto** | filtro bilineare a 4 tap su `TX_SETMODE0` (`mag_filter` bit 4, `min_filter` bit 7) e dithering 2x2 Bayer con quantizzazione RGBA6 su `CMODE0` bit 2; test in `tests/test_gx_visual.cpp` |
 | **F2 — mip/LOD** | da fare | nessuna selezione di livello: `TX_SETMODE1` non è decodificato, `lod_bias` non è letto |
-| **F3 — formato EFB + copy filter** | **parziale** | le scritture EFB quantizzano RGB8, RGBA6 e RGB565, anche senza dither; restano il filtro di copia e la reinterpretazione dei dati al cambio di formato |
+| **F3 — formato EFB + copy filter** | **parziale** | le scritture EFB quantizzano RGB8, RGBA6 e RGB565; la copia XFB applica il filtro verticale. Restano la reinterpretazione al cambio formato, il filtro per le texture e la scala verticale |
 | **F4 — fill rule e split dei quad** | da fare | — |
 | **F5 — gamma e catena colore** | da fare | — |
 | **F6 — presenter (rescale, deinterlace, formati)** | da fare | — |
@@ -143,7 +143,7 @@ in misura. Stime in giorni-uomo, indicative.
 | **G1** ~~banding~~ **chiuso (F1)** | Banding su cieli, nebbia, gradienti dei menu: il dithering hardware non c'era | il bit `dither` sta in `CMODE0` (BP 0x41, **bit 2**), non in `GENMODE`, e non era letto. Ora `include/gx_fifo.hpp` lo decodifica e applica la matrice 2x2 Bayer con quantizzazione RGBA6 su `WriteColorEFB` (`ApplyEfbDither`, test in `tests/test_gx_visual.cpp`) | A | 1–2 g | S4 |
 | **G2** ~~filtro texture~~ **chiuso (F1)** | Testo e HUD sfocati o "a blocchi" rispetto alla console; glifi 1 px che si spezzano | `TX_SETMODE0` (BP 0x80-0x83) era letto solo per `wrapS`/`wrapT` e il campionamento era `floor(u·W)`. Ora `mag_filter` (bit 4) e `min_filter` (bit 7) sono letti e il campionamento usa 4 tap bilineari con mezzo texel di offset (`SampleBilinearFp`); **resta** l'assenza di mip (G3) e `TX_SETMODE1` continua a non essere decodificato. Il percorso bilineare copre il caso a texture singola: due texture diverse nello stesso draw restano point-sampled | A | 5–8 g | S2, S6 |
 | **G3** | Aliasing e shimmering su pavimenti/terreni in movimento: nessun mip | nessuna selezione di livello LOD, `lodBias` mai letto (stessa sede di G2) | A | 3–5 g | S3 |
-| **G4** | Nitidezza/sfarfallio diversi in interlacciato; il testo "vibra" come non dovrebbe | filtro di copia GX (deflicker, `GX_SetCopyFilter`) assente: nessuna occorrenza di `deflicker`/`CopyFilter` in `include/` e `src/` | B | 3–5 g | S6 |
+| **G4** **parziale** | Nitidezza/sfarfallio diversi in interlacciato; il testo "vibra" come non dovrebbe | La copia XFB usa i coefficienti verticali BP 0x53/0x54 con clamp ai bordi. Restano filtro delle copie texture, scala verticale e confronto con hardware | B | 3–5 g | S6, test FIFO in `tests/test_gx_visual.cpp` |
 | **G5** | Colori globalmente più chiari/scuri o contrastati se il gioco imposta gamma ≠ 1 | nessuna gestione gamma in tutta la catena (nessuna occorrenza di `gamma`); i campi gamma/deflicker di `VI_DISPLAY_CONFIG` non sono applicati dal presenter | B | 2–3 g | S1 |
 | **G6** **parziale** | Sfumature troppo fini e assenza di dithering conseguente | `efbPixelFormat` quantizza ora le scritture RGB8, RGBA6 e RGB565 nei percorsi generici e ottimizzati. Il formato e il dither sono salvati per i triangoli accodati. Restano la reinterpretazione al cambio di formato e il confronto con l'hardware | B | 3–4 g | S1, S5 |
 | **G7** | Differenze di 1 LSB su superfici illuminate o sfumate | catena TEV/interpolazione in interi con arrotondamenti propri (`EvaluateTEV*`, `RunScanlinePE`); non è mai stata confrontata con l'hardware | C→B | 2–4 g (misura) | S1, S4 |
@@ -242,7 +242,7 @@ rate sono un trade-off, non un assioma.
 | `include/native_renderer_d3d12.hpp:183-187,216` | shader passthrough, nessun MSAA (`SampleDesc.Count = 1`) |
 | `include/wii_types.hpp:233,257-284` | letterbox e mappatura weave/bob |
 | `src/runtime/native_main.cpp:206-232` | `WII_SSAA`, `WII_PRESENT_DUMP` (throttle 500 ms) |
-| assenza di `deflicker`/`CopyFilter`/`gamma` in `include/` e `src/` | filtro di copia e gamma non implementati |
+| `include/gx_fifo.hpp` (`copyFilterLo`, `copyFilterHi`) | filtro verticale EFB→XFB; gamma e filtro delle copie texture ancora da implementare |
 | `include/gx_fifo.hpp` (`ApplyEfbDither`, `SampleBilinearFp`, `magFilter`/`minFilter`, `ditherEnabled`) | **F1**: dither RGBA6 e filtro bilineare applicati |
 | `tests/test_gx_visual.cpp` | test di dither, quantizzazione e scritture EFB via FIFO (blend, alpha, texture e clear), più bilineare |
 | `tools/frame_diff.py` | confronto frame con `--selftest` (round-trip BMP/PNG, allineamento, metriche) eseguito in CI |
@@ -254,6 +254,7 @@ Comandi per ricontrollare:
 grep -n "ditherEnabled\|ApplyEfbDither" include/gx_fifo.hpp   # dither: CMODE0 bit 2
 grep -n "magFilter\|SampleBilinearFp" include/gx_fifo.hpp      # filtro: TX_SETMODE0 bit 4/7
 grep -n "lodBias\|TX_SETMODE1" include/gx_fifo.hpp             # ancora assenti (F2)
-grep -rn -i "deflicker\|copyfilter\|gamma" include/ src/   # nessun risultato
+grep -n "copyFilterLo\|copyFilterHi" include/gx_fifo.hpp     # filtro di copia XFB
+grep -rn -i "gamma" include/ src/                           # gamma da verificare
 grep -n "MIN_MAG_MIP_LINEAR\|SampleDesc.Count" include/native_renderer_d3d12.hpp
 ```

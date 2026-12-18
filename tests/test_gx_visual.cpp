@@ -148,6 +148,62 @@ void TestEfbWrites() {
     CHECK(gx.efbColor[5 * gx.efbW + 77] == Pack(125, 69, 203, 130));
 }
 
+void TestEfbCopyFilter() {
+    GXCommandProcessor gx;
+    std::vector<uint8_t> memory(1024);
+    gx.BindMemory(memory.data(), memory.size(), nullptr, 0, {});
+    const uint32_t rows[] = {20, 40, 80, 120, 160};
+    for (uint32_t y = 9; y <= 13; ++y) {
+        const uint32_t v = rows[y - 9];
+        gx.efbColor[y * gx.efbW + 3] = gx.efbColor[y * gx.efbW + 4] = Pack(v, v, v);
+    }
+    SendRegister(gx, 0x61, 0x49, 3u | (10u << 10));
+    SendRegister(gx, 0x61, 0x4A, 1u | (2u << 10)); // 2 x 3 source
+    SendRegister(gx, 0x61, 0x4B, 1); // destination at byte 32
+    SendRegister(gx, 0x61, 0x4D, 1); // 32-byte stride
+    auto CheckRow = [&](int row, int gray) {
+        const uint8_t y = (uint8_t)(16 + ((220 * gray + 128) >> 8));
+        const size_t offset = 32 + row * 32;
+        CHECK(memory[offset] == y && memory[offset + 1] == 128);
+        CHECK(memory[offset + 2] == y && memory[offset + 3] == 128);
+    };
+    SendRegister(gx, 0x61, 0x52, 1u << 14); // default filter is identity
+    CheckRow(0, 40); CheckRow(1, 80); CheckRow(2, 120);
+
+    SendRegister(gx, 0x61, 0x53, 32); // 32 above, 32 below
+    SendRegister(gx, 0x61, 0x54, 32u << 6);
+    SendRegister(gx, 0x61, 0x52, 1u << 14);
+    CheckRow(0, 50); CheckRow(1, 80); CheckRow(2, 120);
+    SendRegister(gx, 0x61, 0x52, (1u << 14) | 3u); // clamp to source rectangle
+    CheckRow(0, 60); CheckRow(1, 80); CheckRow(2, 100);
+
+    SendRegister(gx, 0x61, 0x53, 16u | (16u << 6) | (32u << 12));
+    SendRegister(gx, 0x61, 0x54, 0);
+    SendRegister(gx, 0x61, 0x52, 1u << 14);
+    CheckRow(0, 30); CheckRow(1, 60); CheckRow(2, 100);
+
+    for (uint32_t y = 9; y <= 13; ++y)
+        gx.efbColor[y * gx.efbW + 3] = gx.efbColor[y * gx.efbW + 4] = Pack(255, 255, 255);
+    SendRegister(gx, 0x61, 0x53, 0xFFFFFF);
+    SendRegister(gx, 0x61, 0x54, 0xFFFFFF);
+    SendRegister(gx, 0x61, 0x52, 1u << 14);
+    CheckRow(1, 221); // 9-bit accumulator wraps before saturation
+    gx.ResetState();
+    CHECK(gx.copyFilterLo == 0x595000 && gx.copyFilterHi == 0x15);
+
+    gx.SetInternalScale(2);
+    for (uint32_t y : {9u, 11u}) for (uint32_t x = 3; x <= 4; ++x) {
+        const uint32_t color = y == 9 ? (x == 3 ? Pack(255, 0, 0) : Pack(0, 255, 0))
+                                      : (x == 3 ? Pack(0, 0, 255) : Pack(255, 255, 255));
+        for (uint32_t dy = 0; dy < 2; ++dy) for (uint32_t dx = 0; dx < 2; ++dx)
+            gx.efbColor[(y * 2 + dy) * gx.efbW + x * 2 + dx] = color;
+    }
+    SendRegister(gx, 0x61, 0x53, 16);
+    SendRegister(gx, 0x61, 0x54, 48u << 6);
+    SendRegister(gx, 0x61, 0x52, 1u << 14);
+    CHECK(memory[32] == 51 && memory[33] == 156 && memory[34] == 212 && memory[35] == 124);
+}
+
 // Flipper dithers into the 6-bit EFB with a 2x2 Bayer matrix:
 //   v' = (v - (v >> 6)) + ((x ^ y) << 1) + y, then quantised to 6 bits and expanded to 8.
 void TestEfbDitherPattern() {
@@ -261,6 +317,7 @@ void TestBilinearAllWeights() {
 int main() {
     TestEfbFormats();
     TestEfbWrites();
+    TestEfbCopyFilter();
     TestEfbDitherPattern();
     TestEfbDitherChannelsAndQuantisation();
     TestBilinearExactTexels();
