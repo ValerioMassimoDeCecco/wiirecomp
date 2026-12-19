@@ -29,6 +29,12 @@ public:
     static constexpr uint64_t CLUSTER_HASH_SIZE = 0x400ULL;
     static constexpr size_t   MAX_CACHED_CLUSTERS = 128;     // ~4 MB cache LRU
 
+    struct DiscHeaderInfo {
+        std::string gameId;
+        std::string gameTitle;
+        bool isWii = false;
+    };
+
     bool isOpen = false;
     bool isWbfs = false;
     bool isWiiDisc = false;
@@ -258,6 +264,49 @@ public:
         if (std::memcmp(hdr, "WBFS", 4) == 0) return true;
         if (ReadBE32(hdr + 0x18) == 0x5D1C9EA3u || ReadBE32(hdr + 0x1C) == 0xC2339F3Du) return true;
         return false;
+    }
+
+    // Legge solo l'header grezzo (senza decifrare partizioni) per mostrare ID/titolo.
+    static bool ReadRawDiscHeader(const std::string& path, DiscHeaderInfo& info) {
+        info = {};
+        const bool device = IsDevicePath(path);
+        const std::string openPath = NormalizePath(path);
+        HANDLE h = CreateFileA(openPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, device ? FILE_FLAG_RANDOM_ACCESS : FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        uint8_t hdr[0x100] = {};
+        bool ok = false;
+        if (device) {
+            ok = RawSectorRead(h, 0, hdr, sizeof(hdr));
+        } else {
+            DWORD got = 0;
+            ok = ::ReadFile(h, hdr, sizeof(hdr), &got, nullptr) && got >= sizeof(hdr);
+        }
+        CloseHandle(h);
+        if (!ok) return false;
+        const uint32_t wiiMagic = ReadBE32(hdr + 0x18);
+        const uint32_t gcMagic = ReadBE32(hdr + 0x1C);
+        if (wiiMagic != 0x5D1C9EA3u && gcMagic != 0xC2339F3Du) return false;
+        info.isWii = (wiiMagic == 0x5D1C9EA3u);
+        info.gameId.assign(reinterpret_cast<const char*>(hdr), 6);
+        const char* titlePtr = reinterpret_cast<const char*>(hdr + 0x20);
+        info.gameTitle.assign(titlePtr, strnlen(titlePtr, 64));
+        return true;
+    }
+
+    // Cerca un disco Wii/GameCube inserito in un lettore ottico fisico o virtuale.
+    static std::string FindOpticalDiscDrive() {
+        wchar_t drives[512] = {};
+        const DWORD len = GetLogicalDriveStringsW(511, drives);
+        if (len == 0) return {};
+        for (const wchar_t* d = drives; *d; d += wcslen(d) + 1) {
+            if (GetDriveTypeW(d) != DRIVE_CDROM) continue;
+            std::string dev = "\\\\.\\";
+            dev.push_back((char)d[0]);
+            dev.push_back(':');
+            if (IsDiscImage(dev)) return dev;
+        }
+        return {};
     }
 
     void Close() {

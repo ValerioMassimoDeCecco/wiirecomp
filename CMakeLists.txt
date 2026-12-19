@@ -149,9 +149,23 @@ file(WRITE "${_wii_rc}" "${_wii_rc_lines}")
 set_source_files_properties("${_wii_rc}" PROPERTIES OBJECT_DEPENDS "${WII_RUNTIME_HEADERS}")
 target_sources(WiiRecomp_Studio PRIVATE "${_wii_rc}")
 
-# 4b. Launcher da lettore ottico fisico o ISO montata virtualmente
-add_executable(WiiRecompLauncher src/launcher/main.cpp)
-target_link_libraries(WiiRecompLauncher PRIVATE bcrypt shell32)
+# MinGW ignora il #pragma comment(linker, "/manifestdependency:...") in
+# main_gui.cpp: senza un manifesto risorsa comctl32 resta alla v5, che non
+# esporta TaskDialogIndirect, e l'exe non parte ("punto di ingresso mancante").
+if(NOT MSVC)
+    set(_wii_studio_manifest "${CMAKE_CURRENT_BINARY_DIR}/WiiRecomp_Studio.manifest")
+    file(WRITE "${_wii_studio_manifest}" "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+        "  <dependency>\n"
+        "    <dependentAssembly>\n"
+        "      <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\" />\n"
+        "    </dependentAssembly>\n"
+        "  </dependency>\n"
+        "</assembly>\n")
+    set(_wii_studio_manifest_rc "${CMAKE_CURRENT_BINARY_DIR}/studio_manifest.rc")
+    file(WRITE "${_wii_studio_manifest_rc}" "1 24 \"${_wii_studio_manifest}\"\n")
+    target_sources(WiiRecomp_Studio PRIVATE "${_wii_studio_manifest_rc}")
+endif()
 
 target_link_libraries(WiiRecomp_Studio PRIVATE
     bcrypt

@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <winhttp.h>
@@ -152,6 +153,8 @@ bool g_UpdateAvailable = false;
 bool g_UpdateBusy = false;
 std::atomic_bool g_UpdateCancel{false};
 std::wstring g_SelectedDolPath;
+std::wstring g_SelectedDiscLabel;
+bool g_AutoSelectedFallback = false;
 std::filesystem::path g_LastBuiltExe;
 std::filesystem::path g_ProjectRoot;
 bool g_HasRepoSources = false;
@@ -655,6 +658,21 @@ static std::wstring FormatLabel(const std::wstring& path) {
     return L"\u2014";
 }
 
+static std::wstring SelectedFileDisplayName() {
+    if (!g_SelectedDiscLabel.empty()) return g_SelectedDiscLabel;
+    return std::filesystem::path(g_SelectedDolPath).filename().wstring();
+}
+
+static void RefreshSelectedDiscLabel() {
+    g_SelectedDiscLabel.clear();
+    const std::string raw = std::filesystem::path(g_SelectedDolPath).string();
+    if (!WiiPort::DiscImageReader::IsDevicePath(raw)) return;
+    WiiPort::DiscImageReader::DiscHeaderInfo info;
+    if (!WiiPort::DiscImageReader::ReadRawDiscHeader(raw, info)) return;
+    if (!info.gameTitle.empty()) g_SelectedDiscLabel = AsciiToWide(info.gameTitle);
+    AppendConsoleLog(L"[DISC] Disco Wii/GameCube: " + AsciiToWide(info.gameId) + L" - " + AsciiToWide(info.gameTitle));
+}
+
 static bool RunButtonAvailable() {
     if (g_Compiling || !g_RunReady || g_LastBuiltExe.empty()) return false;
     std::error_code ec;
@@ -865,7 +883,7 @@ static void PaintUi(HWND hwnd, HDC dc) {
                   DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         SelectObject(dc, f);
     } else {
-        std::wstring name = std::filesystem::path(g_SelectedDolPath).filename().wstring();
+        std::wstring name = SelectedFileDisplayName();
         RECT n = {L.card.left + Dp(32), L.card.top + cardH * 28 / 100,
                   L.card.right - Dp(32), L.card.top + cardH * 48 / 100};
         HGDIOBJ f = SelectObject(dc, g_hFontCardTitle);
@@ -883,8 +901,7 @@ static void PaintUi(HWND hwnd, HDC dc) {
     }
 
     // Titolo: nome del file oppure stato iniziale.
-    const std::wstring title = hasFile
-        ? std::filesystem::path(g_SelectedDolPath).filename().wstring()
+    const std::wstring title = hasFile ? SelectedFileDisplayName()
         : std::wstring(L"Nessun gioco selezionato");
     HGDIOBJ oldFont = SelectObject(dc, g_hFontTitle);
     SetTextColor(dc, kColorText);
@@ -986,8 +1003,10 @@ static void UpdateUiState() {
 
 static void SetSelectedFile(const std::wstring& path) {
     g_SelectedDolPath = path;
+    g_AutoSelectedFallback = false;
     g_RunReady = false;
     AppendConsoleLog(L"[GUI] File gioco selezionato: " + path);
+    RefreshSelectedDiscLabel();
     if (HasSelectedFile()) {
         g_StatusText = L"File pronto: avvia Ricompila in EXE.";
         g_StatusKind = StatusKind::Info;
@@ -996,6 +1015,19 @@ static void SetSelectedFile(const std::wstring& path) {
         g_StatusKind = StatusKind::None;
     }
     UpdateUiState();
+}
+
+static ULONGLONG g_LastDiscScanTick = 0;
+static bool TrySelectDetectedDisc(bool force = false) {
+    if (g_Compiling || g_UpdateBusy) return false;
+    if (!g_SelectedDolPath.empty() && !g_AutoSelectedFallback) return false;
+    const ULONGLONG now = GetTickCount64();
+    if (!force && g_LastDiscScanTick && now - g_LastDiscScanTick < 1500) return false;
+    g_LastDiscScanTick = now;
+    const std::string disc = WiiPort::DiscImageReader::FindOpticalDiscDrive();
+    if (disc.empty()) return false;
+    SetSelectedFile(AsciiToWide(disc));
+    return true;
 }
 
 static void FlushConsoleQueueNow() {
@@ -1403,9 +1435,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_SelectedDolPath = WiiPort::DiscImageReader::IsDevicePath(cliRaw)
                         ? AsciiToWide(WiiPort::DiscImageReader::NormalizePath(cliRaw))
                         : cliPath.wstring();
+                    RefreshSelectedDiscLabel();
                 }
             }
             if (argv) LocalFree(argv);
+
+            if (g_SelectedDolPath.empty()) {
+                TrySelectDetectedDisc(true);
+            }
 
             if (g_SelectedDolPath.empty() && g_HasRepoSources) {
                 std::filesystem::path defaultDol = g_ProjectRoot / "channel-test" / "betterpii" / "apps" / "betterpii" / "boot.dol";
@@ -1417,6 +1454,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 if (std::filesystem::exists(defaultDol)) {
                     g_SelectedDolPath = defaultDol.wstring();
+                    g_AutoSelectedFallback = true;
                 }
             }
 
@@ -1441,6 +1479,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             FlushConsoleQueueNow();
             return 0;
         }
+
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                TrySelectDetectedDisc();
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        case WM_DEVICECHANGE:
+            if (wParam == DBT_DEVICEARRIVAL) {
+                TrySelectDetectedDisc();
+            }
+            return TRUE;
 
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
@@ -1580,6 +1630,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
                 // Avvio pipeline: barra indeterminata e scelta file bloccata.
                 g_Compiling = true;
+                g_AutoSelectedFallback = false;
                 g_RunReady = false;
                 g_StatusText = L"Compilazione in corso...";
                 g_StatusKind = StatusKind::Info;

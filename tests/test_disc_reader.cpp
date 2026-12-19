@@ -123,12 +123,46 @@ void TestOpenSyntheticGameCubeIso() {
     std::printf("ok: synthetic GameCube image open\n");
 }
 
+void TestReadRawDiscHeader() {
+    const char* path = "test_raw_header.bin";
+    std::vector<uint8_t> img(0x200, 0);
+    std::memcpy(img.data(), "RZDE01", 6);
+    const char* wiiTitle = "Wii Synthetic Title";
+    std::memcpy(img.data() + 0x20, wiiTitle, std::strlen(wiiTitle));
+    PutBE32(img, 0x18, 0x5D1C9EA3u);
+    WriteFileBytes(path, img);
+
+    DiscImageReader::DiscHeaderInfo info;
+    CHECK(DiscImageReader::ReadRawDiscHeader(path, info));
+    CHECK(info.isWii);
+    CHECK(info.gameId == "RZDE01");
+    CHECK(info.gameTitle == "Wii Synthetic Title");
+
+    std::fill(img.begin(), img.end(), 0);
+    std::memcpy(img.data(), "GALE01", 6);
+    const char* gcTitle = "GameCube Synthetic Title";
+    std::memcpy(img.data() + 0x20, gcTitle, std::strlen(gcTitle));
+    PutBE32(img, 0x1C, 0xC2339F3Du);
+    WriteFileBytes(path, img);
+    CHECK(DiscImageReader::ReadRawDiscHeader(path, info));
+    CHECK(!info.isWii);
+    CHECK(info.gameId == "GALE01");
+    CHECK(info.gameTitle == "GameCube Synthetic Title");
+
+    std::fill(img.begin(), img.end(), 0);
+    WriteFileBytes(path, img);
+    CHECK(!DiscImageReader::ReadRawDiscHeader(path, info));
+    std::filesystem::remove(path);
+    std::printf("ok: raw disc header\n");
+}
+
 } // namespace
 
 int main() {
     TestDevicePaths();
     TestSectorAlignedRead();
     TestIsDiscImageMagic();
+    TestReadRawDiscHeader();
     TestOpenSyntheticGameCubeIso();
     std::printf("ALL DISC READER TESTS PASSED\n");
     return 0;
