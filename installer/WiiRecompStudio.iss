@@ -1,7 +1,8 @@
 #define AppVersion GetEnv("WII_STUDIO_VERSION")
 #define StudioExe GetEnv("WII_STUDIO_EXE")
-#if AppVersion == "" || StudioExe == ""
-  #error WII_STUDIO_VERSION and WII_STUDIO_EXE must be supplied
+#define LauncherExe GetEnv("WII_LAUNCHER_EXE")
+#if AppVersion == "" || StudioExe == "" || LauncherExe == ""
+  #error WII_STUDIO_VERSION, WII_STUDIO_EXE and WII_LAUNCHER_EXE must be supplied
 #endif
 
 [Setup]
@@ -30,9 +31,11 @@ Name: "desktopicon"; Description: "Crea collegamento sul desktop"; Flags: unchec
 
 [Files]
 Source: "{#StudioExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#LauncherExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\WiiRecomp Studio"; Filename: "{app}\WiiRecomp_Studio.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\WiiRecomp Launcher"; Filename: "{app}\WiiRecompLauncher.exe"; WorkingDir: "{app}"
 Name: "{userdesktop}\WiiRecomp Studio"; Filename: "{app}\WiiRecomp_Studio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]

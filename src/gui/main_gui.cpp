@@ -26,6 +26,7 @@
 #include <iostream>
 #include <algorithm>
 #include "wii_types.hpp"
+#include "wbfs_reader.hpp"
 #include "recompiler_api.hpp"
 #include "build_log.hpp"
 #include "studio_log_view.hpp"
@@ -639,6 +640,7 @@ static void DestroyUiResources() {
 
 static bool HasSelectedFile() {
     if (g_SelectedDolPath.empty()) return false;
+    if (WiiPort::DiscImageReader::IsDevicePath(std::filesystem::path(g_SelectedDolPath).string())) return true;
     std::error_code ec;
     return std::filesystem::exists(g_SelectedDolPath, ec);
 }
@@ -649,6 +651,7 @@ static std::wstring FormatLabel(const std::wstring& path) {
     if (ext == L".dol") return L"DOL";
     if (ext == L".wbfs") return L"WBFS";
     if (ext == L".iso") return L"ISO";
+    if (WiiPort::DiscImageReader::IsDevicePath(std::filesystem::path(path).string())) return L"DISC";
     return L"\u2014";
 }
 
@@ -1125,7 +1128,9 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
 static bool IsSupportedWiiInput(const std::filesystem::path& p) {
     std::wstring ext = p.extension().wstring();
     for (wchar_t& ch : ext) ch = (wchar_t)towlower(ch);
-    return ext == L".dol" || ext == L".wbfs" || ext == L".iso";
+    if (ext == L".dol" || ext == L".wbfs" || ext == L".iso") return true;
+    const std::string raw = p.string();
+    return WiiPort::DiscImageReader::IsDevicePath(raw) && WiiPort::DiscImageReader::IsDiscImage(raw);
 }
 
 // Esegue il ricompilatore statico dentro la GUI (nessun wiirecomp.exe esterno da avviare)
@@ -1392,8 +1397,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
             if (argv && argc >= 2) {
                 std::filesystem::path cliPath(argv[1]);
-                if (std::filesystem::exists(cliPath) && IsSupportedWiiInput(cliPath)) {
-                    g_SelectedDolPath = cliPath.wstring();
+                const std::string cliRaw = cliPath.string();
+                if ((std::filesystem::exists(cliPath) || WiiPort::DiscImageReader::IsDevicePath(cliRaw)) &&
+                    IsSupportedWiiInput(cliPath)) {
+                    g_SelectedDolPath = WiiPort::DiscImageReader::IsDevicePath(cliRaw)
+                        ? AsciiToWide(WiiPort::DiscImageReader::NormalizePath(cliRaw))
+                        : cliPath.wstring();
                 }
             }
             if (argv) LocalFree(argv);

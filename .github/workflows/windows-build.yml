@@ -19,6 +19,8 @@ jobs:
         run: cmake -S . -B build --trace-expand -A x64 -DWII_BUILD_TESTS=OFF -DWII_VERBOSE_BUILD_LOG=ON
       - name: Build Studio
         run: cmake --build build --config Release --verbose --target WiiRecomp_Studio -- /verbosity:diagnostic
+      - name: Build Launcher
+        run: cmake --build build --config Release --verbose --target WiiRecompLauncher -- /verbosity:diagnostic
       - name: Build Studio installer
         shell: pwsh
         run: |
@@ -31,6 +33,9 @@ jobs:
           $studio = (Resolve-Path build/Release/WiiRecomp_Studio.exe).Path
           $ascii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($studio))
           if (-not $ascii.Contains($env:GITHUB_SHA)) { throw "Studio non contiene il commit $env:GITHUB_SHA" }
+          $launcher = (Resolve-Path build/Release/WiiRecompLauncher.exe).Path
+          $launcherAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($launcher))
+          if (-not $launcherAscii.Contains($env:GITHUB_SHA)) { throw "Launcher non contiene il commit $env:GITHUB_SHA" }
           $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) {
             choco install innosetup --version=6.7.1 --yes --no-progress
@@ -39,6 +44,7 @@ jobs:
           $output = New-Item -ItemType Directory -Force build/installer
           $env:WII_STUDIO_VERSION = $version
           $env:WII_STUDIO_EXE = $studio
+          $env:WII_LAUNCHER_EXE = $launcher
           & $iscc "/O$($output.FullName)" installer/WiiRecompStudio.iss
           if ($LASTEXITCODE -ne 0) { throw "Compilazione installer fallita" }
           if (-not (Test-Path build/installer/WiiRecomp_Studio_Setup.exe)) { throw "Installer mancante" }
@@ -52,11 +58,13 @@ jobs:
             $process = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "Installazione fallita ($attempt): $($process.ExitCode)" }
             if (-not (Test-Path (Join-Path $testDir 'WiiRecomp_Studio.exe'))) { throw "Studio non installato" }
+            if (-not (Test-Path (Join-Path $testDir 'WiiRecompLauncher.exe'))) { throw "Launcher non installato" }
           }
           $uninstaller = Join-Path $testDir 'unins000.exe'
           if (-not (Test-Path $uninstaller)) { throw "Disinstallatore mancante" }
           $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
-          if ($process.ExitCode -ne 0 -or (Test-Path (Join-Path $testDir 'WiiRecomp_Studio.exe'))) {
+          if ($process.ExitCode -ne 0 -or (Test-Path (Join-Path $testDir 'WiiRecomp_Studio.exe')) -or
+              (Test-Path (Join-Path $testDir 'WiiRecompLauncher.exe'))) {
             throw "Disinstallazione fallita: $($process.ExitCode)"
           }
       - name: Upload Studio installer

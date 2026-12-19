@@ -6,6 +6,7 @@
 #include <bcrypt.h>
 #include <cstdint>
 #include <cstring>
+#include <cctype>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -58,6 +59,7 @@ public:
 
 private:
     HANDLE fileHandle = INVALID_HANDLE_VALUE;
+    bool deviceFile = false;
     BCRYPT_ALG_HANDLE aesAlg = nullptr;
     BCRYPT_KEY_HANDLE aesKey = nullptr;
     mutable std::mutex ioMutex;
@@ -76,6 +78,7 @@ private:
 
     bool RawFileRead(uint64_t offset, void* dst, uint32_t size) const {
         if (fileHandle == INVALID_HANDLE_VALUE) return false;
+        if (deviceFile) return RawSectorRead(fileHandle, offset, dst, size);
         LARGE_INTEGER li;
         li.QuadPart = (LONGLONG)offset;
         if (!SetFilePointerEx(fileHandle, li, nullptr, FILE_BEGIN)) return false;
@@ -184,19 +187,74 @@ public:
     DiscImageReader() = default;
     ~DiscImageReader() { Close(); }
 
+    static bool IsDevicePath(const std::string& path) {
+        if (path.size() > 4 && path.compare(0, 4, "\\\\.\\") == 0) return true;
+        const bool driveRoot = (path.size() == 2 || (path.size() == 3 && (path[2] == '\\' || path[2] == '/')));
+        return driveRoot && path[1] == ':' && std::isalpha((unsigned char)path[0]);
+    }
+
+    static std::string NormalizePath(const std::string& path) {
+        const bool driveRoot = (path.size() == 2 || (path.size() == 3 && (path[2] == '\\' || path[2] == '/')));
+        if (driveRoot && path[1] == ':' && std::isalpha((unsigned char)path[0])) {
+            return std::string("\\\\.\\") + path.substr(0, 2);
+        }
+        return path;
+    }
+
+    // Lettori ottici fisici e unita' ISO virtuali leggono a settori da 2048 byte.
+    static bool RawSectorRead(HANDLE h, uint64_t offset, void* dst, uint32_t size) {
+        if (h == INVALID_HANDLE_VALUE) return false;
+        const uint64_t mask = 2047ULL;
+        const uint64_t alignedOff = offset & ~mask;
+        const uint32_t lead = (uint32_t)(offset - alignedOff);
+        const uint64_t alignedSize = (lead + (uint64_t)size + mask) & ~mask;
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)alignedOff;
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
+
+        uint8_t* out = reinterpret_cast<uint8_t*>(dst);
+        if (alignedOff == offset && alignedSize == size) {
+            uint32_t total = 0;
+            while (total < size) {
+                DWORD want = (DWORD)std::min<uint64_t>(size - total, 0x10000000u);
+                DWORD got = 0;
+                if (!::ReadFile(h, out + total, want, &got, nullptr) || got == 0) return false;
+                total += got;
+            }
+            return true;
+        }
+        std::vector<uint8_t> buf((size_t)alignedSize);
+        uint32_t total = 0;
+        while (total < alignedSize) {
+            DWORD want = (DWORD)std::min<uint64_t>(alignedSize - total, 0x10000000u);
+            DWORD got = 0;
+            if (!::ReadFile(h, buf.data() + total, want, &got, nullptr) || got == 0) return false;
+            total += got;
+        }
+        std::memcpy(dst, buf.data() + lead, size);
+        return true;
+    }
+
     static bool IsDiscImage(const std::string& path) {
         std::string low = path;
         std::transform(low.begin(), low.end(), low.begin(), ::tolower);
         if (low.size() >= 5 && low.substr(low.size() - 5) == ".wbfs") return true;
         if (low.size() >= 4 && low.substr(low.size() - 4) == ".iso")  return true;
 
-        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const bool device = IsDevicePath(path);
+        const std::string openPath = NormalizePath(path);
+        HANDLE h = CreateFileA(openPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
         uint8_t hdr[0x24] = {};
-        DWORD got = 0;
-        BOOL ok = ::ReadFile(h, hdr, sizeof(hdr), &got, nullptr);
+        bool ok = false;
+        if (device) {
+            ok = RawSectorRead(h, 0, hdr, sizeof(hdr));
+        } else {
+            DWORD got = 0;
+            ok = ::ReadFile(h, hdr, sizeof(hdr), &got, nullptr) && got >= 0x20;
+        }
         CloseHandle(h);
-        if (!ok || got < 0x20) return false;
+        if (!ok) return false;
         if (std::memcmp(hdr, "WBFS", 4) == 0) return true;
         if (ReadBE32(hdr + 0x18) == 0x5D1C9EA3u || ReadBE32(hdr + 0x1C) == 0xC2339F3Du) return true;
         return false;
@@ -208,6 +266,7 @@ public:
         isWbfs = false;
         isWiiDisc = false;
         isPartitionEncrypted = false;
+        deviceFile = false;
         wlbaTable.clear();
         clusterCache.clear();
         clusterLru.clear();
@@ -222,15 +281,18 @@ public:
         Close();
         std::lock_guard<std::mutex> lock(ioMutex);
 
-        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+        deviceFile = IsDevicePath(path);
+        const std::string openPath = NormalizePath(path);
+        HANDLE h = CreateFileA(openPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             std::cerr << "[DISC] Impossibile aprire immagine disco: " << path << "\n";
             Log("[DISC] Impossibile aprire immagine disco: " + path);
+            deviceFile = false;
             return false;
         }
         fileHandle = h;
-        imagePath = path;
-        Log("[DISC] Aperto file immagine: " + path);
+        imagePath = openPath;
+        Log("[DISC] Aperto file immagine: " + openPath);
 
         uint8_t hdr[512] = {};
         if (!RawFileRead(0, hdr, 512)) {

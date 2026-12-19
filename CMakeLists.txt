@@ -149,6 +149,10 @@ file(WRITE "${_wii_rc}" "${_wii_rc_lines}")
 set_source_files_properties("${_wii_rc}" PROPERTIES OBJECT_DEPENDS "${WII_RUNTIME_HEADERS}")
 target_sources(WiiRecomp_Studio PRIVATE "${_wii_rc}")
 
+# 4b. Launcher da lettore ottico fisico o ISO montata virtualmente
+add_executable(WiiRecompLauncher src/launcher/main.cpp)
+target_link_libraries(WiiRecompLauncher PRIVATE bcrypt shell32)
+
 target_link_libraries(WiiRecomp_Studio PRIVATE
     bcrypt
     comctl32
@@ -208,6 +212,11 @@ if(WII_BUILD_TESTS)
     add_executable(test_ppc_compat tests/test_ppc_compat.cpp)
     target_include_directories(test_ppc_compat PRIVATE include)
     add_test(NAME ppc_compat COMMAND test_ppc_compat)
+
+    add_executable(test_disc_reader tests/test_disc_reader.cpp)
+    target_include_directories(test_disc_reader PRIVATE include)
+    target_link_libraries(test_disc_reader PRIVATE bcrypt)
+    add_test(NAME disc_reader COMMAND test_disc_reader)
 
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.
     add_library(rel_runtime_compile_check OBJECT tests/rel_runtime_compile.cpp)
