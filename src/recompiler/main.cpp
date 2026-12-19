@@ -1,9 +1,12 @@
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -348,6 +351,29 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     std::cout << "[LIFTER] Generazione completata: " << bodies.size() << " funzioni, "
               << bodies.size() << " corpi pronti\n";
 
+    // Diagnostica del lifting: i casi non supportati restano commenti nel C++ generato,
+    // quindi vanno riepilogati qui e nell'header (visibili senza analizzare il file).
+    const WiiPort::LifterDiagnostics& liftDiag = lifter.diagnostics;
+    std::ostringstream liftSummary;
+    liftSummary << "istruzioni=" << liftDiag.instructions
+                << " non_supportate=" << liftDiag.unsupportedTotal
+                << " nop/padding=" << liftDiag.nopPadding
+                << " nop/ori=" << liftDiag.nopOri
+                << " isync=" << liftDiag.isync
+                << " sync/cache/tlb=" << liftDiag.syncCacheTlbNoops;
+    std::vector<std::string> liftUnsupportedLines;
+    for (const auto& [label, count] : liftDiag.unsupported) {
+        liftUnsupportedLines.push_back(label + " x" + std::to_string(count));
+    }
+    std::cout << "[LIFTER] Diagnostica: " << liftSummary.str() << "\n";
+    for (const auto& line : liftUnsupportedLines) {
+        std::cout << "[LIFTER]   non supportata: " << line << "\n";
+    }
+    if (liftDiag.unsupportedTotal != 0) {
+        std::cout << "[LIFTER] ATTENZIONE: " << liftDiag.unsupportedTotal
+                  << " istruzioni non supportate nel lifting (commentate nel C++ generato)\n";
+    }
+
     // Chunk bilanciati per dimensione dei corpi (chunk 0 = file principale).
     // Con --split 1 si conserva l'ordine originale: output identico al legacy.
     std::vector<std::vector<size_t>> chunks((size_t)splitCount);
@@ -373,17 +399,31 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         std::cout << "[SPLIT] TU " << c << ": " << chunks[c].size() << " funzioni\n";
     }
 
-    // Rimuove i file parte di generazioni precedenti (evita duplicati in link).
+    // Rimuove i file parte e l'header condiviso di generazioni precedenti
+    // (evita duplicati in link e header stale dopo un passaggio a --split 1).
+    std::filesystem::path outFs(outputPath);
+    const std::string outStem = outFs.stem().string();
+    const std::string sharedHeaderName = outStem + "_shared.hpp";
+    const std::filesystem::path sharedHeaderPath = outFs.parent_path() / sharedHeaderName;
+    const bool useSharedHeader = (splitCount > 1);
+
     int removedOldParts = 0;
+    int removedOldShared = 0;
     {
-        std::filesystem::path outFs(outputPath);
         std::filesystem::path dir = outFs.parent_path();
         if (dir.empty()) dir = ".";
-        std::string prefix = outFs.stem().string() + "_";
+        std::string prefix = outStem + "_";
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
             if (ec) break;
             std::string name = entry.path().filename().string();
+            if (name == sharedHeaderName) {
+                if (std::filesystem::remove(entry.path(), ec)) {
+                    ++removedOldShared;
+                    std::cout << "[CLEAN] Rimosso header condiviso precedente: " << name << "\n";
+                }
+                continue;
+            }
             if (entry.path().extension() != ".cpp") continue;
             if (name.size() <= prefix.size() + 4) continue;
             if (name.compare(0, prefix.size(), prefix) != 0) continue;
@@ -392,33 +432,80 @@ int RunWiiRecompiler(int argc, char* argv[]) {
                                             [](unsigned char ch) { return std::isdigit(ch); })) {
                 if (std::filesystem::remove(entry.path(), ec)) {
                     ++removedOldParts;
-                    std::cout << "[CLEAN] Rimosso file parte precedente: " << entry.path().filename().string() << "\n";
+                    std::cout << "[CLEAN] Rimosso file parte precedente: " << name << "\n";
                 }
             }
         }
     }
     std::cout << "[CLEAN] File parte precedenti rimossi: " << removedOldParts << "\n";
+    if (removedOldShared != 0) {
+        std::cout << "[CLEAN] Header condiviso precedente rimosso: " << removedOldShared << "\n";
+    }
 
     std::ostringstream out;
+    std::string sharedHeaderText;
 
-    // Header del file generato
-    out << "// Codice generato automaticamente da Wii Universal AOT Recompiler\n";
-    out << "#ifndef NOMINMAX\n";
-    out << "#define NOMINMAX\n";
-    out << "#endif\n";
-    out << "#include <windows.h>\n";
-    out << "#include <iostream>\n";
-    out << "#include <string>\n";
-    out << "#include <cstdlib>\n";
-    out << "#include <thread>\n";
-    out << "#include <chrono>\n";
-    out << "#include <algorithm>\n";
-    out << "#include \"wii_runtime.hpp\"\n";
-    out << "#include \"ppc_bitops.hpp\"\n";
-    out << "#include \"mod_engine.hpp\"\n";
-    out << "#include \"rel_runtime.hpp\"\n";
-    out << "using namespace WiiPort;\n\n";
-    out << "namespace WiiPort { PPCContext g_GameContext; }\n\n";
+    if (useSharedHeader) {
+        // Preambolo e prototipi comuni a tutti i TU, scritti una sola volta:
+        // i file .cpp lo includono invece di ripetere include e migliaia di prototipi.
+        std::ostringstream shared;
+        shared << "// Codice generato automaticamente da Wii Universal AOT Recompiler (header condiviso)\n";
+        shared << "#pragma once\n";
+        shared << "#ifndef NOMINMAX\n";
+        shared << "#define NOMINMAX\n";
+        shared << "#endif\n";
+        shared << "#include <windows.h>\n";
+        shared << "#include <iostream>\n";
+        shared << "#include <string>\n";
+        shared << "#include <cstdlib>\n";
+        shared << "#include <thread>\n";
+        shared << "#include <chrono>\n";
+        shared << "#include <algorithm>\n";
+        shared << "#include \"wii_runtime.hpp\"\n";
+        shared << "#include \"ppc_bitops.hpp\"\n";
+        shared << "#include \"mod_engine.hpp\"\n";
+        shared << "#include \"rel_runtime.hpp\"\n";
+        shared << "using namespace WiiPort;\n\n";
+        shared << "namespace WiiPort { extern PPCContext g_GameContext; }\n\n";
+        shared << "// Prototipi delle funzioni ricompilate\n";
+        for (uint32_t addr : lifter.discoveredFunctions) {
+            shared << "void " << lifter.GetFunctionName(addr) << "(PPCContext* ctx);\n";
+        }
+        shared << "\n";
+        sharedHeaderText = shared.str();
+        std::ofstream sf(sharedHeaderPath);
+        if (!sf.is_open()) {
+            std::cerr << "Impossibile creare l'header condiviso: " << sharedHeaderPath.string() << "\n";
+            return 1;
+        }
+        sf << sharedHeaderText;
+        sf.close();
+        std::cout << "[OUTPUT] Scritto header condiviso " << sharedHeaderPath.string()
+                  << " (" << sharedHeaderText.size() << " byte)\n";
+
+        out << "// Codice generato automaticamente da Wii Universal AOT Recompiler (file principale)\n";
+        out << "#include \"" << sharedHeaderName << "\"\n\n";
+        out << "namespace WiiPort { PPCContext g_GameContext; }\n\n";
+    } else {
+        // Header del file generato (legacy a file unico, --split 1)
+        out << "// Codice generato automaticamente da Wii Universal AOT Recompiler\n";
+        out << "#ifndef NOMINMAX\n";
+        out << "#define NOMINMAX\n";
+        out << "#endif\n";
+        out << "#include <windows.h>\n";
+        out << "#include <iostream>\n";
+        out << "#include <string>\n";
+        out << "#include <cstdlib>\n";
+        out << "#include <thread>\n";
+        out << "#include <chrono>\n";
+        out << "#include <algorithm>\n";
+        out << "#include \"wii_runtime.hpp\"\n";
+        out << "#include \"ppc_bitops.hpp\"\n";
+        out << "#include \"mod_engine.hpp\"\n";
+        out << "#include \"rel_runtime.hpp\"\n";
+        out << "using namespace WiiPort;\n\n";
+        out << "namespace WiiPort { PPCContext g_GameContext; }\n\n";
+    }
 
     out << "// Hook nativo ad alta efficienza per sincronizzazione VSync\n";
     out << "static void Hook_VIDEO_WaitVSync(PPCContext* ctx) {\n";
@@ -443,12 +530,14 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     out << "    std::this_thread::sleep_for(std::chrono::milliseconds(16));\n";
     out << "}\n\n";
 
-    // Prototipi di tutte le funzioni scoperte
-    out << "// Prototipi delle funzioni ricompilate\n";
-    for (uint32_t addr : lifter.discoveredFunctions) {
-        out << "void " << lifter.GetFunctionName(addr) << "(PPCContext* ctx);\n";
+    // Prototipi di tutte le funzioni scoperte (con header condiviso sono gia' dichiarati li')
+    if (!useSharedHeader) {
+        out << "// Prototipi delle funzioni ricompilate\n";
+        for (uint32_t addr : lifter.discoveredFunctions) {
+            out << "void " << lifter.GetFunctionName(addr) << "(PPCContext* ctx);\n";
+        }
+        out << "\n";
     }
-    out << "\n";
 
     // Corpi delle funzioni del chunk principale (gli altri chunk vanno nei file parte)
     for (size_t idx : chunks[0]) {
@@ -520,19 +609,10 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     out << "        }\n";
     out << "    }\n";
 
-    // Riepilogo a runtime: rende evidente sulla console se gli hook sono stati applicati
-    {
-        std::string summary = "[HOOKS] Funzioni libogc agganciate: " + std::to_string(libogc.addr.size()) + "/" +
-                              std::to_string(WiiPort::kLibogcSignatureCount);
-        if (!libogc.missing.empty() || !libogc.ambiguous.empty()) {
-            summary += " (non risolte:";
-            for (const auto& k : libogc.missing)   summary += " " + k;
-            for (const auto& k : libogc.ambiguous) summary += " " + k + "?";
-            summary += ")";
-        }
-        out << "    LogConsole(\"" << summary << "\");\n";
-    }
-    out << "    Log(\"[PHASE] StartRecompiledGame: hook runtime registrati\");\n";
+    // Diagnostica degli hook: conteggio di quelli emessi e motivo dei saltati da emitHook.
+    // Il riepilogo viene scritto a runtime dopo la registrazione di tutti gli hook.
+    size_t hooksEmitted = 0;
+    std::vector<std::string> hooksSkipped;
 
     // Heap nativo: parte sopra il bss del DOL (non su un indirizzo fisso)
     out << "    static uint32_t s_NativeHeap = ((std::max)(0x80600000u, g_Memory.arenaLo + 0x00100000u) + 31u) & ~31u;\n";
@@ -556,15 +636,24 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         out << "        Hook_VIDEO_WaitVSync(ctx);\n";
         out << "        return true;\n";
         out << "    });\n\n";
+        ++hooksEmitted;
     }
 
     // Emette un hook solo se la funzione e' stata riconosciuta nel DOL, usando l'indirizzo TROVATO.
     auto emitHookAt = [&](uint32_t a, const char* key, const char* comment, const char* body) {
         out << "    // " << comment << " [" << key << " @ " << H(a) << "]\n";
         out << "    g_ModEngine.RegisterPreHook(" << H(a) << ", [](PPCContext* ctx) -> bool {\n" << body << "    });\n\n";
+        ++hooksEmitted;
     };
     auto emitHook = [&](const char* key, const char* comment, const char* body) {
-        if (!libogc.Has(key)) return;
+        if (!libogc.Has(key)) {
+            std::string reason = "non trovata";
+            if (libogc.IsOptionalImport(key)) reason = "opzionale";
+            else if (std::find(libogc.ambiguous.begin(), libogc.ambiguous.end(), key) != libogc.ambiguous.end()) reason = "ambigua";
+            else if (libogc.IsInlined(key)) reason = "inlined";
+            hooksSkipped.push_back(std::string(key) + " (" + reason + ")");
+            return;
+        }
         emitHookAt(libogc.Get(key), key, comment, body);
     };
 
@@ -821,6 +910,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     uint32_t putsAddr = libogc.Get("puts");
 
     if (consoleWriteAddr != 0) {
+        ++hooksEmitted;
         out << "    // __console_write: mirror output console libogc sui log nativi\n";
         out << "    g_ModEngine.RegisterPreHook(" << H(consoleWriteAddr) << ", [](PPCContext* ctx) -> bool {\n";
         out << "        uint32_t ptr = ctx->r[5];\n";
@@ -861,6 +951,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     };
 
     if (putsAddr != 0) {
+        ++hooksEmitted;
         out << "    // puts: hook sicuro che preserva i registri callee-saved ed emette su console libogc\n";
         out << "    g_ModEngine.RegisterPreHook(" << H(putsAddr) << ", [](PPCContext* ctx) -> bool {\n";
         out << "        PPCContext saved = *ctx;\n";
@@ -882,6 +973,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     }
 
     if (printfAddr != 0) {
+        ++hooksEmitted;
         out << "    // printf: hook sicuro che preserva i registri non-volatili ed emette su console libogc\n";
         out << "    g_ModEngine.RegisterPreHook(" << H(printfAddr) << ", [](PPCContext* ctx) -> bool {\n";
         out << "        PPCContext saved = *ctx;\n";
@@ -1022,6 +1114,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
             }
         }
         if (osReportAddr != 0) {
+            ++hooksEmitted;
             out << "    // RVL_SDK OSReport logger [" << H(osReportAddr) << "]\n";
             out << "    g_ModEngine.RegisterPreHook(" << H(osReportAddr) << ", [](PPCContext* ctx) -> bool {\n";
             out << "        auto readCStr = [](uint32_t addr, size_t maxLen) -> std::string {\n";
@@ -1061,12 +1154,37 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     }
 
     if (detectedMain) {
+        ++hooksEmitted;
         out << "    g_ModEngine.RegisterPreHook(" << H(detectedMain) << ", [](PPCContext* ctx) -> bool {\n";
         out << "        Log(\"[NATIVE] >>> MAIN (" << H(detectedMain) << ") RAGGIUNTO CON SUCCESSO! <<<\");\n";
         out << "        ApplyArenaHiSdaPatches(ctx->r[13]);\n";
         out << "        return false;\n";
         out << "    });\n";
     }
+
+    // Riepilogo hook: visibile a runtime sulla console e in generazione (stdout).
+    std::cout << "[HOOKS] Hook emessi: " << hooksEmitted << "; saltati da emitHook: " << hooksSkipped.size() << "\n";
+    for (const auto& s : hooksSkipped) {
+        std::cout << "[HOOKS]   saltato: " << s << "\n";
+    }
+    {
+        std::string summary = "[HOOKS] Funzioni libogc agganciate: " + std::to_string(libogc.addr.size()) + "/" +
+                              std::to_string(WiiPort::kLibogcSignatureCount);
+        summary += " (hook emessi: " + std::to_string(hooksEmitted) + ")";
+        if (!libogc.missing.empty() || !libogc.ambiguous.empty()) {
+            summary += " (non risolte:";
+            for (const auto& k : libogc.missing)   summary += " " + k;
+            for (const auto& k : libogc.ambiguous) summary += " " + k + "?";
+            summary += ")";
+        }
+        if (!hooksSkipped.empty()) {
+            summary += " (saltati:";
+            for (const auto& s : hooksSkipped) summary += " " + s;
+            summary += ")";
+        }
+        out << "    LogConsole(\"" << summary << "\");\n";
+    }
+    out << "    Log(\"[PHASE] StartRecompiledGame: hook runtime registrati\");\n";
     out << "    Log(\"[PHASE] StartRecompiledGame: preparazione contesto CPU e fiber...\");\n";
     out << "    PPCContext& ctx = g_GameContext;\n";
     out << "    g_Memory.EnsureBootFiber();\n";
@@ -1124,35 +1242,12 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         std::cout << "[OUTPUT] Scritto " << outputPath << " (" << mainText.size() << " byte)\n";
     }
 
-    // File parte: stesso preambolo alleggerito + tutti i prototipi + corpi del chunk.
+    // File parte: include l'header condiviso (preambolo e prototipi una sola volta) + corpi del chunk.
     if (splitCount > 1) {
-        static const char* kPartPreamble =
-            "// Codice generato automaticamente da Wii Universal AOT Recompiler (file parte)\n"
-            "#ifndef NOMINMAX\n"
-            "#define NOMINMAX\n"
-            "#endif\n"
-            "#include <windows.h>\n"
-            "#include <iostream>\n"
-            "#include <string>\n"
-            "#include <cstdlib>\n"
-            "#include <thread>\n"
-            "#include <chrono>\n"
-            "#include <algorithm>\n"
-            "#include \"wii_runtime.hpp\"\n"
-            "#include \"ppc_bitops.hpp\"\n"
-            "#include \"mod_engine.hpp\"\n"
-            "#include \"rel_runtime.hpp\"\n"
-            "using namespace WiiPort;\n\n"
-            "namespace WiiPort { extern PPCContext g_GameContext; }\n\n";
-        std::filesystem::path outFs(outputPath);
         for (size_t c = 1; c < chunks.size(); ++c) {
             std::ostringstream part;
-            part << kPartPreamble;
-            part << "// Prototipi delle funzioni ricompilate\n";
-            for (uint32_t addr : lifter.discoveredFunctions) {
-                part << "void " << lifter.GetFunctionName(addr) << "(PPCContext* ctx);\n";
-            }
-            part << "\n";
+            part << "// Codice generato automaticamente da Wii Universal AOT Recompiler (file parte)\n";
+            part << "#include \"" << sharedHeaderName << "\"\n\n";
             for (size_t idx : chunks[c]) part << bodies[idx];
             std::filesystem::path partPath =
                 outFs.parent_path() / (outFs.stem().string() + "_" + std::to_string(c) + ".cpp");

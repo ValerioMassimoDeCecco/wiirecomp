@@ -87,12 +87,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
     endif()
     # PCH sugli header runtime pesanti: senza, ogni TU parte li riparsa e li
     # riottimizza, annullando il guadagno dello split parallelo su tutti i core.
+    # L'header condiviso generato (solo con --split > 1) fa parte della PCH.
+    file(GLOB WII_GAME_SHARED_HEADER CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game_shared.hpp")
     target_compile_definitions(Game_Native PRIVATE NOMINMAX)
     target_precompile_headers(Game_Native PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include/wii_runtime.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/ppc_bitops.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/mod_engine.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/rel_runtime.hpp
+        ${WII_GAME_SHARED_HEADER}
     )
 
     if(MSVC)
@@ -227,6 +231,11 @@ if(WII_BUILD_TESTS)
     target_include_directories(test_ppc_compat PRIVATE include)
     add_test(NAME ppc_compat COMMAND test_ppc_compat)
 
+    # Diagnostica del lifter: opcode/NO-OP non supportati devono essere contati.
+    add_executable(test_lifter_diagnostics tests/test_lifter_diagnostics.cpp)
+    target_include_directories(test_lifter_diagnostics PRIVATE include)
+    add_test(NAME lifter_diagnostics COMMAND test_lifter_diagnostics)
+
     add_executable(test_disc_reader tests/test_disc_reader.cpp)
     target_include_directories(test_disc_reader PRIVATE include)
     target_link_libraries(test_disc_reader PRIVATE bcrypt)
@@ -252,6 +261,24 @@ if(WII_BUILD_TESTS)
         add_dependencies(test_rel_loader generate_test_rel)
 
         add_test(NAME rel_loader COMMAND test_rel_loader "${WII_TEST_REL}")
+
+        # Codegen end-to-end: DOL sintetico con due funzioni (--split 1 vs --split 2 + header condiviso).
+        set(WII_TEST_DOL "${CMAKE_CURRENT_BINARY_DIR}/test_codegen.dol")
+        add_custom_command(
+            OUTPUT "${WII_TEST_DOL}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_test_dol.py" --multi "${WII_TEST_DOL}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_test_dol.py"
+            COMMENT "Generating synthetic DOL for test_codegen_split"
+        )
+        add_custom_target(generate_test_dol DEPENDS "${WII_TEST_DOL}")
+        add_executable(test_codegen_split tests/test_codegen_split.cpp src/recompiler/main.cpp)
+        target_include_directories(test_codegen_split PRIVATE include)
+        target_link_libraries(test_codegen_split PRIVATE bcrypt)
+        if(MSVC)
+            target_compile_options(test_codegen_split PRIVATE /MP /bigobj)
+        endif()
+        add_dependencies(test_codegen_split generate_test_dol)
+        add_test(NAME codegen_split COMMAND test_codegen_split "${WII_TEST_DOL}" "${CMAKE_CURRENT_BINARY_DIR}/codegen_split_out")
     else()
         message(WARNING "Python 3 not found: test_rel_loader built but not registered with CTest")
     endif()

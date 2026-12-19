@@ -11,7 +11,7 @@ Include:
 import struct
 import sys
 
-def build_test_dol(output_path="test_game.dol"):
+def build_test_dol(output_path="test_game.dol", include_helper=False):
     # Layout di memoria del DOL:
     # Text Section 0: caricata a 0x80004000
     # Data Section 0: caricata a 0x80008000
@@ -51,6 +51,15 @@ def build_test_dol(output_path="test_game.dol"):
         # 12. blr (Ritorno da funzione)
         0x4E800020
     ]
+    if include_helper:
+        # Seconda funzione alla 0x80004030: stwu r1,-16(r1); li r3,42; addi r1,r1,16; blr
+        # Serve a verificare --split N con piu' TU e l'header condiviso.
+        instructions += [
+            0x9421FFF0,
+            0x3860002A,
+            0x38210010,
+            0x4E800020
+        ]
 
     code_bytes = b"".join(struct.pack(">I", instr) for instr in instructions)
     data_bytes = b"WII_NATIVE_PORT_TEST_DATA\x00\x00\x00"
@@ -111,5 +120,7 @@ def build_test_dol(output_path="test_game.dol"):
     print(f"           EntryPoint: 0x{entry_point:08X}, Istruzioni: {len(instructions)}")
 
 if __name__ == "__main__":
-    out = sys.argv[1] if len(sys.argv) > 1 else "test_game.dol"
-    build_test_dol(out)
+    include_helper = "--multi" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    out = args[0] if args else "test_game.dol"
+    build_test_dol(out, include_helper=include_helper)

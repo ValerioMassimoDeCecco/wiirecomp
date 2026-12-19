@@ -21,6 +21,18 @@ inline std::string FStr(uint32_t reg) {
     return "ctx->f[" + std::to_string(reg) + "]";
 }
 
+// Diagnostica del lifting: rende espliciti nop/padding e istruzioni non supportate,
+// che altrimenti resterebbero solo commenti nel C++ generato.
+struct LifterDiagnostics {
+    size_t instructions = 0;
+    size_t nopPadding = 0;
+    size_t nopOri = 0;
+    size_t isync = 0;
+    size_t syncCacheTlbNoops = 0;
+    size_t unsupportedTotal = 0;
+    std::map<std::string, size_t> unsupported; // etichetta stabile -> occorrenze
+};
+
 class PPCLifter {
 public:
     const DolExecutable& dol;
@@ -29,6 +41,7 @@ public:
     std::map<uint32_t, std::string> symbolNames;
     uint32_t setjmpAddr = 0;
     uint32_t longjmpAddr = 0;
+    LifterDiagnostics diagnostics;
 
     PPCLifter(const DolExecutable& exec) : dol(exec) {
         if (dol.entryPoint != 0) {
@@ -544,7 +557,13 @@ public:
     }
 
 private:
+    void RecordUnsupported(const std::string& label) {
+        ++diagnostics.unsupportedTotal;
+        ++diagnostics.unsupported[label];
+    }
+
     std::string LiftInstruction(uint32_t instr, uint32_t pc, const std::set<uint32_t>& internalLabels, bool inRfiCaller = false) {
+        ++diagnostics.instructions;
         uint32_t op = (instr >> 26) & 0x3F;
         uint32_t rD = (instr >> 21) & 0x1F;
         uint32_t rA = (instr >> 16) & 0x1F;
@@ -558,6 +577,7 @@ private:
 
         switch (op) {
             case 0: { // nop / zero padding
+                ++diagnostics.nopPadding;
                 s = "/* nop / padding */;";
                 break;
             }
@@ -679,6 +699,7 @@ private:
                     s = "{ " + FStr(fD) + ".ps[0] = -((" + FStr(fA) + ".ps[0] * " + FStr(fC) + ".ps[0]) + " + FStr(fB) + ".ps[0]); " + FStr(fD) + ".ps[1] = -((" + FStr(fA) + ".ps[1] * " + FStr(fC) + ".ps[1]) + " + FStr(fB) + ".ps[1]); " + FStr(fD) + ".d = (double)" + FStr(fD) + ".ps[0]; }";
                     if (rc) s += " UpdateCR1(ctx);";
                 } else {
+                    RecordUnsupported("Op4 XO " + std::to_string(xo10) + " (xo5 " + std::to_string(xo5) + ")");
                     s = "/* Op4 XO: " + std::to_string(xo10) + " (xo5: " + std::to_string(xo5) + ") */;";
                 }
                 break;
@@ -699,8 +720,10 @@ private:
                 break;
             }
             case 24: { // ori
-                if (rA == 0 && rD == 0 && uimm == 0) s = "/* nop */;";
-                else s = RStr(rA) + " = " + RStr(rD) + " | " + HexStr(uimm) + ";";
+                if (rA == 0 && rD == 0 && uimm == 0) {
+                    ++diagnostics.nopOri;
+                    s = "/* nop */;";
+                } else s = RStr(rA) + " = " + RStr(rD) + " | " + HexStr(uimm) + ";";
                 break;
             }
             case 25: { // oris
@@ -1063,6 +1086,7 @@ private:
                     uint32_t crfS = (instr >> 18) & 7;
                     s = "PPC_Mcrf(ctx, " + std::to_string(crfD) + ", " + std::to_string(crfS) + ");";
                 } else if (xo == 150) { // isync
+                    ++diagnostics.isync;
                     s = "/* isync */;";
                 } else if (xo == 50) { // rfi
                     // rfi carica pc=srr0: se non si sta uscendo verso lo Step loop (rfiUnwind),
@@ -1071,6 +1095,7 @@ private:
                     // rfi verso _start (es. cube.dol) troncherebbe il bootstrap.
                     s = "PPC_HandleRfi(ctx); if (g_Memory.ShouldUnwindRfi(ctx)) return; if (ctx->pc != " + HexStr(pc + 4) + ") { g_Memory.DispatchIndirectBranch(ctx, ctx->pc); return; }";
                 } else {
+                    RecordUnsupported("Op19 XO " + std::to_string(xo));
                     s = "/* Op19 XO " + std::to_string(xo) + " */;";
                 }
                 break;
@@ -1474,6 +1499,7 @@ private:
                     case 54: case 86: case 246: case 278: case 306: case 370:
                     case 470: case 566: case 598: case 758: case 854: case 978:
                     case 1010:
+                        ++diagnostics.syncCacheTlbNoops;
                         s = "/* sync/cache/tlb nop */;";
                         break;
                     case 982: { // icbi
@@ -1482,6 +1508,7 @@ private:
                         break;
                     }
                     default:
+                        RecordUnsupported("Op31 XO " + std::to_string(xo));
                         s = "/* Op31 XO: " + std::to_string(xo) + " */;";
                         break;
                 }
@@ -1517,6 +1544,7 @@ private:
                 } else if (xo5 == 24 || xo10 == 24) { // fres
                     s = FStr(fD) + ".d = (double)(float)(1.0 / " + FStr(fB) + ".d);" + syncPs;
                 } else {
+                    RecordUnsupported("Op59 XO " + std::to_string(xo10) + " (xo5 " + std::to_string(xo5) + ")");
                     s = "/* Op59 XO: " + std::to_string(xo10) + " (xo5: " + std::to_string(xo5) + ") */;";
                 }
                 break;
@@ -1589,11 +1617,13 @@ private:
                 } else if (xo5 == 26) { // frsqrte
                     s = FStr(fD) + ".d = 1.0 / std::sqrt(" + FStr(fB) + ".d); " + FStr(fD) + ".ps[0] = (float)" + FStr(fD) + ".d;" + tailRc;
                 } else {
+                    RecordUnsupported("Op63 XO " + std::to_string(xo10) + " (xo5 " + std::to_string(xo5) + ")");
                     s = "/* Op63 XO: " + std::to_string(xo10) + " (xo5: " + std::to_string(xo5) + ") */;";
                 }
                 break;
             }
             default:
+                RecordUnsupported("Opcode " + std::to_string(op));
                 s = "/* Opcode: " + std::to_string(op) + " */;";
                 break;
         }
