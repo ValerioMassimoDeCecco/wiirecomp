@@ -51,3 +51,7 @@ test_out.cpp
 test_res.cpp
 test_recompiled.cpp
 game_path.txt
+
+# Generated game code (created locally by WiiRecomp Studio or wiirecomp.exe)
+recompiled_game*.cpp
+recompiled_game_shared.hpp

@@ -666,7 +666,7 @@
       "evidence": [
         "src/recompiler/main.cpp (C++ codegen, hooks, dispatch table)",
         "include/ppc_lifter.hpp (AOT lifter)",
-        "recompiled_game.cpp (19 MB generated) and Game_Native.exe",
+        "tests/test_codegen_split.cpp (synthetic DOL -> recompiled_game.cpp split)",
         "docs/evidence/fifa15-run.log ([DOL] Caricato ... .wbfs; [PROF] xfb=120(60.0fps))"
       ],
       "notes": "Generated code is tightly coupled to the runtime headers. No standalone LLVM backend or non-Windows output. Only static (AOT) recompilation exists: no JIT."

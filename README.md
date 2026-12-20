@@ -175,7 +175,6 @@ wiirecomp/
 ├── CMakeLists.txt                # CMake build configuration (MSVC / MinGW-w64)
 ├── config.ini                    # Graphics and controls configuration (resolution, VSync, fullscreen)
 ├── .gitignore                    # Exclusion rules for build outputs, binaries and logs
-├── recompiled_game.cpp           # Generated artifact (19 MB, from FIFA 15): not hand-written code
 └── README.md                     # Official project documentation
 ```
 
@@ -235,9 +234,9 @@ When the build finishes, `build/Release/` contains:
 2. `wiirecomp.exe`: static recompiler CLI (`.dol` → C++).
 3. `Game_Native.exe`: the game executable **recompiled to C++** (static recompilation only).
 
-`Game_Native.exe` only exists if `recompiled_game.cpp` is present and was generated for the
-`.dol` in use: a file generated from another game contains functions and hooks that do not exist
-in this one.
+`recompiled_game.cpp` is generated locally by Studio or `wiirecomp.exe` and is not tracked in
+git. `Game_Native.exe` only exists if it is present and was generated for the `.dol` in use: a
+file generated from another game contains functions and hooks that do not exist in this one.
 
 ---
 
