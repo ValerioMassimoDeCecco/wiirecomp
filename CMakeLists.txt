@@ -223,6 +223,11 @@ if(WII_BUILD_TESTS)
     target_include_directories(test_gx_visual PRIVATE include)
     add_test(NAME gx_visual COMMAND test_gx_visual)
 
+    # Runtime GX: vertex/normali/luci, TEV, nebbia, texturing indiretto, copie EFB, SSAA.
+    add_executable(test_gx_runtime tests/test_gx_runtime.cpp)
+    target_include_directories(test_gx_runtime PRIVATE include)
+    add_test(NAME gx_runtime COMMAND test_gx_runtime)
+
     # Coerenza degli hook libc risolti per firma (cluster heap tutto HLE o tutto guest).
     add_executable(test_libogc_resolver tests/test_libogc_resolver.cpp)
     target_include_directories(test_libogc_resolver PRIVATE include)
@@ -282,4 +287,12 @@ if(WII_BUILD_TESTS)
     else()
         message(WARNING "Python 3 not found: test_rel_loader built but not registered with CTest")
     endif()
+
+    # Umbrella target for CI: build every regression test without building Studio.
+    add_custom_target(WiiRecomp_Tests DEPENDS
+        test_build_log test_studio_version test_rel_loader test_wiimote_feedback
+        test_asset_formats test_system_ios test_audio_ax test_gx_visual test_gx_runtime
+        test_libogc_resolver test_ppc_compat test_lifter_diagnostics test_disc_reader
+        rel_runtime_compile_check test_codegen_split
+    )
 endif()

@@ -66,6 +66,17 @@ jobs:
           path: build/installer/WiiRecomp_Studio_Setup.exe
           if-no-files-found: error
 
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure tests
+        run: cmake -S . -B build-tests -A x64 -DWII_BUILD_TESTS=ON
+      - name: Build tests
+        run: cmake --build build-tests --config Release --target WiiRecomp_Tests -- /m
+      - name: Run regression tests
+        run: ctest --test-dir build-tests -C Release --output-on-failure
+
   release-assets:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build]
