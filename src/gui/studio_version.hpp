@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-inline constexpr char kStudioVersion[] = "0.4.14";
+inline constexpr char kStudioVersion[] = "0.4.15";
 
 inline std::optional<std::array<unsigned, 3>> ParseStudioVersion(std::string_view text) {
     if (!text.empty() && text.front() == 'v') text.remove_prefix(1);
