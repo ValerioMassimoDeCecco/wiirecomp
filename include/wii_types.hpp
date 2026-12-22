@@ -62,7 +62,12 @@ inline std::string HexStr(uint32_t val) {
 #endif
 #define WII_STR_IMPL(x) #x
 #define WII_STR(x) WII_STR_IMPL(x)
-inline std::string BuildCommit() { return WII_STR(WII_BUILD_COMMIT); }
+#if defined(__GNUC__) || defined(__clang__)
+inline const char kWiiBuildCommit[] __attribute__((used)) = WII_STR(WII_BUILD_COMMIT);
+#else
+inline const char kWiiBuildCommit[] = WII_STR(WII_BUILD_COMMIT);
+#endif
+inline std::string BuildCommit() { return kWiiBuildCommit; }
 
 
 inline uint64_t GetTimeBaseTicks() {
