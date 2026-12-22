@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+HERE="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+export WINEPREFIX="${WIIRECOMP_WINEPREFIX:-${WINEPREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/wiirecomp-studio/prefix}}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}mscoree,mshtml="
+
+mkdir -p "$WINEPREFIX"
+exec "$HERE/usr/lib/wine/bin/wine" "$HERE/usr/bin/WiiRecomp_Studio.exe" "$@"

@@ -246,6 +246,9 @@ file generated from another game contains functions and hooks that do not exist 
 
 1. Download and run `WiiRecomp_Studio_Setup.exe` from the GitHub release, then launch Studio
    from the Start menu. For a source build, launch `build/Release/WiiRecomp_Studio.exe`.
+   On Linux x86_64, tagged releases also include `WiiRecomp_Studio-x86_64.AppImage`, a Wine
+   wrapper around the same Windows executable; compiling a game still requires a Windows CMake
+   and C++ toolchain inside the Wine prefix.
 2. Drag a `.dol` (or `.wbfs`/`.iso`) into the window or click **"1. Sfoglia..."** (Browse).
 3. Click **"2. Ricompila in EXE (AOT)"** (Recompile to EXE):
    - the system performs the static PowerPC → C++ translation;

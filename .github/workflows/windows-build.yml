@@ -65,6 +65,48 @@ jobs:
           name: WiiRecomp-Studio-Setup-Windows
           path: build/installer/WiiRecomp_Studio_Setup.exe
           if-no-files-found: error
+      - name: Upload Studio executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: WiiRecomp-Studio-Windows-Exe
+          path: build/Release/WiiRecomp_Studio.exe
+          if-no-files-found: error
+
+  appimage:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: WiiRecomp-Studio-Windows-Exe
+          path: appimage-input
+      - name: Build Linux AppImage
+        shell: bash
+        run: bash installer/linux/build-appimage.sh appimage-input/WiiRecomp_Studio.exe build/appimage/WiiRecomp_Studio-x86_64.AppImage
+      - name: Smoke test AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          appimage="$PWD/build/appimage/WiiRecomp_Studio-x86_64.AppImage"
+          test -x "$appimage"
+          if ! command -v xvfb-run >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xvfb
+          fi
+          export WIIRECOMP_WINEPREFIX="$RUNNER_TEMP/wiirecomp-wineprefix"
+          status=0
+          timeout --kill-after=5s 30s xvfb-run -a "$appimage" --appimage-extract-and-run >"$RUNNER_TEMP/appimage.log" 2>&1 || status=$?
+          if [ "$status" -ne 124 ] && [ "$status" -ne 137 ]; then
+            cat "$RUNNER_TEMP/appimage.log"
+            exit 1
+          fi
+      - name: Upload Studio AppImage
+        uses: actions/upload-artifact@v7
+        with:
+          name: WiiRecomp-Studio-AppImage
+          path: build/appimage/WiiRecomp_Studio-x86_64.AppImage
+          if-no-files-found: error
 
   tests:
     runs-on: windows-latest
@@ -79,7 +121,7 @@ jobs:
 
   release-assets:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build]
+    needs: [build, appimage]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -87,21 +129,27 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: WiiRecomp-Studio-Setup-Windows
-          path: dist
-      - name: Publish Studio installer
+          path: dist/windows
+      - uses: actions/download-artifact@v8
+        with:
+          name: WiiRecomp-Studio-AppImage
+          path: dist/linux
+      - name: Publish Studio assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          $setup = 'dist/WiiRecomp_Studio_Setup.exe'
+          $setup = 'dist/windows/WiiRecomp_Studio_Setup.exe'
+          $appimage = 'dist/linux/WiiRecomp_Studio-x86_64.AppImage'
           if (-not (Test-Path $setup) -or (Get-Item $setup).Length -lt 100KB) { throw "Installer mancante o incompleto" }
+          if (-not (Test-Path $appimage) -or (Get-Item $appimage).Length -lt 10MB) { throw "AppImage mancante o incompleto" }
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create $env:TAG --verify-tag --title $env:TAG --generate-notes
             if ($LASTEXITCODE -ne 0) { throw "Creazione release fallita" }
           }
-          gh release upload $env:TAG $setup --clobber
-          if ($LASTEXITCODE -ne 0) { throw "Caricamento installer fallito" }
+          gh release upload $env:TAG $setup $appimage --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Caricamento asset fallito" }
           gh release view $env:TAG --json assets --jq '.assets[] | "\(.name) \(.size)"'
