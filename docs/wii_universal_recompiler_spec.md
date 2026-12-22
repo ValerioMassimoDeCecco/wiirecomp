@@ -1,5 +1,10 @@
 # Specifica Architetturale Completa: Ricompilatore Universale Wii per Windows
 
+> **Nota multipiattaforma:** il runtime e il ricompilatore sono nativi sia su Windows
+> (Direct3D 12 / XAudio2 / XInput) sia su Linux x86_64 (SDL2 / OpenSSL / POSIX); i nomi dei
+> backend Windows in questa specifica hanno un equivalente Linux descritto nel
+> [README](../README.md) e in [docs/EXECUTION_MODEL.md](EXECUTION_MODEL.md).
+
 > **Natura del documento:** specifica di progetto (*design spec*). Descrive l'architettura
 > prevista e i dettagli hardware che il runtime deve riprodurre; **non** è una descrizione
 > dello stato di implementazione. Lo stato reale è in [TRACKING.md](../TRACKING.md); la

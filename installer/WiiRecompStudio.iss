@@ -26,6 +26,7 @@ Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+Name: "startmenuicon"; Description: "Crea collegamento nel menu Start"; Flags: checkedonce
 Name: "desktopicon"; Description: "Crea collegamento sul desktop"; Flags: unchecked
 
 [Files]
@@ -36,7 +37,7 @@ Type: files; Name: "{app}\WiiRecompLauncher.exe"
 Type: files; Name: "{userprograms}\WiiRecomp Launcher.lnk"
 
 [Icons]
-Name: "{userprograms}\WiiRecomp Studio"; Filename: "{app}\WiiRecomp_Studio.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\WiiRecomp Studio"; Filename: "{app}\WiiRecomp_Studio.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
 Name: "{userdesktop}\WiiRecomp Studio"; Filename: "{app}\WiiRecomp_Studio.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]

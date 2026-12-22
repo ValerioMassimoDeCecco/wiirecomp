@@ -177,6 +177,13 @@ wiirecomp/
 │   ├── tracking_to_md.py         # Generates TRACKING.md from anywii-tracking.json
 │   ├── generate_test_dol.py      # Synthetic .DOL test file generator
 │   └── scratch/                  # One-off investigation scripts, outside the toolchain
+├── installer/
+│   ├── WiiRecompStudio.iss       # Windows Inno Setup installer (custom directory and shortcuts)
+│   └── linux/
+│       ├── build-appimage.sh     # Builds the native x86_64 AppImage
+│       ├── install.sh            # Customizable Linux install/uninstall (prefix, desktop entry)
+│       ├── AppRun                # AppImage launcher
+│       └── wii-recomp-studio.desktop
 ├── tests/                        # CTest suite (REL loader, Wiimote feedback, asset formats, AX audio, system IOS)
 ├── docs/                         # Spec, execution model, compatibility, evidence/
 ├── CMakeLists.txt                # CMake build configuration (MSVC / MinGW-w64 / GCC / Clang)
@@ -192,7 +199,8 @@ wiirecomp/
 ### Prerequisites
 * **Windows:** Windows 10 or Windows 11 (64-bit), Visual Studio 2022 (Community, Professional or
   Enterprise) with the *Desktop development with C++* workload or MinGW-w64 (GCC 13+), and a GPU
-  with DirectX 12 support (Direct3D 12 Feature Level 11_0 or higher).
+  with DirectX 12 support (Direct3D 12 Feature Level 11_0 or higher). Building the Studio
+  installer also requires Inno Setup 6 (`ISCC.exe`, installed by CI).
 * **Linux:** x86-64 distribution with GCC or Clang (C++20), CMake 3.20+, pkg-config, Qt 6
   Widgets/Network development files, SDL2 and OpenSSL development files. On Debian/Ubuntu:
   ```bash
@@ -203,19 +211,19 @@ wiirecomp/
 * **Build system:** CMake 3.20 or newer.
 
 ### Configuring the project with CMake
-Open a terminal (Command Prompt or PowerShell) in the project root:
+**Windows** — open PowerShell or Command Prompt in the project root:
 
 ```powershell
-cmake -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 ```
 
 With MinGW-w64:
 
 ```powershell
-cmake -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
 ```
 
-On Linux:
+**Linux** — open a terminal in the project root:
 
 ```bash
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
@@ -259,9 +267,59 @@ When the build finishes, `build/Release/` (or `build-linux/Release/` on Linux) c
 2. `wiirecomp.exe` / `wiirecomp`: static recompiler CLI (`.dol` → C++).
 3. `Game_Native.exe` / `Game_Native`: the game executable **recompiled to C++** (static recompilation only).
 
-`recompiled_game.cpp` is generated locally by Studio or `wiirecomp.exe` and is not tracked in
-git. `Game_Native.exe` only exists if it is present and was generated for the `.dol` in use: a
-file generated from another game contains functions and hooks that do not exist in this one.
+`recompiled_game.cpp` is generated locally by Studio or `wiirecomp.exe` / `wiirecomp` and is not
+tracked in git. `Game_Native.exe` / `Game_Native` only exists if it is present and was generated
+for the `.dol` in use: a file generated from another game contains functions and hooks that do not
+exist in this one.
+
+### Installing Studio (per-OS, customizable)
+
+**Windows — Inno Setup installer.** Download `WiiRecomp_Studio_Setup.exe` from the GitHub release.
+The installer is per-user (no administrator rights) and lets you customize:
+
+* the installation directory (default `%LOCALAPPDATA%\Programs\WiiRecomp Studio`);
+* Start Menu shortcut and optional Desktop shortcut.
+
+For unattended or scripted installs, pass Inno Setup options, for example:
+
+```powershell
+.\WiiRecomp_Studio_Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART `
+  /DIR="D:\Tools\WiiRecomp Studio" /TASKS="startmenuicon,desktopicon"
+```
+
+Uninstall from Windows Settings → Apps, or run `unins000.exe` in the installation directory.
+To build the installer locally (requires Inno Setup 6):
+
+```powershell
+$env:WII_STUDIO_VERSION = "0.4.15"
+$env:WII_STUDIO_EXE = (Resolve-Path build\Release\WiiRecomp_Studio.exe).Path
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Obuild\installer installer\WiiRecompStudio.iss
+```
+
+**Linux — AppImage + customizable local install.** Download
+`WiiRecomp_Studio-x86_64.AppImage` from the GitHub release (native Qt 6 build, no Wine). You can:
+
+* run it directly: `chmod +x WiiRecomp_Studio-x86_64.AppImage && ./WiiRecomp_Studio-x86_64.AppImage`;
+* install it into any prefix with the helper script (binary in `<prefix>/bin`, optional
+  `.desktop` entry and icon in `<prefix>/share`):
+
+```bash
+./installer/linux/install.sh --appimage ./WiiRecomp_Studio-x86_64.AppImage --prefix "$HOME/.local"
+# custom directory, e.g. /opt/wiirecomp (with sudo) or any writable path:
+./installer/linux/install.sh --appimage ./WiiRecomp_Studio-x86_64.AppImage --prefix /opt/wiirecomp
+# skip desktop entry/icon:
+./installer/linux/install.sh --appimage ./WiiRecomp_Studio-x86_64.AppImage --prefix "$HOME/.local" --no-desktop
+# uninstall from the same prefix:
+./installer/linux/install.sh --prefix "$HOME/.local" --uninstall
+```
+
+`install.sh` also accepts `--binary build-linux/Release/WiiRecomp_Studio` to install a source
+build, and without `--appimage`/`--binary` it auto-detects a built AppImage or source binary in
+the repository. Compiling a game from Studio on Linux requires a local CMake, C++ compiler,
+pkg-config, SDL2 and OpenSSL development packages (`libsdl2-dev`, `libssl-dev` on Debian/Ubuntu).
+
+**Source build (both OSes):** launch `build/Release/WiiRecomp_Studio.exe` on Windows or
+`build-linux/Release/WiiRecomp_Studio` on Linux.
 
 ---
 
@@ -269,13 +327,9 @@ file generated from another game contains functions and hooks that do not exist 
 
 **WiiRecomp Studio** simplifies the process from a `.dol` file to a recompiled native executable:
 
-1. On Windows, download and run `WiiRecomp_Studio_Setup.exe` from the GitHub release, then launch
-   Studio from the Start menu. For a source build, launch `build/Release/WiiRecomp_Studio.exe`.
-   On Linux x86_64, tagged releases also include `WiiRecomp_Studio-x86_64.AppImage`, a native Qt 6
-   build of Studio (no Wine). Make it executable and run it, or launch a source build at
-   `build-linux/Release/WiiRecomp_Studio`. Compiling a game on Linux requires a local CMake,
-   C++ compiler, pkg-config, SDL2 and OpenSSL development packages (`libsdl2-dev`, `libssl-dev`
-   on Debian/Ubuntu).
+1. Install or launch Studio as described in
+   [Installing Studio](#-installing-studio-per-os-customizable): `WiiRecomp_Studio_Setup.exe` on
+   Windows, the AppImage or `installer/linux/install.sh` on Linux, or the source build.
 2. Drag a `.dol` (or `.wbfs`/`.iso`) into the window or click **"Sfoglia..."** (Browse).
 3. Click **"Ricompila in EXE"** (Recompile):
    - the system performs the static PowerPC → C++ translation;
@@ -301,7 +355,7 @@ available, choose **Aggiorna ora** to download and install it, or **Apri pagina 
 to view it on GitHub. Studio restarts after installation. Versions before 0.4.9 require
 installing the first setup manually. The installer is per-user and can be removed from
 Windows Settings. On Linux the same button opens the release page when a newer version exists;
-download the new AppImage manually. Each Studio build uses its own workspace. Previous workspaces and their
+download the new AppImage and, if installed, re-run `installer/linux/install.sh` with it. Each Studio build uses its own workspace. Previous workspaces and their
 files remain available, including older `WiiRecomp_Workspace` folders next to older copies.
 
 Compilation uses every core: the generated C++ is split into one translation unit per physical
@@ -317,35 +371,56 @@ file) for scripting.
 If you prefer command-line tools or want to script the pipeline:
 
 ### 1. Translate the .DOL into C++ code
+**Windows:**
 ```powershell
 .\build\Release\wiirecomp.exe path\to\game.dol recompiled_game.cpp
 ```
+**Linux:**
+```bash
+./build-linux/Release/wiirecomp path/to/game.dol recompiled_game.cpp
+```
 
 *Optional:* if you have a symbol map file:
+
 ```powershell
 .\build\Release\wiirecomp.exe path\to\game.dol recompiled_game.cpp --symbols symbols.map
 ```
+```bash
+./build-linux/Release/wiirecomp path/to/game.dol recompiled_game.cpp --symbols symbols.map
+```
 
 ### 2. Copy the DOL file for the static sections
+**Windows:**
 ```powershell
 Copy-Item path\to\game.dol build\Release\boot.dol -Force
 ```
+**Linux:**
+```bash
+cp path/to/game.dol build-linux/Release/boot.dol
+```
 
 ### 3. Build the native executable
+**Windows:**
 ```powershell
 cmake --build build --config Release --target Game_Native
 ```
+**Linux:**
+```bash
+cmake --build build-linux --parallel --target Game_Native
+```
 
 ### 4. Run
+**Windows:**
 ```powershell
 .\build\Release\Game_Native.exe
 ```
+**Linux:**
+```bash
+./build-linux/Release/Game_Native
+```
 
-On Linux, use `build-linux/Release/wiirecomp` in place of `wiirecomp.exe`, configure the build
-with `cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release`, build the target with
-`cmake --build build-linux --parallel --target Game_Native`, and run
-`build-linux/Release/Game_Native`. The runtime reads `game_path.txt` next to the executable or
-`boot.dol` in `build-linux/Release/`.
+The runtime reads `game_path.txt` next to the executable or `boot.dol` in `build/Release/`
+(Windows) or `build-linux/Release/` (Linux).
 
 ---
 
@@ -525,11 +600,11 @@ written yet.
 
 The claims in this README can be checked with three commands and one log.
 
-1. **Execution composition** — on Windows, run `Game_Native.exe` and read the `[PROF]` line every 2 seconds:
+1. **Execution composition** — run `Game_Native.exe` (Windows) or `Game_Native` (Linux) and read
+   the `[PROF]` line every 2 seconds (currently emitted by the Windows runtime only):
    it contains `steps` (instructions executed), `int=` (instructions executed by the fallback
    interpreter), `topOp`, plus `gxProc/gxRast/gxTex/gxCp`. The build is AOT-only: there is no
-   dynamic compiler, so `jit=` and `comp=` stay 0. The `[PROF]` lines are currently emitted by
-   the Windows runtime only.
+   dynamic compiler, so `jit=` and `comp=` stay 0.
 2. **Where the time goes** — in the same line, `gxRast` (software rasterizer) and `gxTex` explain
    why the emulated GPU dominates: it is the proof that rendering is not native.
 3. **Hooks and subsystems** — the `[HOOKS]`, `[VI]`, `[BT-HID]`, `[REL]`, `[D3D12]`/`[SDL2]` lines show
@@ -552,7 +627,8 @@ The runtime displays, as the image, the memory pointed to by the XFB address. If
 wrong, you see "noise". Typical causes and checks:
 
 1. **Stale `recompiled_game.cpp`.** It must be regenerated for *every* `.dol` (WiiRecomp Studio
-   does this on each build, or run `wiirecomp.exe game.dol recompiled_game.cpp`). A
+   does this on each build, or run `wiirecomp.exe game.dol recompiled_game.cpp` on Windows /
+   `wiirecomp game.dol recompiled_game.cpp` on Linux). A
    `recompiled_game.cpp` generated from another DOL contains hooks for addresses that do not
    exist in this DOL.
 2. **Unrecognized libogc functions.** The recompiler finds functions to hook *by signature* (not

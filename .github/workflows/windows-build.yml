@@ -1,4 +1,4 @@
-name: Windows build
+name: Windows and Linux build
 
 on:
   push:
@@ -119,6 +119,16 @@ jobs:
             echo "Runtime incorporato non estratto" >&2
             exit 1
           fi
+      - name: Test Linux install script
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/wiirecomp-install"
+          bash installer/linux/install.sh --appimage "$PWD/build/appimage/WiiRecomp_Studio-x86_64.AppImage" --prefix "$prefix"
+          test -x "$prefix/bin/WiiRecomp_Studio"
+          test -f "$prefix/share/applications/wii-recomp-studio.desktop"
+          bash installer/linux/install.sh --prefix "$prefix" --uninstall
+          test ! -e "$prefix/bin/WiiRecomp_Studio"
       - name: Upload Studio AppImage
         uses: actions/upload-artifact@v7
         with:
