@@ -45,14 +45,23 @@ endif()
 message(STATUS "WiiRecomp build commit: ${WII_BUILD_COMMIT}")
 add_compile_definitions(WII_BUILD_COMMIT=${WII_BUILD_COMMIT})
 
-if(MINGW)
-    # Static runtime so the built .exe files do not need MinGW DLLs on the user machine.
-    add_link_options(-static -static-libgcc -static-libstdc++)
-    set(WII_XINPUT xinput1_4)
-    set(WII_XAUDIO2 xaudio2_8)
+if(WIN32)
+    if(MINGW)
+        # Static runtime so the built .exe files do not need MinGW DLLs on the user machine.
+        add_link_options(-static -static-libgcc -static-libstdc++)
+        set(WII_XINPUT xinput1_4)
+        set(WII_XAUDIO2 xaudio2_8)
+    else()
+        set(WII_XINPUT xinput)
+        set(WII_XAUDIO2 xaudio2)
+    endif()
+    set(WII_CRYPTO bcrypt)
 else()
-    set(WII_XINPUT xinput)
-    set(WII_XAUDIO2 xaudio2)
+    find_package(OpenSSL REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+    find_package(Threads REQUIRED)
+    set(WII_CRYPTO OpenSSL::Crypto)
 endif()
 
 # 1. Tool CLI di Ricompilazione Statica AOT (eseguibile da sviluppatore)
@@ -60,15 +69,23 @@ add_executable(wiirecomp
     src/recompiler/main.cpp
     src/recompiler/cli_main.cpp
 )
-target_link_libraries(wiirecomp PRIVATE bcrypt)
+if(WIN32)
+    target_link_libraries(wiirecomp PRIVATE bcrypt)
+else()
+    target_link_libraries(wiirecomp PRIVATE ${WII_CRYPTO} Threads::Threads)
+endif()
 if(MSVC)
     target_compile_options(wiirecomp PRIVATE /MP)
 endif()
 
-# 2. Libreria Runtime Nativo Windows
+# 2. Libreria Runtime Nativo (Windows Win32/D3D12, Linux SDL2)
 add_library(WiiNativeRuntime INTERFACE)
 target_include_directories(WiiNativeRuntime INTERFACE include)
-target_link_libraries(WiiNativeRuntime INTERFACE bcrypt)
+if(WIN32)
+    target_link_libraries(WiiNativeRuntime INTERFACE bcrypt)
+else()
+    target_link_libraries(WiiNativeRuntime INTERFACE ${WII_CRYPTO} PkgConfig::SDL2 Threads::Threads)
+endif()
 
 # 3. Target del Gioco Finale Nativo (Windows Win32 / DirectX 12)
 # Quando 'recompiled_game.cpp' viene generato da wiirecomp, questo target produce Game_Native.exe
@@ -76,10 +93,17 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
     # Il ricompilatore puo' suddividere il codice generato in piu' TU
     # (recompiled_game_1.cpp, ...) compilabili in parallelo su tutti i core.
     file(GLOB RECOMPILED_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game*.cpp")
-    add_executable(Game_Native WIN32
-        src/runtime/native_main.cpp
-        ${RECOMPILED_SOURCES}
-    )
+    if(WIN32)
+        add_executable(Game_Native WIN32
+            src/runtime/native_main.cpp
+            ${RECOMPILED_SOURCES}
+        )
+    else()
+        add_executable(Game_Native
+            src/runtime/native_main_linux.cpp
+            ${RECOMPILED_SOURCES}
+        )
+    endif()
     if(NOT MSVC)
         # -O2 sull'intero target: il codice generato compila molto piu' in fretta
         # di -O3 a runtime equivalente (e i flag restano coerenti con la PCH).
@@ -103,16 +127,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
         target_compile_options(Game_Native PRIVATE /bigobj /MP)
     endif()
 
-    target_link_libraries(Game_Native PRIVATE
-        WiiNativeRuntime
-        d3d12
-        dxgi
-        d3dcompiler
-        ${WII_XAUDIO2}
-        ${WII_XINPUT}
-        bcrypt
-        winmm
-    )
+    target_link_libraries(Game_Native PRIVATE WiiNativeRuntime)
+    if(WIN32)
+        target_link_libraries(Game_Native PRIVATE
+            d3d12
+            dxgi
+            d3dcompiler
+            ${WII_XAUDIO2}
+            ${WII_XINPUT}
+            bcrypt
+            winmm
+        )
+    endif()
     if(MSVC AND WII_GAME_MAP)
         target_link_options(Game_Native PRIVATE /MAP)
     endif()
@@ -120,65 +146,87 @@ endif()
 
 # 4. Interfaccia Grafica della Ricompilazione Statica (Studio)
 # Include lo stesso motore del CLI: un solo eseguibile fa da GUI e da ricompilatore.
-add_executable(WiiRecomp_Studio WIN32
-    src/gui/main_gui.cpp
-    src/recompiler/main.cpp
-)
-if(MSVC)
-    target_compile_options(WiiRecomp_Studio PRIVATE /MP /bigobj)
-    set_property(TARGET WiiRecomp_Studio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-endif()
-# Incorpora i sorgenti del runtime nativo come risorse RCDATA numeriche (gli ID
-# stringa vengono uniti da windres): la risorsa 1 e' un manifesto con i percorsi
-# relativi, la 1001+i contiene l'i-esimo file. Senza la cartella del repo, la
-# GUI li estrae nel workspace utente e compila li'.
-file(GLOB WII_RUNTIME_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp")
-list(APPEND WII_RUNTIME_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/native_main.cpp")
-set(_wii_rc "${CMAKE_CURRENT_BINARY_DIR}/embedded_runtime.rc")
-set(_wii_manifest "${CMAKE_CURRENT_BINARY_DIR}/embedded_runtime_manifest.txt")
-set(_wii_rc_lines "1 RCDATA \"${_wii_manifest}\"\n")
-set(_wii_manifest_lines "")
-set(_wii_id 1001)
-foreach(_h ${WII_RUNTIME_HEADERS})
-    file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_h}")
-    string(REPLACE "\\" "/" _rel "${_rel}")
-    string(APPEND _wii_manifest_lines "${_rel}\n")
-    string(APPEND _wii_rc_lines "${_wii_id} RCDATA \"${_h}\"\n")
-    math(EXPR _wii_id "${_wii_id} + 1")
-endforeach()
-file(WRITE "${_wii_manifest}" "${_wii_manifest_lines}")
-file(WRITE "${_wii_rc}" "${_wii_rc_lines}")
-# windres non traccia i payload RCDATA: senza OBJECT_DEPENDS l'exe Studio resta
-# con le sorgenti runtime incorporate vecchie quando un header cambia.
-set_source_files_properties("${_wii_rc}" PROPERTIES OBJECT_DEPENDS "${WII_RUNTIME_HEADERS}")
-target_sources(WiiRecomp_Studio PRIVATE "${_wii_rc}")
+if(WIN32)
+    add_executable(WiiRecomp_Studio WIN32
+        src/gui/main_gui.cpp
+        src/recompiler/main.cpp
+    )
+    if(MSVC)
+        target_compile_options(WiiRecomp_Studio PRIVATE /MP /bigobj)
+        set_property(TARGET WiiRecomp_Studio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    # Incorpora i sorgenti del runtime nativo come risorse RCDATA numeriche (gli ID
+    # stringa vengono uniti da windres): la risorsa 1 e' un manifesto con i percorsi
+    # relativi, la 1001+i contiene l'i-esimo file. Senza la cartella del repo, la
+    # GUI li estrae nel workspace utente e compila li'.
+    file(GLOB WII_RUNTIME_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp")
+    list(APPEND WII_RUNTIME_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/native_main.cpp")
+    set(_wii_rc "${CMAKE_CURRENT_BINARY_DIR}/embedded_runtime.rc")
+    set(_wii_manifest "${CMAKE_CURRENT_BINARY_DIR}/embedded_runtime_manifest.txt")
+    set(_wii_rc_lines "1 RCDATA \"${_wii_manifest}\"\n")
+    set(_wii_manifest_lines "")
+    set(_wii_id 1001)
+    foreach(_h ${WII_RUNTIME_HEADERS})
+        file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_h}")
+        string(REPLACE "\\" "/" _rel "${_rel}")
+        string(APPEND _wii_manifest_lines "${_rel}\n")
+        string(APPEND _wii_rc_lines "${_wii_id} RCDATA \"${_h}\"\n")
+        math(EXPR _wii_id "${_wii_id} + 1")
+    endforeach()
+    file(WRITE "${_wii_manifest}" "${_wii_manifest_lines}")
+    file(WRITE "${_wii_rc}" "${_wii_rc_lines}")
+    # windres non traccia i payload RCDATA: senza OBJECT_DEPENDS l'exe Studio resta
+    # con le sorgenti runtime incorporate vecchie quando un header cambia.
+    set_source_files_properties("${_wii_rc}" PROPERTIES OBJECT_DEPENDS "${WII_RUNTIME_HEADERS}")
+    target_sources(WiiRecomp_Studio PRIVATE "${_wii_rc}")
 
-# MinGW ignora il #pragma comment(linker, "/manifestdependency:...") in
-# main_gui.cpp: senza un manifesto risorsa comctl32 resta alla v5, che non
-# esporta TaskDialogIndirect, e l'exe non parte ("punto di ingresso mancante").
-if(NOT MSVC)
-    set(_wii_studio_manifest "${CMAKE_CURRENT_BINARY_DIR}/WiiRecomp_Studio.manifest")
-    file(WRITE "${_wii_studio_manifest}" "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
-        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
-        "  <dependency>\n"
-        "    <dependentAssembly>\n"
-        "      <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\" />\n"
-        "    </dependentAssembly>\n"
-        "  </dependency>\n"
-        "</assembly>\n")
-    set(_wii_studio_manifest_rc "${CMAKE_CURRENT_BINARY_DIR}/studio_manifest.rc")
-    file(WRITE "${_wii_studio_manifest_rc}" "1 24 \"${_wii_studio_manifest}\"\n")
-    target_sources(WiiRecomp_Studio PRIVATE "${_wii_studio_manifest_rc}")
-endif()
+    # MinGW ignora il #pragma comment(linker, "/manifestdependency:...") in
+    # main_gui.cpp: senza un manifesto risorsa comctl32 resta alla v5, che non
+    # esporta TaskDialogIndirect, e l'exe non parte ("punto di ingresso mancante").
+    if(NOT MSVC)
+        set(_wii_studio_manifest "${CMAKE_CURRENT_BINARY_DIR}/WiiRecomp_Studio.manifest")
+        file(WRITE "${_wii_studio_manifest}" "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "  <dependency>\n"
+            "    <dependentAssembly>\n"
+            "      <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\" />\n"
+            "    </dependentAssembly>\n"
+            "  </dependency>\n"
+            "</assembly>\n")
+        set(_wii_studio_manifest_rc "${CMAKE_CURRENT_BINARY_DIR}/studio_manifest.rc")
+        file(WRITE "${_wii_studio_manifest_rc}" "1 24 \"${_wii_studio_manifest}\"\n")
+        target_sources(WiiRecomp_Studio PRIVATE "${_wii_studio_manifest_rc}")
+    endif()
 
-target_link_libraries(WiiRecomp_Studio PRIVATE
-    bcrypt
-    comctl32
-    comdlg32
-    dwmapi
-    shell32
-    winhttp
-)
+    target_link_libraries(WiiRecomp_Studio PRIVATE
+        bcrypt
+        comctl32
+        comdlg32
+        dwmapi
+        shell32
+        winhttp
+    )
+else()
+    find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
+    file(GLOB WII_RUNTIME_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp")
+    add_executable(WiiRecomp_Studio
+        src/gui/main_gui_qt.cpp
+        src/recompiler/main.cpp
+    )
+    # Incorpora i sorgenti del runtime nel binario come risorse Qt: senza la
+    # cartella del repo la GUI li estrae nel workspace utente e compila li'.
+    qt_add_resources(WiiRecomp_Studio "embedded_runtime"
+        PREFIX "/"
+        BASE "${CMAKE_CURRENT_SOURCE_DIR}"
+        FILES ${WII_RUNTIME_HEADERS} "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/native_main_linux.cpp"
+    )
+    target_link_libraries(WiiRecomp_Studio PRIVATE
+        Qt6::Widgets
+        Qt6::Network
+        ${WII_CRYPTO}
+        Threads::Threads
+    )
+endif()
 
 # 5. Test di regressione (REL loader, Wiimote feedback, asset, IOS, audio AX)
 option(WII_BUILD_TESTS "Build regression tests" ON)
@@ -198,7 +246,11 @@ if(WII_BUILD_TESTS)
 
     add_executable(test_wiimote_feedback tests/test_wiimote_feedback.cpp)
     target_include_directories(test_wiimote_feedback PRIVATE include)
-    target_link_libraries(test_wiimote_feedback PRIVATE bcrypt ${WII_XINPUT})
+    if(WIN32)
+        target_link_libraries(test_wiimote_feedback PRIVATE bcrypt ${WII_XINPUT})
+    else()
+        target_link_libraries(test_wiimote_feedback PRIVATE ${WII_CRYPTO} Threads::Threads)
+    endif()
     if(MSVC)
         target_compile_options(test_wiimote_feedback PRIVATE /MP)
     endif()
@@ -210,12 +262,20 @@ if(WII_BUILD_TESTS)
 
     add_executable(test_system_ios tests/test_system_ios.cpp)
     target_include_directories(test_system_ios PRIVATE include)
-    target_link_libraries(test_system_ios PRIVATE bcrypt ${WII_XINPUT})
+    if(WIN32)
+        target_link_libraries(test_system_ios PRIVATE bcrypt ${WII_XINPUT})
+    else()
+        target_link_libraries(test_system_ios PRIVATE ${WII_CRYPTO} Threads::Threads)
+    endif()
     add_test(NAME system_ios COMMAND test_system_ios)
 
     add_executable(test_audio_ax tests/test_audio_ax.cpp)
     target_include_directories(test_audio_ax PRIVATE include)
-    target_link_libraries(test_audio_ax PRIVATE bcrypt ${WII_XINPUT})
+    if(WIN32)
+        target_link_libraries(test_audio_ax PRIVATE bcrypt ${WII_XINPUT})
+    else()
+        target_link_libraries(test_audio_ax PRIVATE ${WII_CRYPTO} Threads::Threads)
+    endif()
     add_test(NAME audio_ax COMMAND test_audio_ax)
 
     # Fedelta' visiva GX: dithering RGBA6 e filtro texture bilineare.
@@ -243,7 +303,11 @@ if(WII_BUILD_TESTS)
 
     add_executable(test_disc_reader tests/test_disc_reader.cpp)
     target_include_directories(test_disc_reader PRIVATE include)
-    target_link_libraries(test_disc_reader PRIVATE bcrypt)
+    if(WIN32)
+        target_link_libraries(test_disc_reader PRIVATE bcrypt)
+    else()
+        target_link_libraries(test_disc_reader PRIVATE ${WII_CRYPTO})
+    endif()
     add_test(NAME disc_reader COMMAND test_disc_reader)
 
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.
@@ -278,7 +342,11 @@ if(WII_BUILD_TESTS)
         add_custom_target(generate_test_dol DEPENDS "${WII_TEST_DOL}")
         add_executable(test_codegen_split tests/test_codegen_split.cpp src/recompiler/main.cpp)
         target_include_directories(test_codegen_split PRIVATE include)
-        target_link_libraries(test_codegen_split PRIVATE bcrypt)
+        if(WIN32)
+            target_link_libraries(test_codegen_split PRIVATE bcrypt)
+        else()
+            target_link_libraries(test_codegen_split PRIVATE ${WII_CRYPTO} Threads::Threads)
+        endif()
         if(MSVC)
             target_compile_options(test_codegen_split PRIVATE /MP /bigobj)
         endif()

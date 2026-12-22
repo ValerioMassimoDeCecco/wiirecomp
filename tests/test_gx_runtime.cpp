@@ -6,13 +6,26 @@
 #define NOMINMAX
 #endif
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <iostream>
 #include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
+#include "wii_types.hpp"
 #define private public
 #include "gx_fifo.hpp"
 #undef private

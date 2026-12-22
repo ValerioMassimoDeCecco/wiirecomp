@@ -18,6 +18,17 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#ifndef _WIN32
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 #include "wii_types.hpp"
 #include "wbfs_reader.hpp"
 #include "mii_data.hpp"
@@ -2940,6 +2951,7 @@ struct WinsockApi {
     void (*pFreeAddrInfo)(AddrInfo*) = nullptr;
     HostEnt* (*pGetHostByName)(const char*) = nullptr;
 
+#ifdef _WIN32
     WinsockApi() {
         HMODULE h = LoadLibraryA("ws2_32.dll");
         if (!h) return;
@@ -2968,6 +2980,298 @@ struct WinsockApi {
         static uint8_t wsaBuf[1024];
         ready = (pWSAStartup(0x0202, wsaBuf) == 0);
     }
+#else
+    inline static thread_local int t_lastErr = 0;
+
+    static int MapErrno(int e) {
+        switch (e) {
+            case EAGAIN: return 10035;
+#if EWOULDBLOCK != EAGAIN
+            case EWOULDBLOCK: return 10035;
+#endif
+            case EINPROGRESS: return 10036;
+            case EALREADY: return 10037;
+            case ENOTSOCK: return 10038;
+            case EDESTADDRREQ: return 10039;
+            case EMSGSIZE: return 10040;
+            case EPROTOTYPE: return 10041;
+            case ENOPROTOOPT: return 10042;
+            case EPROTONOSUPPORT: return 10043;
+            case EOPNOTSUPP: return 10045;
+            case EAFNOSUPPORT: return 10047;
+            case EADDRINUSE: return 10048;
+            case EADDRNOTAVAIL: return 10049;
+            case ENETDOWN: return 10050;
+            case ENETUNREACH: return 10051;
+            case ECONNABORTED: return 10053;
+            case ECONNRESET: return 10054;
+            case ENOBUFS: case ENOMEM: return 10055;
+            case EISCONN: return 10056;
+            case ENOTCONN: return 10057;
+            case ETIMEDOUT: return 10060;
+            case ECONNREFUSED: return 10061;
+            case EHOSTDOWN: return 10064;
+            case EHOSTUNREACH: return 10065;
+            case EINVAL: return 10022;
+            case EFAULT: return 10014;
+            case EACCES: return 10013;
+            case EMFILE: return 10024;
+            case EINTR: return 10004;
+            case EBADF: return 10009;
+            default: return 10022;
+        }
+    }
+    static int SetErr() { t_lastErr = MapErrno(errno); return -1; }
+    static int LxLevel(int level) {
+        if (level == 0xFFFF) return SOL_SOCKET;
+        return level;
+    }
+    static int LxOpt(int opt) {
+        switch (opt) {
+            case 0x0004: return SO_REUSEADDR;
+            case 0x0020: return SO_BROADCAST;
+            case 0x0080: return SO_LINGER;
+            case 0x1001: return SO_SNDBUF;
+            case 0x1002: return SO_RCVBUF;
+            case 0x1008: return SO_KEEPALIVE;
+            case 0x1009: return SO_ERROR;
+            default: return opt;
+        }
+    }
+    static void ToSockAddr(const SockAddrIn& in, sockaddr_in& out) {
+        std::memset(&out, 0, sizeof(out));
+        out.sin_family = (sa_family_t)in.sin_family;
+        out.sin_port = in.sin_port;
+        std::memcpy(&out.sin_addr, &in.sin_addr, 4);
+    }
+    static void FromSockAddr(const sockaddr_in& in, SockAddrIn& out) {
+        std::memset(&out, 0, sizeof(out));
+        out.sin_family = (uint16_t)in.sin_family;
+        out.sin_port = in.sin_port;
+        std::memcpy(&out.sin_addr, &in.sin_addr, 4);
+    }
+    static short LxEvents(int16_t ev) {
+        short r = 0;
+        if (ev & 0x0300) r |= POLLIN;
+        if (ev & 0x0400) r |= POLLPRI;
+        if (ev & 0x0010) r |= POLLOUT;
+        if (ev & 0x0001) r |= POLLERR;
+        if (ev & 0x0002) r |= POLLHUP;
+        if (ev & 0x0004) r |= POLLNVAL;
+        return r;
+    }
+    static int16_t FromLxEvents(short rev) {
+        int16_t r = 0;
+        if (rev & (POLLIN | POLLRDNORM | POLLRDBAND)) r |= 0x0100;
+        if (rev & POLLPRI) r |= 0x0400;
+        if (rev & (POLLOUT | POLLWRNORM | POLLWRBAND)) r |= 0x0010;
+        if (rev & POLLERR) r |= 0x0001;
+        if (rev & POLLHUP) r |= 0x0002;
+        if (rev & POLLNVAL) r |= 0x0004;
+        return r;
+    }
+    static int LxStartup(uint16_t, void*) { return 0; }
+    static SockT LxSocket(int af, int type, int prot) {
+        const int fd = ::socket(af, type, prot);
+        if (fd < 0) { SetErr(); return INVALID; }
+        return (SockT)(intptr_t)fd;
+    }
+    static int LxClose(SockT s) {
+        if (::close((int)(intptr_t)s) != 0) return SetErr();
+        return 0;
+    }
+    static int LxBind(SockT s, const void* addr, int len) {
+        if (!addr || len < (int)sizeof(SockAddrIn)) { errno = EINVAL; return SetErr(); }
+        sockaddr_in sa; ToSockAddr(*static_cast<const SockAddrIn*>(addr), sa);
+        if (::bind((int)(intptr_t)s, (const sockaddr*)&sa, sizeof(sa)) != 0) return SetErr();
+        return 0;
+    }
+    static int LxListen(SockT s, int backlog) {
+        if (::listen((int)(intptr_t)s, backlog) != 0) return SetErr();
+        return 0;
+    }
+    static SockT LxAccept(SockT s, void* addr, int* len) {
+        sockaddr_in sa{}; socklen_t sl = sizeof(sa);
+        const int fd = ::accept((int)(intptr_t)s, addr ? (sockaddr*)&sa : nullptr, addr ? &sl : nullptr);
+        if (fd < 0) { SetErr(); return INVALID; }
+        if (addr) {
+            FromSockAddr(sa, *static_cast<SockAddrIn*>(addr));
+            if (len) *len = (int)sizeof(SockAddrIn);
+        }
+        return (SockT)(intptr_t)fd;
+    }
+    static int LxConnect(SockT s, const void* addr, int len) {
+        if (!addr || len < (int)sizeof(SockAddrIn)) { errno = EINVAL; return SetErr(); }
+        sockaddr_in sa; ToSockAddr(*static_cast<const SockAddrIn*>(addr), sa);
+        if (::connect((int)(intptr_t)s, (const sockaddr*)&sa, sizeof(sa)) != 0) return SetErr();
+        return 0;
+    }
+    static int LxShutdown(SockT s, int how) {
+        if (::shutdown((int)(intptr_t)s, how) != 0) return SetErr();
+        return 0;
+    }
+    static int LxSendTo(SockT s, const char* buf, int len, int flags, const void* addr, int alen) {
+        sockaddr_in sa{};
+        const sockaddr* sap = nullptr;
+        if (addr && alen >= (int)sizeof(SockAddrIn)) {
+            ToSockAddr(*static_cast<const SockAddrIn*>(addr), sa);
+            sap = (const sockaddr*)&sa;
+        }
+        const ssize_t r = ::sendto((int)(intptr_t)s, buf, (size_t)len, flags, sap, sap ? sizeof(sa) : 0);
+        if (r < 0) return SetErr();
+        return (int)r;
+    }
+    static int LxRecvFrom(SockT s, char* buf, int len, int flags, void* addr, int* alen) {
+        sockaddr_in sa{}; socklen_t sl = sizeof(sa);
+        const ssize_t r = ::recvfrom((int)(intptr_t)s, buf, (size_t)len, flags,
+                                     addr ? (sockaddr*)&sa : nullptr, addr ? &sl : nullptr);
+        if (r < 0) return SetErr();
+        if (addr) {
+            FromSockAddr(sa, *static_cast<SockAddrIn*>(addr));
+            if (alen) *alen = (int)sizeof(SockAddrIn);
+        }
+        return (int)r;
+    }
+    static int LxSetSockOpt(SockT s, int level, int opt, const char* val, int len) {
+        if (::setsockopt((int)(intptr_t)s, LxLevel(level), LxOpt(opt), val, (socklen_t)len) != 0) return SetErr();
+        return 0;
+    }
+    static int LxGetSockOpt(SockT s, int level, int opt, char* val, int* len) {
+        socklen_t sl = len ? (socklen_t)*len : 0;
+        if (::getsockopt((int)(intptr_t)s, LxLevel(level), LxOpt(opt), val, &sl) != 0) return SetErr();
+        if (len) *len = (int)sl;
+        if (opt == 0x1009 && val && sl >= sizeof(int)) {
+            int soErr = 0;
+            std::memcpy(&soErr, val, sizeof(soErr));
+            const int wsa = soErr ? MapErrno(soErr) : 0;
+            std::memcpy(val, &wsa, sizeof(wsa));
+        }
+        return 0;
+    }
+    static int LxGetSockName(SockT s, void* addr, int* len) {
+        sockaddr_in sa{}; socklen_t sl = sizeof(sa);
+        if (::getsockname((int)(intptr_t)s, (sockaddr*)&sa, &sl) != 0) return SetErr();
+        if (addr) FromSockAddr(sa, *static_cast<SockAddrIn*>(addr));
+        if (len) *len = (int)sizeof(SockAddrIn);
+        return 0;
+    }
+    static int LxGetPeerName(SockT s, void* addr, int* len) {
+        sockaddr_in sa{}; socklen_t sl = sizeof(sa);
+        if (::getpeername((int)(intptr_t)s, (sockaddr*)&sa, &sl) != 0) return SetErr();
+        if (addr) FromSockAddr(sa, *static_cast<SockAddrIn*>(addr));
+        if (len) *len = (int)sizeof(SockAddrIn);
+        return 0;
+    }
+    static int LxIoctlSocket(SockT s, uint32_t cmd, uint32_t* arg) {
+        const int fd = (int)(intptr_t)s;
+        if (cmd == 0x8004667Eu) { // FIONBIO
+            int v = (arg && *arg) ? 1 : 0;
+            if (::ioctl(fd, FIONBIO, &v) != 0) return SetErr();
+            return 0;
+        }
+        if (cmd == 0x4004667Fu) { // FIONREAD
+            int avail = 0;
+            if (::ioctl(fd, FIONREAD, &avail) != 0) return SetErr();
+            if (arg) *arg = (uint32_t)avail;
+            return 0;
+        }
+        errno = EINVAL;
+        return SetErr();
+    }
+    static int LxGetLastError() { return t_lastErr; }
+    static int LxPoll(PollFd* fds, uint32_t nfds, int timeout) {
+        std::vector<pollfd> pf(nfds);
+        for (uint32_t i = 0; i < nfds; ++i) {
+            pf[i].fd = (int)(intptr_t)fds[i].fd;
+            pf[i].events = LxEvents(fds[i].events);
+            pf[i].revents = 0;
+        }
+        const int r = ::poll(pf.data(), (nfds_t)nfds, timeout);
+        if (r < 0) return SetErr();
+        for (uint32_t i = 0; i < nfds; ++i) fds[i].revents = FromLxEvents(pf[i].revents);
+        return r;
+    }
+    static int LxGetAddrInfo(const char* node, const char* service, const AddrInfo* hints, AddrInfo** out) {
+        if (!out) { errno = EINVAL; return 10022; }
+        *out = nullptr;
+        addrinfo h{};
+        const addrinfo* hp = nullptr;
+        if (hints) {
+            h.ai_flags = hints->ai_flags;
+            h.ai_family = hints->ai_family;
+            h.ai_socktype = hints->ai_socktype;
+            h.ai_protocol = hints->ai_protocol;
+            hp = &h;
+        }
+        addrinfo* res = nullptr;
+        const int rc = ::getaddrinfo(node, service, hp, &res);
+        if (rc != 0) { t_lastErr = 10022; return rc; }
+        AddrInfo* head = nullptr;
+        AddrInfo** tail = &head;
+        for (addrinfo* it = res; it; it = it->ai_next) {
+            auto* e = static_cast<AddrInfo*>(std::calloc(1, sizeof(AddrInfo)));
+            if (!e) continue;
+            e->ai_flags = it->ai_flags;
+            e->ai_family = it->ai_family;
+            e->ai_socktype = it->ai_socktype;
+            e->ai_protocol = it->ai_protocol;
+            e->ai_addrlen = it->ai_addrlen;
+            if (it->ai_canonname) e->ai_canonname = strdup(it->ai_canonname);
+            if (it->ai_addr && it->ai_addrlen >= (socklen_t)sizeof(sockaddr_in)) {
+                e->ai_addr = static_cast<SockAddrIn*>(std::calloc(1, sizeof(SockAddrIn)));
+                if (e->ai_addr) FromSockAddr(*reinterpret_cast<const sockaddr_in*>(it->ai_addr), *e->ai_addr);
+            }
+            *tail = e;
+            tail = &e->ai_next;
+        }
+        ::freeaddrinfo(res);
+        *out = head;
+        return 0;
+    }
+    static void LxFreeAddrInfo(AddrInfo* p) {
+        while (p) {
+            AddrInfo* next = p->ai_next;
+            std::free(p->ai_addr);
+            std::free(p->ai_canonname);
+            std::free(p);
+            p = next;
+        }
+    }
+    static HostEnt* LxGetHostByName(const char* name) {
+        static thread_local HostEnt t_hostEnt{};
+        hostent* h = ::gethostbyname(name);
+        if (!h) { t_lastErr = 11001; return nullptr; }
+        t_hostEnt.h_name = h->h_name;
+        t_hostEnt.h_aliases = h->h_aliases;
+        t_hostEnt.h_addrtype = (int16_t)h->h_addrtype;
+        t_hostEnt.h_length = (int16_t)h->h_length;
+        t_hostEnt.h_addr_list = h->h_addr_list;
+        return &t_hostEnt;
+    }
+    WinsockApi() {
+        pWSAStartup = &LxStartup;
+        pSocket = &LxSocket;
+        pCloseSocket = &LxClose;
+        pBind = &LxBind;
+        pListen = &LxListen;
+        pAccept = &LxAccept;
+        pConnect = &LxConnect;
+        pShutdown = &LxShutdown;
+        pSendTo = &LxSendTo;
+        pRecvFrom = &LxRecvFrom;
+        pSetSockOpt = &LxSetSockOpt;
+        pGetSockOpt = &LxGetSockOpt;
+        pGetSockName = &LxGetSockName;
+        pGetPeerName = &LxGetPeerName;
+        pIoctlSocket = &LxIoctlSocket;
+        pWSAGetLastError = &LxGetLastError;
+        pWSAPoll = &LxPoll;
+        pGetAddrInfo = &LxGetAddrInfo;
+        pFreeAddrInfo = &LxFreeAddrInfo;
+        pGetHostByName = &LxGetHostByName;
+        ready = true;
+    }
+#endif
 
     static const WinsockApi& Get() {
         static WinsockApi api;

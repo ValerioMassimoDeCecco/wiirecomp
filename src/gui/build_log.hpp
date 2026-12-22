@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdint>
+#endif
 #include <string>
 #include <string_view>
 
@@ -58,6 +62,7 @@ inline BuildLogLevel ClassifyBuildLogLine(std::wstring_view text) {
 
 inline std::wstring DecodeOutputLine(const std::string& line) {
     if (line.empty()) return {};
+#ifdef _WIN32
     UINT codePage = CP_UTF8;
     DWORD flags = MB_ERR_INVALID_CHARS;
     int size = MultiByteToWideChar(codePage, flags, line.data(), (int)line.size(), nullptr, 0);
@@ -69,4 +74,33 @@ inline std::wstring DecodeOutputLine(const std::string& line) {
     std::wstring result(size, L'\0');
     if (size) MultiByteToWideChar(codePage, flags, line.data(), (int)line.size(), result.data(), size);
     return result;
+#else
+    // UTF-8 -> wchar_t (U+FFFD per byte non validi, come CP_OEMCP su Windows).
+    std::wstring out;
+    out.reserve(line.size());
+    for (size_t i = 0; i < line.size();) {
+        const uint8_t c = (uint8_t)line[i];
+        uint32_t cp = 0xFFFD;
+        size_t len = 1;
+        if (c < 0x80) { cp = c; len = 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < line.size() && ((uint8_t)line[i + 1] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c & 0x1F) << 6) | ((uint8_t)line[i + 1] & 0x3F); len = 2;
+            if (cp < 0x80) cp = 0xFFFD;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < line.size() &&
+                   ((uint8_t)line[i + 1] & 0xC0) == 0x80 && ((uint8_t)line[i + 2] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((uint8_t)line[i + 1] & 0x3F) << 6) |
+                 ((uint8_t)line[i + 2] & 0x3F); len = 3;
+            if (cp < 0x800) cp = 0xFFFD;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < line.size() &&
+                   ((uint8_t)line[i + 1] & 0xC0) == 0x80 && ((uint8_t)line[i + 2] & 0xC0) == 0x80 &&
+                   ((uint8_t)line[i + 3] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((uint8_t)line[i + 1] & 0x3F) << 12) |
+                 ((uint32_t)((uint8_t)line[i + 2] & 0x3F) << 6) | ((uint8_t)line[i + 3] & 0x3F); len = 4;
+            if (cp < 0x10000 || cp > 0x10FFFF) cp = 0xFFFD;
+        }
+        out.push_back((wchar_t)cp);
+        i += len;
+    }
+    return out;
+#endif
 }

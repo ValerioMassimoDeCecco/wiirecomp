@@ -31,6 +31,7 @@ void WriteFileBytes(const char* path, const std::vector<uint8_t>& bytes) {
 }
 
 void TestDevicePaths() {
+#ifdef _WIN32
     CHECK(DiscImageReader::IsDevicePath("D:"));
     CHECK(DiscImageReader::IsDevicePath("D:\\"));
     CHECK(DiscImageReader::IsDevicePath("D:/"));
@@ -43,6 +44,14 @@ void TestDevicePaths() {
     CHECK(DiscImageReader::NormalizePath("D:\\") == "\\\\.\\D:");
     CHECK(DiscImageReader::NormalizePath("\\\\.\\D:") == "\\\\.\\D:");
     CHECK(DiscImageReader::NormalizePath("D:\\game.iso") == "D:\\game.iso");
+#else
+    CHECK(DiscImageReader::IsDevicePath("/dev/sr0"));
+    CHECK(DiscImageReader::IsDevicePath("/dev/cdrom"));
+    CHECK(!DiscImageReader::IsDevicePath("/tmp/game.iso"));
+    CHECK(!DiscImageReader::IsDevicePath("game.iso"));
+    CHECK(DiscImageReader::NormalizePath("/dev/sr0") == "/dev/sr0");
+    CHECK(DiscImageReader::NormalizePath("game.iso") == "game.iso");
+#endif
     std::printf("ok: device paths\n");
 }
 
@@ -53,8 +62,13 @@ void TestSectorAlignedRead() {
     for (size_t i = 0; i < fileSize; ++i) data[i] = (uint8_t)((i * 37 + 11) & 0xFF);
     WriteFileBytes(path, data);
 
+#ifdef _WIN32
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     CHECK(h != INVALID_HANDLE_VALUE);
+#else
+    int h = ::open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(h >= 0);
+#endif
     std::vector<uint8_t> got(5000);
     CHECK(DiscImageReader::RawSectorRead(h, 37, got.data(), (uint32_t)got.size()));
     CHECK(std::memcmp(got.data(), data.data() + 37, got.size()) == 0);
@@ -67,7 +81,11 @@ void TestSectorAlignedRead() {
     CHECK(DiscImageReader::RawSectorRead(h, 2048, sector.data(), 2048));
     CHECK(std::memcmp(sector.data(), data.data() + 2048, 2048) == 0);
 
+#ifdef _WIN32
     CloseHandle(h);
+#else
+    ::close(h);
+#endif
     std::filesystem::remove(path);
     std::printf("ok: sector aligned read\n");
 }

@@ -2,8 +2,15 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <openssl/evp.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <cctype>
@@ -16,7 +23,9 @@
 #include <iostream>
 #include "wii_types.hpp"
 
+#ifdef _WIN32
 #pragma comment(lib, "bcrypt.lib")
+#endif
 
 namespace WiiPort {
 
@@ -64,10 +73,15 @@ public:
     std::vector<uint8_t> fstData;
 
 private:
+#ifdef _WIN32
     HANDLE fileHandle = INVALID_HANDLE_VALUE;
-    bool deviceFile = false;
     BCRYPT_ALG_HANDLE aesAlg = nullptr;
     BCRYPT_KEY_HANDLE aesKey = nullptr;
+#else
+    int fileHandle = -1;
+    EVP_CIPHER_CTX* aesCtx = nullptr;
+#endif
+    bool deviceFile = false;
     mutable std::mutex ioMutex;
 
     // Cache cluster decifrati (indice cluster -> 0x7C00 byte)
@@ -83,6 +97,7 @@ private:
     }
 
     bool RawFileRead(uint64_t offset, void* dst, uint32_t size) const {
+#ifdef _WIN32
         if (fileHandle == INVALID_HANDLE_VALUE) return false;
         if (deviceFile) return RawSectorRead(fileHandle, offset, dst, size);
         LARGE_INTEGER li;
@@ -100,9 +115,25 @@ private:
             totalRead += (uint32_t)got;
         }
         return true;
+#else
+        if (fileHandle < 0) return false;
+        if (deviceFile) return RawSectorRead(fileHandle, offset, dst, size);
+        uint8_t* out = reinterpret_cast<uint8_t*>(dst);
+        uint32_t totalRead = 0;
+        while (totalRead < size) {
+            const ssize_t got = pread(fileHandle, out + totalRead, size - totalRead, (off_t)(offset + totalRead));
+            if (got <= 0) {
+                if (got < 0 && errno == EINTR) continue;
+                return false;
+            }
+            totalRead += (uint32_t)got;
+        }
+        return true;
+#endif
     }
 
     static bool AesCbcDecryptOneShot(const uint8_t key[16], const uint8_t ivIn[16], const uint8_t* src, uint8_t* dst, uint32_t len) {
+#ifdef _WIN32
         BCRYPT_ALG_HANDLE hAlg = nullptr;
         BCRYPT_KEY_HANDLE hKey = nullptr;
         if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, nullptr, 0) != 0) return false;
@@ -118,9 +149,24 @@ private:
         }
         BCryptCloseAlgorithmProvider(hAlg, 0);
         return ok;
+#else
+        EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+        if (!ctx) return false;
+        bool ok = false;
+        if (EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, key, ivIn) == 1 &&
+            EVP_CIPHER_CTX_set_padding(ctx, 0) == 1) {
+            int outLen = 0, finalLen = 0;
+            ok = EVP_DecryptUpdate(ctx, dst, &outLen, src, (int)len) == 1 &&
+                 EVP_DecryptFinal_ex(ctx, dst + outLen, &finalLen) == 1 &&
+                 (uint32_t)(outLen + finalLen) == len;
+        }
+        EVP_CIPHER_CTX_free(ctx);
+        return ok;
+#endif
     }
 
     bool InitPersistentAesKey(const uint8_t key[16]) {
+#ifdef _WIN32
         if (aesKey) { BCryptDestroyKey(aesKey); aesKey = nullptr; }
         if (aesAlg) { BCryptCloseAlgorithmProvider(aesAlg, 0); aesAlg = nullptr; }
         if (BCryptOpenAlgorithmProvider(&aesAlg, BCRYPT_AES_ALGORITHM, nullptr, 0) != 0) return false;
@@ -128,6 +174,18 @@ private:
         if (BCryptSetProperty(aesAlg, BCRYPT_CHAINING_MODE, (PUCHAR)mode, sizeof(mode), 0) != 0) return false;
         if (BCryptGenerateSymmetricKey(aesAlg, &aesKey, nullptr, 0, const_cast<PUCHAR>(key), 16, 0) != 0) return false;
         return true;
+#else
+        if (aesCtx) { EVP_CIPHER_CTX_free(aesCtx); aesCtx = nullptr; }
+        aesCtx = EVP_CIPHER_CTX_new();
+        if (!aesCtx) return false;
+        if (EVP_DecryptInit_ex(aesCtx, EVP_aes_128_cbc(), nullptr, key, nullptr) != 1 ||
+            EVP_CIPHER_CTX_set_padding(aesCtx, 0) != 1) {
+            EVP_CIPHER_CTX_free(aesCtx);
+            aesCtx = nullptr;
+            return false;
+        }
+        return true;
+#endif
     }
 
     bool ReadDiscInternal(uint64_t discOffset, void* dst, uint32_t size) const {
@@ -167,6 +225,7 @@ private:
         }
 
         std::vector<uint8_t> dec(CLUSTER_DATA_SIZE, 0);
+#ifdef _WIN32
         if (isPartitionEncrypted && aesKey) {
             uint8_t iv[16];
             std::memcpy(iv, raw.data() + 0x3D0, 16);
@@ -176,6 +235,18 @@ private:
                 return nullptr;
             }
         } else {
+#else
+        if (isPartitionEncrypted && aesCtx) {
+            const uint8_t* iv = raw.data() + 0x3D0;
+            int outLen = 0, finalLen = 0;
+            if (EVP_DecryptInit_ex(aesCtx, nullptr, nullptr, nullptr, iv) != 1 ||
+                EVP_DecryptUpdate(aesCtx, dec.data(), &outLen, raw.data() + CLUSTER_HASH_SIZE, (int)CLUSTER_DATA_SIZE) != 1 ||
+                EVP_DecryptFinal_ex(aesCtx, dec.data() + outLen, &finalLen) != 1 ||
+                (uint32_t)(outLen + finalLen) != CLUSTER_DATA_SIZE) {
+                return nullptr;
+            }
+        } else {
+#endif
             std::memcpy(dec.data(), raw.data() + CLUSTER_HASH_SIZE, (size_t)CLUSTER_DATA_SIZE);
         }
 
@@ -194,26 +265,38 @@ public:
     ~DiscImageReader() { Close(); }
 
     static bool IsDevicePath(const std::string& path) {
+#ifdef _WIN32
         if (path.size() > 4 && path.compare(0, 4, "\\\\.\\") == 0) return true;
         const bool driveRoot = (path.size() == 2 || (path.size() == 3 && (path[2] == '\\' || path[2] == '/')));
         return driveRoot && path[1] == ':' && std::isalpha((unsigned char)path[0]);
+#else
+        return path.rfind("/dev/", 0) == 0;
+#endif
     }
 
     static std::string NormalizePath(const std::string& path) {
+#ifdef _WIN32
         const bool driveRoot = (path.size() == 2 || (path.size() == 3 && (path[2] == '\\' || path[2] == '/')));
         if (driveRoot && path[1] == ':' && std::isalpha((unsigned char)path[0])) {
             return std::string("\\\\.\\") + path.substr(0, 2);
         }
+#endif
         return path;
     }
 
     // Lettori ottici fisici e unita' ISO virtuali leggono a settori da 2048 byte.
+#ifdef _WIN32
     static bool RawSectorRead(HANDLE h, uint64_t offset, void* dst, uint32_t size) {
         if (h == INVALID_HANDLE_VALUE) return false;
+#else
+    static bool RawSectorRead(int h, uint64_t offset, void* dst, uint32_t size) {
+        if (h < 0) return false;
+#endif
         const uint64_t mask = 2047ULL;
         const uint64_t alignedOff = offset & ~mask;
         const uint32_t lead = (uint32_t)(offset - alignedOff);
         const uint64_t alignedSize = (lead + (uint64_t)size + mask) & ~mask;
+#ifdef _WIN32
         LARGE_INTEGER li;
         li.QuadPart = (LONGLONG)alignedOff;
         if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
@@ -239,6 +322,27 @@ public:
         }
         std::memcpy(dst, buf.data() + lead, size);
         return true;
+#else
+        auto ReadAt = [&](uint64_t off, uint8_t* out, uint64_t len) -> bool {
+            uint64_t total = 0;
+            while (total < len) {
+                const ssize_t got = pread(h, out + total, (size_t)(len - total), (off_t)(off + total));
+                if (got <= 0) {
+                    if (got < 0 && errno == EINTR) continue;
+                    return false;
+                }
+                total += (uint64_t)got;
+            }
+            return true;
+        };
+        if (alignedOff == offset && alignedSize == size) {
+            return ReadAt(alignedOff, reinterpret_cast<uint8_t*>(dst), size);
+        }
+        std::vector<uint8_t> buf((size_t)alignedSize);
+        if (!ReadAt(alignedOff, buf.data(), alignedSize)) return false;
+        std::memcpy(dst, buf.data() + lead, size);
+        return true;
+#endif
     }
 
     static bool IsDiscImage(const std::string& path) {
@@ -249,6 +353,7 @@ public:
 
         const bool device = IsDevicePath(path);
         const std::string openPath = NormalizePath(path);
+#ifdef _WIN32
         HANDLE h = CreateFileA(openPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
         uint8_t hdr[0x24] = {};
@@ -260,6 +365,18 @@ public:
             ok = ::ReadFile(h, hdr, sizeof(hdr), &got, nullptr) && got >= 0x20;
         }
         CloseHandle(h);
+#else
+        const int h = ::open(openPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (h < 0) return false;
+        uint8_t hdr[0x24] = {};
+        bool ok = false;
+        if (device) {
+            ok = RawSectorRead(h, 0, hdr, sizeof(hdr));
+        } else {
+            ok = pread(h, hdr, sizeof(hdr), 0) >= 0x20;
+        }
+        ::close(h);
+#endif
         if (!ok) return false;
         if (std::memcmp(hdr, "WBFS", 4) == 0) return true;
         if (ReadBE32(hdr + 0x18) == 0x5D1C9EA3u || ReadBE32(hdr + 0x1C) == 0xC2339F3Du) return true;
@@ -271,6 +388,7 @@ public:
         info = {};
         const bool device = IsDevicePath(path);
         const std::string openPath = NormalizePath(path);
+#ifdef _WIN32
         HANDLE h = CreateFileA(openPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, device ? FILE_FLAG_RANDOM_ACCESS : FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
@@ -283,6 +401,18 @@ public:
             ok = ::ReadFile(h, hdr, sizeof(hdr), &got, nullptr) && got >= sizeof(hdr);
         }
         CloseHandle(h);
+#else
+        const int h = ::open(openPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (h < 0) return false;
+        uint8_t hdr[0x100] = {};
+        bool ok = false;
+        if (device) {
+            ok = RawSectorRead(h, 0, hdr, sizeof(hdr));
+        } else {
+            ok = pread(h, hdr, sizeof(hdr), 0) >= (ssize_t)sizeof(hdr);
+        }
+        ::close(h);
+#endif
         if (!ok) return false;
         const uint32_t wiiMagic = ReadBE32(hdr + 0x18);
         const uint32_t gcMagic = ReadBE32(hdr + 0x1C);
@@ -296,6 +426,7 @@ public:
 
     // Cerca un disco Wii/GameCube inserito in un lettore ottico fisico o virtuale.
     static std::string FindOpticalDiscDrive() {
+#ifdef _WIN32
         wchar_t drives[512] = {};
         const DWORD len = GetLogicalDriveStringsW(511, drives);
         if (len == 0) return {};
@@ -307,6 +438,16 @@ public:
             if (IsDiscImage(dev)) return dev;
         }
         return {};
+#else
+        for (int i = 0; i < 8; ++i) {
+            std::string dev = "/dev/sr" + std::to_string(i);
+            if (access(dev.c_str(), R_OK) == 0 && IsDiscImage(dev)) return dev;
+        }
+        for (const char* dev : {"/dev/cdrom", "/dev/dvd"}) {
+            if (access(dev, R_OK) == 0 && IsDiscImage(dev)) return dev;
+        }
+        return {};
+#endif
     }
 
     void Close() {
@@ -321,9 +462,14 @@ public:
         clusterLru.clear();
         bootAndBi2.clear();
         fstData.clear();
+#ifdef _WIN32
         if (aesKey) { BCryptDestroyKey(aesKey); aesKey = nullptr; }
         if (aesAlg) { BCryptCloseAlgorithmProvider(aesAlg, 0); aesAlg = nullptr; }
         if (fileHandle != INVALID_HANDLE_VALUE) { CloseHandle(fileHandle); fileHandle = INVALID_HANDLE_VALUE; }
+#else
+        if (aesCtx) { EVP_CIPHER_CTX_free(aesCtx); aesCtx = nullptr; }
+        if (fileHandle >= 0) { ::close(fileHandle); fileHandle = -1; }
+#endif
     }
 
     bool Open(const std::string& path) {
@@ -332,8 +478,13 @@ public:
 
         deviceFile = IsDevicePath(path);
         const std::string openPath = NormalizePath(path);
+#ifdef _WIN32
         HANDLE h = CreateFileA(openPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
+#else
+        const int h = ::open(openPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (h < 0) {
+#endif
             std::cerr << "[DISC] Impossibile aprire immagine disco: " << path << "\n";
             Log("[DISC] Impossibile aprire immagine disco: " + path);
             deviceFile = false;

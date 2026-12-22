@@ -73,32 +73,50 @@ jobs:
           if-no-files-found: error
 
   appimage:
-    needs: [build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: WiiRecomp-Studio-Windows-Exe
-          path: appimage-input
-      - name: Build Linux AppImage
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ pkg-config qt6-base-dev libsdl2-dev libssl-dev xvfb
+      - name: Configure native Linux build
+        run: cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DWII_BUILD_TESTS=ON
+      - name: Build native Linux Studio and tests
+        run: cmake --build build-linux --parallel
+      - name: Run Linux regression tests
+        run: ctest --test-dir build-linux --output-on-failure
+      - name: Verify native Studio ELF
         shell: bash
-        run: bash installer/linux/build-appimage.sh appimage-input/WiiRecomp_Studio.exe build/appimage/WiiRecomp_Studio-x86_64.AppImage
+        run: |
+          set -euo pipefail
+          studio="$PWD/build-linux/Release/WiiRecomp_Studio"
+          file "$studio" | grep -q 'ELF 64-bit'
+          if ! LC_ALL=C grep -aqF "$GITHUB_SHA" "$studio"; then
+            echo "Studio non contiene il commit $GITHUB_SHA" >&2
+            exit 1
+          fi
+      - name: Build native Linux AppImage
+        shell: bash
+        run: bash installer/linux/build-appimage.sh build-linux/Release/WiiRecomp_Studio build/appimage/WiiRecomp_Studio-x86_64.AppImage
       - name: Smoke test AppImage
         shell: bash
         run: |
           set -euo pipefail
           appimage="$PWD/build/appimage/WiiRecomp_Studio-x86_64.AppImage"
           test -x "$appimage"
-          if ! command -v xvfb-run >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends xvfb
-          fi
-          export WIIRECOMP_WINEPREFIX="$RUNNER_TEMP/wiirecomp-wineprefix"
+          export XDG_DATA_HOME="$RUNNER_TEMP/wiirecomp-data"
+          cd "$RUNNER_TEMP"
           status=0
           timeout --kill-after=5s 30s xvfb-run -a "$appimage" --appimage-extract-and-run >"$RUNNER_TEMP/appimage.log" 2>&1 || status=$?
           if [ "$status" -ne 124 ] && [ "$status" -ne 137 ]; then
             cat "$RUNNER_TEMP/appimage.log"
+            exit 1
+          fi
+          if ! find "$XDG_DATA_HOME/WiiRecomp" -name .studio-ready | grep -q .; then
+            cat "$RUNNER_TEMP/appimage.log"
+            echo "Runtime incorporato non estratto" >&2
             exit 1
           fi
       - name: Upload Studio AppImage

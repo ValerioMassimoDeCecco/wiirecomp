@@ -1,3 +1,4 @@
+#ifdef _WIN32
 #include "../src/gui/studio_log_view.hpp"
 
 static bool Contains(HWND edit, const wchar_t* text) {
@@ -68,3 +69,29 @@ int main() {
     FreeLibrary(rich);
     return 0;
 }
+#else
+#include "../src/gui/build_log.hpp"
+
+int main() {
+    if (!DecodeOutputLine("").empty()) return 1;
+    if (DecodeOutputLine("caff\xC3\xA8") != L"caff\u00e8") return 2;
+    if (DecodeOutputLine("\xFF") != std::wstring(1, L'\uFFFD')) return 4;
+    using Level = BuildLogLevel;
+    struct Case { const wchar_t* line; Level level; };
+    const Case cases[] = {
+        {L"[INFO] compilazione avviata", Level::Info},
+        {L"[ATTENZIONE] file mancante", Level::Warning},
+        {L"[FATALE] compilazione fallita", Level::Error},
+        {L"src.cpp(12): warning C4996: deprecated", Level::Warning},
+        {L"main.cpp:12: error: invalid type", Level::Error},
+        {L"LINK : fatal error LNK1104: file not found", Level::Error},
+        {L"CMake Warning (dev) at CMakeLists.txt", Level::Warning},
+        {L"CMake Error at CMakeLists.txt", Level::Error},
+        {L"[PROC] Terminato exitCode=2", Level::Error},
+        {L"cl.exe /WX /we4996", Level::Info},
+        {L"0 errors, 0 warnings", Level::Info}
+    };
+    for (const auto& test : cases) if (ClassifyBuildLogLine(test.line) != test.level) return 5;
+    return 0;
+}
+#endif

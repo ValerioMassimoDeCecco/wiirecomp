@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/logo.jpeg" alt="WiiRecomp — Static Recompilation for Windows" width="420">
+  <img src="assets/logo.jpeg" alt="WiiRecomp — Static Recompilation for Windows and Linux" width="420">
 </p>
 
-# Wii Native Windows Porting System (WiiRecomp)
+# Wii Native Porting System (WiiRecomp)
 
 > **Status: experimental.** WiiRecomp translates the PowerPC 750CL machine code of a Wii
-> executable (`.dol`) into C++ and runs it on Windows inside a runtime that reimplements memory,
-> GPU, audio, IOS and input. The game's instructions execute as native x86-64 code: there is no
+> executable (`.dol`) into C++ and runs it on Windows and Linux inside a runtime that reimplements
+> memory, GPU, audio, IOS and input. The game's instructions execute as native x86-64 code: there is no
 > PowerPC instruction interpreter on the hot path. **GPU, audio DSP and IOS are not native**:
 > they are reimplemented at a high level (HLE) or emulated in software
 > ([What actually runs](#-what-actually-runs)).
@@ -17,7 +17,7 @@
 
 Declared goal: games built on the RVL SDK; support is currently limited to the reference title.
 
-The project also includes **WiiRecomp Studio**, a modern Windows desktop GUI with drag & drop and
+The project also includes **WiiRecomp Studio**, a modern Windows and Linux desktop GUI with drag & drop and
 a real-time operations console.
 
 **Progress:** [TRACKING.md](TRACKING.md)
@@ -34,10 +34,10 @@ starts there. In this project they have precise meanings:
 | **Static (AOT) recompilation** | The PowerPC instructions of a `.dol` are translated once into C++; the compiler produces an x86-64 binary that executes those instructions without runtime fetch/decode | `include/ppc_lifter.hpp` → `src/recompiler/main.cpp` → `recompiled_game.cpp` |
 | **HLE (High-Level Emulation)** | A hardware subsystem is not emulated: its *interface* is reimplemented in C++ with equivalent behavior | `include/ios_ipc.hpp` (IOS/Starlet), `ProcessAxCommandList` (DSP/AX) |
 | **Software emulation** | Hardware behavior is reproduced in software without dedicated acceleration | `include/gx_fifo.hpp` (CPU GX rasterizer) |
-| **Native (in this README)** | Machine code of the game's CPU executed directly by the host CPU, with no per-instruction interpretative loop | `Game_Native.exe` |
+| **Native (in this README)** | Machine code of the game's CPU executed directly by the host CPU, with no per-instruction interpretative loop | `Game_Native.exe` (Windows), `Game_Native` (Linux) |
 
-**What this project is:** an experimental PowerPC→C++ recompiler with a Windows runtime that
-reimplements the console's peripherals. The game's CPU is native; the platform is not.
+**What this project is:** an experimental PowerPC→C++ recompiler with Windows and Linux runtimes that
+reimplement the console's peripherals. The game's CPU is native; the platform is not.
 
 **What this project is not:**
 
@@ -54,11 +54,11 @@ reimplements the console's peripherals. The game's CPU is native; the platform i
 | **Broadway CPU (PPC 750CL)** | A single engine: AOT C++ (target `Game_Native`); fallback interpreter for indirect branches whose target was not statically translated | **Yes** |
 | **MEM1/MEM2 memory + MMIO** | Host buffers (128 MB / 64 MB) with the guest's big-endian layout; every access goes through `Read32`/`Write32` with `byteswap` and MMIO interception | Execution yes, memory model no |
 | **Hollywood GPU (GX)** | FIFO/CP decoded in C++; **multi-threaded software rasterizer on CPU** (binned by bands, 2–16 workers); TEV evaluated on CPU; EFB→XFB copies emulated | **No** (software emulation) |
-| **Video presentation** | Direct3D 12: just a fullscreen quad converting the XFB from YUYV 4:2:2 to RGBA, with VSync and scaling | n/a — the only "native" piece of the graphics path |
-| **Audio (DSP/AX)** | HLE: software AX mixer (up to 96 voices, ADPCM/PCM) + XAudio2 output | **No** (HLE) |
+| **Video presentation** | Direct3D 12 on Windows, SDL2 on Linux: just a fullscreen quad/texture converting the XFB from YUYV 4:2:2 to RGBA, with VSync and scaling | n/a — the only "native" piece of the graphics path |
+| **Audio (DSP/AX)** | HLE: software AX mixer (up to 96 voices, ADPCM/PCM) + XAudio2 output on Windows, SDL2 output on Linux | **No** (HLE) |
 | **IOS / Starlet (ARM)** | HLE: no ARM core emulated; `/dev/di`, `/dev/fs`, `/dev/usb/oh1` (virtual BT HID stack), `/dev/stm` reimplemented in C++ | **No** (HLE) |
 | **SDK / libogc / newlib** | Selective patches and hooks (allocator, LWP, frame unwinding, I2C bit-banging bypass toward TV encoders) | **Partial**: parts replaced by host code |
-| **Input** | XInput/keyboard/mouse → Wiimote, Nunchuk, Classic Controller, GameCube ports state; virtual HID over emulated BT | n/a |
+| **Input** | XInput on Windows, SDL2 GameController/keyboard/mouse on Linux → Wiimote, Nunchuk, Classic Controller, GameCube ports state; virtual HID over emulated BT | n/a |
 
 **Practical consequence:** the heavy load is not the game's CPU but the emulated subsystems. If a
 game cannot hold its frame rate, the usual cause is the software GX rasterizer or the AX mixer,
@@ -68,13 +68,13 @@ not the recompiled code: the profile exposes these costs in `gxProc`, `gxRast` a
 
 | | **AOT build** |
 | :--- | :--- |
-| What it produces | `recompiled_game.cpp` (generated C++) → `Game_Native.exe` |
+| What it produces | `recompiled_game.cpp` (generated C++) → `Game_Native.exe` (Windows) / `Game_Native` (Linux) |
 | CPU engine | **AOT**: reachable code is translated offline; unregistered indirect branches use the fallback interpreter |
-| Requires compiler/CMake | Yes (Visual Studio 2022 or MinGW-w64) |
+| Requires compiler/CMake | Yes (Visual Studio 2022 or MinGW-w64 on Windows; GCC/Clang, CMake, SDL2 and OpenSSL dev on Linux) |
 | Type of conversion | static, offline |
 | CMake target | `Game_Native` |
 
-`Game_Native.exe` is the project's only runnable artifact. The runtime (`wii_runtime.hpp`,
+`Game_Native.exe` (Windows) / `Game_Native` (Linux) is the project's only runnable artifact. The runtime (`wii_runtime.hpp`,
 `gx_fifo.hpp`, `ios_ipc.hpp`) is the same for every game: only the `recompiled_game.cpp`
 generated from the `.dol` in use changes. There is no dynamic compilation: no PowerPC instruction
 is translated while the game runs.
@@ -97,13 +97,14 @@ is translated while the game runs.
   * Integrated real-time streaming log console with colored output and detailed progress.
   * Fully automated pipeline: static recompilation, environment setup, CMake build and a
     one-click launch button.
-* **Graphics: CPU GX rasterization + DirectX 12 presentation**
+* **Graphics: CPU GX rasterization + DirectX 12 (Windows) / SDL2 (Linux) presentation**
   * **GX (Hollywood) emulated in software:** command processor FIFO (`WGPIPE` at `0xCC008000`),
     XF transforms, lighting, 16-stage TEV, texturing (including CI4/CI8/CI14X2 palettes and
     indirect stages), blend/Z/alpha test, fog and EFB→XFB copies are implemented in C++ and
     rasterized **on the CPU** across multiple threads. There is no shader-based GX backend.
-  * **Native Direct3D 12 presentation:** the XFB is converted in a pixel shader from
-    **YUYV 4:2:2** to **RGBA32** and presented as a fullscreen quad, with VSync and scaling
+  * **Native presentation:** on Windows the XFB is converted in a pixel shader from
+    **YUYV 4:2:2** to **RGBA32** and presented as a fullscreen quad with Direct3D 12; on Linux
+    the same conversion feeds an SDL2 streaming texture. Both support VSync and scaling
     (1080p, 1440p, 4K, ultrawide 21:9 / 32:9). The TEV shader in
     `native_renderer_d3d12.hpp` is a prototype not connected to the active pipeline.
   * **Video Interface:** `VI_TFBL`/`VI_BFBL` register emulation, with the current TV-format path
@@ -114,19 +115,19 @@ is translated while the game runs.
   * **Video Interface & I2C bypass:** video register emulation and bypass of I2C bit-banging
     loops toward TV encoders.
   * **Bootstrap & subsystem:** automatic bypass of GCC frame unwinding routines and LWP
-    threading that are not native on Windows.
-  * **Audio: software DSP/AX mixer (HLE) + XAudio2 output.** DSP microcode is not executed: the
+    threading that are not native on the host.
+  * **Audio: software DSP/AX mixer (HLE) + XAudio2 (Windows) / SDL2 (Linux) output.** DSP microcode is not executed: the
     AX command list is interpreted in C++ in order (SETUP/dpop, linked-list voices with
     mixer_control and volume ramps, LPF and biquad IIR filters, aux and surround buses,
     compressor, Wiimote remote voices; DSP-ADPCM / PCM8 / PCM16 sources) and the AI buffer
-    (R,L format) is played through XAudio2. The host device is opened at **48 kHz**: AI streams
+    (R,L format) is played through XAudio2 on Windows or SDL2 on Linux. The host device is opened at **48 kHz**: AI streams
     at 32 kHz (AIDFR bit of AI_CONTROL) are resampled linearly, with AI volume applied.
     ARAM DMA (`0xCC005020..2A`, ARAM = MEM2) is emulated with ARINT interrupts (03.021–03.024,
     `done` in TRACKING.md; test in `tests/test_audio_ax.cpp`). Remaining limits: PB layout of
     older ucode versions is not auto-detected, no polyphase resampling (linear fallback), no
     ITD.
-  * **Controls (XInput & mouse IR):** ready-made mapping for Xbox controllers and a Wii remote
-    IR pointer driven by the mouse.
+  * **Controls (XInput/SDL2 & mouse IR):** ready-made mapping for Xbox controllers on Windows and
+    SDL2 game controllers on Linux, plus a Wii remote IR pointer driven by the mouse.
 
 ---
 
@@ -152,16 +153,22 @@ wiirecomp/
 │   ├── mod_engine.hpp            # C++ hooking system for runtime patches, ultrawide and modding
 │   ├── config_manager.hpp        # Runtime configuration handling (config.ini)
 │   ├── native_renderer_d3d12.hpp # DirectX 12 XFB presentation (YUYV->RGBA fullscreen quad); TEV shader not wired
+│   ├── native_renderer_sdl.hpp   # SDL2 XFB presentation for Linux
 │   ├── audio_xaudio2.hpp         # 48 kHz XAudio2 audio output (AI 32/48 kHz resampling)
-│   ├── input_manager.hpp         # XInput controller mapping and mouse IR pointer
+│   ├── audio_sdl.hpp             # SDL2 audio output for Linux
+│   ├── input_manager.hpp         # XInput/SDL2 controller mapping and mouse IR pointer
+│   ├── input_sdl.hpp             # SDL2 input backend for Linux
+│   ├── platform_compat.hpp       # POSIX/Win32 shims and ucontext fibers for Linux
 │   └── wii_runtime.hpp           # Global memory manager (MEM1, MEM2, MMIO and dispatch table)
 ├── src/
 │   ├── gui/
-│   │   └── main_gui.cpp          # Windows desktop GUI (WiiRecomp Studio)
+│   │   ├── main_gui.cpp          # Windows desktop GUI (WiiRecomp Studio)
+│   │   └── main_gui_qt.cpp       # Linux desktop GUI (WiiRecomp Studio, Qt 6)
 │   ├── recompiler/
 │   │   └── main.cpp              # CLI tool for static AOT recompilation (.DOL -> C++)
 │   └── runtime/
-│       └── native_main.cpp       # Native Windows entry point (WinMain) and D3D12 render thread
+│       ├── native_main.cpp       # Native Windows entry point (WinMain) and D3D12 render thread
+│       └── native_main_linux.cpp # Native Linux entry point (SDL2 window, audio and input)
 ├── tools/
 │   ├── disasm.py                 # Quick PowerPC instruction/function disassembler
 │   ├── check_win.py              # Window and thread diagnostics script
@@ -172,7 +179,7 @@ wiirecomp/
 │   └── scratch/                  # One-off investigation scripts, outside the toolchain
 ├── tests/                        # CTest suite (REL loader, Wiimote feedback, asset formats, AX audio, system IOS)
 ├── docs/                         # Spec, execution model, compatibility, evidence/
-├── CMakeLists.txt                # CMake build configuration (MSVC / MinGW-w64)
+├── CMakeLists.txt                # CMake build configuration (MSVC / MinGW-w64 / GCC / Clang)
 ├── config.ini                    # Graphics and controls configuration (resolution, VSync, fullscreen)
 ├── .gitignore                    # Exclusion rules for build outputs, binaries and logs
 └── README.md                     # Official project documentation
@@ -183,11 +190,17 @@ wiirecomp/
 ## 🛠️ System requirements and build
 
 ### Prerequisites
-* **Operating system:** Windows 10 or Windows 11 (64-bit).
-* **IDE / compiler:** Visual Studio 2022 (Community, Professional or Enterprise) with the
-  *Desktop development with C++* workload, or MinGW-w64 (GCC 13+).
+* **Windows:** Windows 10 or Windows 11 (64-bit), Visual Studio 2022 (Community, Professional or
+  Enterprise) with the *Desktop development with C++* workload or MinGW-w64 (GCC 13+), and a GPU
+  with DirectX 12 support (Direct3D 12 Feature Level 11_0 or higher).
+* **Linux:** x86-64 distribution with GCC or Clang (C++20), CMake 3.20+, pkg-config, Qt 6
+  Widgets/Network development files, SDL2 and OpenSSL development files. On Debian/Ubuntu:
+  ```bash
+  sudo apt-get install cmake g++ pkg-config qt6-base-dev libsdl2-dev libssl-dev
+  ```
+  Only `cmake`, `g++`, `pkg-config`, `libsdl2-dev` and `libssl-dev` are needed to compile a game
+  from a Studio workspace or the CLI; Qt 6 is needed to build Studio itself.
 * **Build system:** CMake 3.20 or newer.
-* **Graphics:** GPU with DirectX 12 support (Direct3D 12 Feature Level 11_0 or higher).
 
 ### Configuring the project with CMake
 Open a terminal (Command Prompt or PowerShell) in the project root:
@@ -202,11 +215,23 @@ With MinGW-w64:
 cmake -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
 ```
 
+On Linux:
+
+```bash
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+```
+
 ### Building all targets
 To build the toolchain, the GUI and the game executable in **Release** configuration:
 
 ```powershell
 cmake --build build --config Release
+```
+
+On Linux:
+
+```bash
+cmake --build build-linux --parallel
 ```
 
 For detailed build diagnostics, configure and build with the following commands
@@ -228,11 +253,11 @@ shows the log path at the start. GitHub Actions also runs with detailed
 diagnostics. Logs can be large and may contain local paths or environment
 values. Review them before sharing.
 
-When the build finishes, `build/Release/` contains:
+When the build finishes, `build/Release/` (or `build-linux/Release/` on Linux) contains:
 
-1. `WiiRecomp_Studio.exe`: GUI to select the `.dol` and start the build.
-2. `wiirecomp.exe`: static recompiler CLI (`.dol` → C++).
-3. `Game_Native.exe`: the game executable **recompiled to C++** (static recompilation only).
+1. `WiiRecomp_Studio.exe` / `WiiRecomp_Studio`: GUI to select the `.dol` and start the build.
+2. `wiirecomp.exe` / `wiirecomp`: static recompiler CLI (`.dol` → C++).
+3. `Game_Native.exe` / `Game_Native`: the game executable **recompiled to C++** (static recompilation only).
 
 `recompiled_game.cpp` is generated locally by Studio or `wiirecomp.exe` and is not tracked in
 git. `Game_Native.exe` only exists if it is present and was generated for the `.dol` in use: a
@@ -242,36 +267,41 @@ file generated from another game contains functions and hooks that do not exist 
 
 ## 🖥️ Using the GUI: WiiRecomp Studio
 
-**WiiRecomp Studio** simplifies the process from a `.dol` file to a recompiled Windows executable:
+**WiiRecomp Studio** simplifies the process from a `.dol` file to a recompiled native executable:
 
-1. Download and run `WiiRecomp_Studio_Setup.exe` from the GitHub release, then launch Studio
-   from the Start menu. For a source build, launch `build/Release/WiiRecomp_Studio.exe`.
-   On Linux x86_64, tagged releases also include `WiiRecomp_Studio-x86_64.AppImage`, a Wine
-   wrapper around the same Windows executable; compiling a game still requires a Windows CMake
-   and C++ toolchain inside the Wine prefix.
-2. Drag a `.dol` (or `.wbfs`/`.iso`) into the window or click **"1. Sfoglia..."** (Browse).
-3. Click **"2. Ricompila in EXE (AOT)"** (Recompile to EXE):
+1. On Windows, download and run `WiiRecomp_Studio_Setup.exe` from the GitHub release, then launch
+   Studio from the Start menu. For a source build, launch `build/Release/WiiRecomp_Studio.exe`.
+   On Linux x86_64, tagged releases also include `WiiRecomp_Studio-x86_64.AppImage`, a native Qt 6
+   build of Studio (no Wine). Make it executable and run it, or launch a source build at
+   `build-linux/Release/WiiRecomp_Studio`. Compiling a game on Linux requires a local CMake,
+   C++ compiler, pkg-config, SDL2 and OpenSSL development packages (`libsdl2-dev`, `libssl-dev`
+   on Debian/Ubuntu).
+2. Drag a `.dol` (or `.wbfs`/`.iso`) into the window or click **"Sfoglia..."** (Browse).
+3. Click **"Ricompila in EXE"** (Recompile):
    - the system performs the static PowerPC → C++ translation;
-   - it invokes CMake and the C++ compiler to produce `Game_Native.exe`;
+   - it invokes CMake and the C++ compiler to produce `Game_Native.exe` on Windows or
+     `Game_Native` on Linux;
    - every step and all compiler output appear in real time in the lower console.
      Use **Info**, **Warning**, and **Errori** to show or hide each level. Messages are
      white, yellow, and red respectively. The console scrolls vertically.
      **Copia log** copies the visible messages, and **Pulisci log** clears the console.
      The complete build log remains on disk.
-4. When done, click **"3. Avvia Gioco (.exe)"** (Launch game).
+4. When done, click **"Avvia gioco"** (Launch game).
 
 There is no compiler-free mode: CMake and an installed C++ toolchain are always required.
-`WiiRecomp_Studio.exe` is fully self-contained, though: the static recompiler is linked into it
+Studio is fully self-contained, though: the static recompiler is linked into it
 and the native runtime sources are embedded as resources. Launched inside a repository checkout
 it builds there; launched on its own it extracts the runtime into
-`%LOCALAPPDATA%\WiiRecomp\versions\<version>-<commit>`, configures the build on first use, and
-works there — no separate source tree or `wiirecomp.exe` needed.
+`%LOCALAPPDATA%\WiiRecomp\versions\<version>-<commit>` on Windows or
+`$XDG_DATA_HOME/WiiRecomp/versions/<version>-<commit>` (default `~/.local/share/...`) on Linux,
+configures the build on first use, and works there — no separate source tree or `wiirecomp` needed.
 
-Use **Controlla aggiornamenti** in the Studio window to check GitHub. When an update is
+Use **Controlla aggiornamenti** in the Studio window to check GitHub. On Windows, when an update is
 available, choose **Aggiorna ora** to download and install it, or **Apri pagina della release**
 to view it on GitHub. Studio restarts after installation. Versions before 0.4.9 require
 installing the first setup manually. The installer is per-user and can be removed from
-Windows Settings. Each Studio build uses its own workspace. Previous workspaces and their
+Windows Settings. On Linux the same button opens the release page when a newer version exists;
+download the new AppImage manually. Each Studio build uses its own workspace. Previous workspaces and their
 files remain available, including older `WiiRecomp_Workspace` folders next to older copies.
 
 Compilation uses every core: the generated C++ is split into one translation unit per physical
@@ -310,6 +340,12 @@ cmake --build build --config Release --target Game_Native
 ```powershell
 .\build\Release\Game_Native.exe
 ```
+
+On Linux, use `build-linux/Release/wiirecomp` in place of `wiirecomp.exe`, configure the build
+with `cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release`, build the target with
+`cmake --build build-linux --parallel --target Game_Native`, and run
+`build-linux/Release/Game_Native`. The runtime reads `game_path.txt` next to the executable or
+`boot.dol` in `build-linux/Release/`.
 
 ---
 
@@ -390,10 +426,10 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   `60750000/viRefreshHz`), so a guest vsync poll waits for the next retrace instead of advancing on
   every read; the presenter snapshots the XFB before the YUYV→RGBA conversion and uploads/presents
   one frame per new guest frame (`Present(1)`), so the buffer stays quiescent while it is copied.
-  The D3D12 presenter applies letterboxing to the configured aspect ratio, and
-  `WII_PRESENT_DUMP=<file.bmp>`
-  saves the presented frame (post YUYV→RGBA, at XFB resolution, before the D3D12 rescale) as an
-  input for frame comparisons with Dolphin (04.031 `done`). For repeatable captures:
+  The D3D12 (Windows) and SDL2 (Linux) presenters apply letterboxing to the configured aspect
+  ratio, and `WII_PRESENT_DUMP=<file.bmp>` saves the presented frame (post YUYV→RGBA, at XFB
+  resolution, before the presenter rescale) as an input for frame comparisons with Dolphin
+  (04.031 `done`). For repeatable captures:
   `WII_DUMP_FRAME=<N>` writes that single presented frame (to the `WII_PRESENT_DUMP` path),
   `WII_XFB_DUMP=<path>` writes the raw YUYV XFB next to a `.txt` with its dimensions, and
   `WII_QUIT_AFTER=<N>` exits after N presented frames; `python tools/frame_diff.py a.bmp b.png
@@ -427,7 +463,7 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   are not quantised (02.016, gap G6 in the parity plan).
 * **Networking and SD with limits:** SO sockets, KD boot and NCD configuration
   (`/dev/net/ncd/manage`, persisted in `nand/shared2/sys/net/02/config.dat`) are routed to host
-  Winsock and `/dev/sdio` uses a local `sd.img` image; for mail and WiiConnect24 downloads, the
+  sockets (Winsock on Windows, POSIX on Linux) and `/dev/sdio` uses a local `sd.img` image; for mail and WiiConnect24 downloads, the
   account state machine and WC24 error paths are implemented (the servers have been offline since
   2013). The USB stack exposes a virtual HID keyboard on `/dev/usb/oh0` and `/dev/usb/hid`
   (host keyboard reports), while `/dev/usb/ven` correctly enumerates zero devices: real host USB
@@ -489,13 +525,14 @@ written yet.
 
 The claims in this README can be checked with three commands and one log.
 
-1. **Execution composition** — run `Game_Native.exe` and read the `[PROF]` line every 2 seconds:
+1. **Execution composition** — on Windows, run `Game_Native.exe` and read the `[PROF]` line every 2 seconds:
    it contains `steps` (instructions executed), `int=` (instructions executed by the fallback
    interpreter), `topOp`, plus `gxProc/gxRast/gxTex/gxCp`. The build is AOT-only: there is no
-   dynamic compiler, so `jit=` and `comp=` stay 0.
+   dynamic compiler, so `jit=` and `comp=` stay 0. The `[PROF]` lines are currently emitted by
+   the Windows runtime only.
 2. **Where the time goes** — in the same line, `gxRast` (software rasterizer) and `gxTex` explain
    why the emulated GPU dominates: it is the proof that rendering is not native.
-3. **Hooks and subsystems** — the `[HOOKS]`, `[VI]`, `[BT-HID]`, `[REL]`, `[D3D12]` lines show
+3. **Hooks and subsystems** — the `[HOOKS]`, `[VI]`, `[BT-HID]`, `[REL]`, `[D3D12]`/`[SDL2]` lines show
    which parts are reimplemented and which are hooked.
 
 A worked example on the bare-metal `cube.dol` target is in

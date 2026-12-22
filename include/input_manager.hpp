@@ -2,15 +2,22 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
 #include <xinput.h>
+#else
+#include "platform_compat.hpp"
+#endif
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string>
 #include "wii_mouse_input.hpp"
 
+#ifdef _WIN32
 #pragma comment(lib, "xinput.lib")
+#endif
 
 namespace WiiPort {
 
@@ -74,7 +81,11 @@ struct VirtualWiimoteState {
 };
 
 inline std::wstring FormatWiimoteWindowTitle(uint8_t leds, bool rumble) {
+#ifdef _WIN32
     std::wstring title = L"Wii Game - Native Windows Port (DirectX 12) [LED: ";
+#else
+    std::wstring title = L"Wii Game - Native Linux Port (SDL2) [LED: ";
+#endif
     for (int i = 0; i < 4; ++i) {
         title.push_back((leds & (1u << i)) ? L'\u25CF' : L'\u25CB');
     }
@@ -98,12 +109,17 @@ public:
     bool msgMouseM = false;
 
     static DWORD WriteXInputRumble(uint32_t slot, bool enabled) {
+#ifdef _WIN32
         XINPUT_VIBRATION vib{};
         if (enabled) {
             vib.wLeftMotorSpeed  = kRumbleMotorSpeed;
             vib.wRightMotorSpeed = kRumbleMotorSpeed;
         }
         return XInputSetState((DWORD)slot, &vib);
+#else
+        (void)slot; (void)enabled;
+        return 1; // nessun controller XInput su Linux: input_sdl gestisce il rumble
+#endif
     }
 
     void ApplyFeedback(uint32_t slot, bool rumble, uint8_t leds) {
@@ -156,6 +172,7 @@ public:
     }
 
     // Aggiorna lo stato combinando Controller Xbox (XInput 0..3), Tastiera e Mouse di Windows (slot 0)
+#ifdef _WIN32
     void Poll(HWND hwnd) {
         // 1. Controller 0..3 via XInput
         for (uint32_t slot = 0; slot < 4u; ++slot) {
@@ -347,6 +364,37 @@ public:
         if (st.irY < 0.0f) st.irY = 0.0f;
         if (st.irY > 1.0f) st.irY = 1.0f;
     }
+#else
+    // Fallback senza XInput/SDL per i test core; il runtime Linux usa SdlInputManager.
+    void Poll(void* hwnd = nullptr) {
+        (void)hwnd;
+        for (uint32_t slot = 0; slot < 4u; ++slot) {
+            auto& s = controllerState[slot];
+            ResetSlotInputs(s);
+            xinputConnected[slot] = false;
+            appliedRumble[slot] = false;
+        }
+        auto& st = controllerState[0];
+        auto keyDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+        if (keyDown(VK_RETURN) || keyDown(VK_SPACE) || keyDown('K')) st.btnA = true;
+        if (keyDown(VK_BACK) || keyDown(VK_RSHIFT) || keyDown('L') || keyDown('B')) { st.btnB = true; st.ccBtnB = true; }
+        if (keyDown('Q') || keyDown('U') || keyDown('1')) { st.btn1 = true; st.btnX = true; }
+        if (keyDown('E') || keyDown('I') || keyDown('2')) { st.btn2 = true; st.btnY = true; }
+        if (keyDown('P') || keyDown('M') || keyDown(VK_F1)) st.btnPlus = true;
+        if (keyDown(VK_TAB)) st.btnMinus = true;
+        if (keyDown(VK_ESCAPE) || keyDown('H')) st.btnHome = true;
+        if (keyDown(VK_UP)) st.dpadUp = true;
+        if (keyDown(VK_DOWN)) st.dpadDown = true;
+        if (keyDown(VK_LEFT)) st.dpadLeft = true;
+        if (keyDown(VK_RIGHT)) st.dpadRight = true;
+        if (keyDown('A')) st.nunchukStickX = -1.0f;
+        if (keyDown('D')) st.nunchukStickX = 1.0f;
+        if (keyDown('W')) st.nunchukStickY = 1.0f;
+        if (keyDown('S')) st.nunchukStickY = -1.0f;
+        if (keyDown(VK_LSHIFT) || keyDown('C')) { st.btnC = true; st.btnL = true; st.triggerL = 1.0f; }
+        if (keyDown(VK_CONTROL) || keyDown('Z')) { st.btnZ = true; st.btnR = true; st.triggerR = 1.0f; }
+    }
+#endif
 };
 
 } // namespace WiiPort

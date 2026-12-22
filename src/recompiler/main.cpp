@@ -454,7 +454,9 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         shared << "#ifndef NOMINMAX\n";
         shared << "#define NOMINMAX\n";
         shared << "#endif\n";
+        shared << "#ifdef _WIN32\n";
         shared << "#include <windows.h>\n";
+        shared << "#endif\n";
         shared << "#include <iostream>\n";
         shared << "#include <string>\n";
         shared << "#include <cstdlib>\n";
@@ -492,7 +494,9 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         out << "#ifndef NOMINMAX\n";
         out << "#define NOMINMAX\n";
         out << "#endif\n";
+        out << "#ifdef _WIN32\n";
         out << "#include <windows.h>\n";
+        out << "#endif\n";
         out << "#include <iostream>\n";
         out << "#include <string>\n";
         out << "#include <cstdlib>\n";

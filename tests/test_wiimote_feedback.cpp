@@ -165,11 +165,19 @@ int main() {
         CHECK(input.controllerState[0].playerLeds == 0x00u);
 
         CHECK(FormatWiimoteWindowTitle(0x00u, false) ==
+#ifdef _WIN32
               L"Wii Game - Native Windows Port (DirectX 12) [LED: \u25CB\u25CB\u25CB\u25CB]");
         CHECK(FormatWiimoteWindowTitle(0x01u, false) ==
               L"Wii Game - Native Windows Port (DirectX 12) [LED: \u25CF\u25CB\u25CB\u25CB]");
         CHECK(FormatWiimoteWindowTitle(0x09u, true) ==
               L"Wii Game - Native Windows Port (DirectX 12) [LED: \u25CF\u25CB\u25CB\u25CF] [RUMBLE]");
+#else
+              L"Wii Game - Native Linux Port (SDL2) [LED: \u25CB\u25CB\u25CB\u25CB]");
+        CHECK(FormatWiimoteWindowTitle(0x01u, false) ==
+              L"Wii Game - Native Linux Port (SDL2) [LED: \u25CF\u25CB\u25CB\u25CB]");
+        CHECK(FormatWiimoteWindowTitle(0x09u, true) ==
+              L"Wii Game - Native Linux Port (SDL2) [LED: \u25CF\u25CB\u25CB\u25CF] [RUMBLE]");
+#endif
     }
 
     // 8. Classic Controller extension: ID (00 00 A4 20 01 01), calibration checksum, 6-byte packed report, config.
