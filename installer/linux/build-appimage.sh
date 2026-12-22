@@ -31,7 +31,7 @@ runtime_sha256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 runtime_url="https://github.com/AppImage/type2-runtime/releases/download/${runtime_version}/${runtime_archive}"
 
 tool_version="1.9.1"
-tool_archive="appimagetool-${tool_version}-x86_64.AppImage"
+tool_archive="appimagetool-x86_64.AppImage"
 tool_sha256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 tool_url="https://github.com/AppImage/appimagetool/releases/download/${tool_version}/${tool_archive}"
 
