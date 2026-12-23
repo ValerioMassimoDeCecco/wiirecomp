@@ -331,15 +331,18 @@ if(WII_BUILD_TESTS)
 
         add_test(NAME rel_loader COMMAND test_rel_loader "${WII_TEST_REL}")
 
-        # Codegen end-to-end: DOL sintetico con due funzioni (--split 1 vs --split 2 + header condiviso).
+        # Codegen end-to-end: DOL sintetico con due funzioni (--split 1 vs --split 2 + header condiviso)
+        # e DOL grande per lo split automatico oltre la soglia di dimensione TU.
         set(WII_TEST_DOL "${CMAKE_CURRENT_BINARY_DIR}/test_codegen.dol")
+        set(WII_TEST_LARGE_DOL "${CMAKE_CURRENT_BINARY_DIR}/test_codegen_large.dol")
         add_custom_command(
-            OUTPUT "${WII_TEST_DOL}"
+            OUTPUT "${WII_TEST_DOL}" "${WII_TEST_LARGE_DOL}"
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_test_dol.py" --multi "${WII_TEST_DOL}"
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_test_dol.py" --pad 30000 "${WII_TEST_LARGE_DOL}"
             DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_test_dol.py"
-            COMMENT "Generating synthetic DOL for test_codegen_split"
+            COMMENT "Generating synthetic DOLs for test_codegen_split"
         )
-        add_custom_target(generate_test_dol DEPENDS "${WII_TEST_DOL}")
+        add_custom_target(generate_test_dol DEPENDS "${WII_TEST_DOL}" "${WII_TEST_LARGE_DOL}")
         add_executable(test_codegen_split tests/test_codegen_split.cpp src/recompiler/main.cpp)
         target_include_directories(test_codegen_split PRIVATE include)
         if(WIN32)
@@ -351,7 +354,7 @@ if(WII_BUILD_TESTS)
             target_compile_options(test_codegen_split PRIVATE /MP /bigobj)
         endif()
         add_dependencies(test_codegen_split generate_test_dol)
-        add_test(NAME codegen_split COMMAND test_codegen_split "${WII_TEST_DOL}" "${CMAKE_CURRENT_BINARY_DIR}/codegen_split_out")
+        add_test(NAME codegen_split COMMAND test_codegen_split "${WII_TEST_DOL}" "${CMAKE_CURRENT_BINARY_DIR}/codegen_split_out" "${WII_TEST_LARGE_DOL}")
     else()
         message(WARNING "Python 3 not found: test_rel_loader built but not registered with CTest")
     endif()

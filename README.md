@@ -358,11 +358,14 @@ Windows Settings. On Linux the same button opens the release page when a newer v
 download the new AppImage and, if installed, re-run `installer/linux/install.sh` with it. Each Studio build uses its own workspace. Previous workspaces and their
 files remain available, including older `WiiRecomp_Workspace` folders next to older copies.
 
-Compilation uses every core: the generated C++ is split into one translation unit per physical
-core (balanced by function size), the runtime headers are precompiled (PCH), and the build runs
-with `cmake --build --parallel`. This is a pure build-time optimization — the resulting
-executable is unchanged. The CLI accepts the same knob as `--split N` (default `1` = single
-file) for scripting.
+Compilation uses every core: the generated C++ is split into at least one translation unit per
+physical core, and into more when needed to keep each unit under ~1.5 MiB of generated C++
+(balanced by function size; large DOLs would otherwise make each compiler instance hold a huge
+front-end tree and exhaust RAM when built in parallel). The runtime headers are precompiled
+(PCH), and the build runs with `cmake --build --parallel`. This is a pure build-time
+optimization — the resulting executable is unchanged. The CLI accepts `--split N` as the minimum
+TU count, or `--split auto` (the default) to choose by size (small inputs stay single-file) for
+scripting.
 
 ---
 

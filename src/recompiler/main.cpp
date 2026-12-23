@@ -23,6 +23,11 @@ static std::string H(uint32_t v) {
     return b;
 }
 
+// Limite per TU generato: il compilatore tiene in memoria l'albero dell'intero
+// TU (front-end/GIMPLE), quindi compilare pochi TU enormi in parallelo esaurisce
+// la RAM anche senza LTO. Sopra questa soglia il generatore aggiunge TU.
+static constexpr size_t kTargetTuBytes = 1536 * 1024;
+
 // Cerca nelle prime 'maxWords' istruzioni della funzione un "lwz rD, d(r13)" (lettura da SDA).
 // Se rt >= 0 richiede che il registro destinazione sia proprio rt. Ritorna true e lo spiazzamento in outOff.
 static bool FindR13Load(const WiiPort::DolExecutable& dol, uint32_t funcAddr, uint32_t maxWords, int rt, int32_t& outOff) {
@@ -47,25 +52,25 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     std::cout << "[BUILD] wiirecomp commit: " << WiiPort::BuildCommit() << "\n";
 
     if (argc < 2) {
-        std::cout << "Uso: wiirecomp <file.dol|file.wbfs|file.iso> [output.cpp] [--symbols <map_file>] [--split N]\n";
+        std::cout << "Uso: wiirecomp <file.dol|file.wbfs|file.iso> [output.cpp] [--symbols <map_file>] [--split N|auto]\n";
         return 1;
     }
 
     std::string dolPath = argv[1];
     std::string outputPath = "recompiled_game.cpp";
     std::string symbolMapPath = "";
-    int splitCount = 1; // TU in cui suddividere i corpi generati (1 = file unico, legacy)
+    int splitCount = 0; // 0 = auto; altrimenti numero minimo di TU generati
 
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--symbols" && i + 1 < argc) {
             symbolMapPath = argv[++i];
         } else if (arg == "--split" && i + 1 < argc) {
-            splitCount = std::atoi(argv[++i]);
-            if (splitCount < 1) splitCount = 1;
+            const std::string value = argv[++i];
+            splitCount = value == "auto" ? 0 : std::max(1, std::atoi(value.c_str()));
         } else if (arg.rfind("--split=", 0) == 0) {
-            splitCount = std::atoi(arg.substr(8).c_str());
-            if (splitCount < 1) splitCount = 1;
+            const std::string value = arg.substr(8);
+            splitCount = value == "auto" ? 0 : std::max(1, std::atoi(value.c_str()));
         } else if (arg[0] != '-') {
             outputPath = arg;
         }
@@ -73,7 +78,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 
     std::cout << "[ARGS] input=" << dolPath << " output=" << outputPath
               << " symbols=" << (symbolMapPath.empty() ? "<nessuno>" : symbolMapPath)
-              << " split=" << splitCount << "\n";
+              << " split=" << (splitCount == 0 ? std::string("auto") : std::to_string(splitCount)) << "\n";
 
     std::cout << "[PHASE 1/5] Caricamento eseguibile DOL...\n";
     WiiPort::DolExecutable dol;
@@ -330,7 +335,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     std::cout << "[LIFTER] Generazione codice C++ nativo su " << outputPath << "...\n";
 
     // Genera i corpi di tutte le funzioni in memoria: servono per ripartirli in
-    // piu' TU compilabili in parallelo su tutti i core (--split N; default 1 = legacy).
+    // piu' TU compilabili in parallelo su tutti i core (--split N|auto).
     std::vector<std::string> bodies;
     const size_t totalBodies = lifter.discoveredFunctions.size();
     bodies.reserve(totalBodies);
@@ -345,6 +350,15 @@ int RunWiiRecompiler(int argc, char* argv[]) {
             std::cout << "[LIFTER] " << liftedCount << "/" << totalBodies << " funzioni generate ("
                       << (liftedBytes / 1024) << " KB di C++)...\n";
         }
+    }
+    const size_t sizeBasedSplit = std::max<size_t>(
+        1, (liftedBytes + kTargetTuBytes - 1) / kTargetTuBytes);
+    if (splitCount <= 0) {
+        splitCount = (int)sizeBasedSplit;
+    } else if (sizeBasedSplit > (size_t)splitCount) {
+        std::cout << "[SPLIT] Limite dimensione TU: split " << splitCount << " -> "
+                  << sizeBasedSplit << " (" << (liftedBytes / 1024) << " KB di C++ generato)\n";
+        splitCount = (int)sizeBasedSplit;
     }
     if (splitCount > 1 && bodies.size() < (size_t)splitCount) splitCount = (int)bodies.size();
     if (splitCount < 1) splitCount = 1;

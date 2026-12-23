@@ -10,6 +10,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -51,27 +52,31 @@ static size_t Count(const std::string& text, const std::string& needle) {
 
 static int Run(const std::string& dolPath, const std::string& outPath, const std::string& split,
                std::string& captured) {
-    std::string a0 = "wiirecomp";
-    std::string a1 = dolPath;
-    std::string a2 = outPath;
-    std::string a3 = "--split";
-    std::string a4 = split;
-    char* argv[] = {a0.data(), a1.data(), a2.data(), a3.data(), a4.data(), nullptr};
+    std::vector<std::string> args = {"wiirecomp", dolPath, outPath};
+    if (!split.empty()) {
+        args.push_back("--split");
+        args.push_back(split);
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
     std::ostringstream out;
     std::streambuf* old = std::cout.rdbuf(out.rdbuf());
-    int rc = RunWiiRecompiler(5, argv);
+    int rc = RunWiiRecompiler((int)args.size(), argv.data());
     std::cout.rdbuf(old);
     captured = out.str();
     return rc;
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "usage: test_codegen_split <test.dol> <out_dir>\n");
+    if (argc < 4) {
+        std::fprintf(stderr, "usage: test_codegen_split <test.dol> <out_dir> <large.dol>\n");
         return 2;
     }
     const std::string dolPath = argv[1];
     const fs::path outRoot = argv[2];
+    const std::string largeDolPath = argv[3];
 
     // --- --split 1: file unico legacy + pulizia file stale ---
     {
@@ -176,6 +181,39 @@ int main(int argc, char** argv) {
         const std::string main = ReadText(mainPath);
         Check(Contains(main, "#include <windows.h>"), "switch to split 1 restores inline preamble");
         Check(Count(main, "(PPCContext* ctx);") == 2, "switch to split 1 restores inline prototypes");
+    }
+
+    // --- Input piccolo: default (auto) resta file unico ---
+    {
+        const fs::path dir = outRoot / "auto_small";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+        const fs::path mainPath = dir / "recompiled_game.cpp";
+        std::string log;
+        int rc = Run(dolPath, mainPath.string(), "", log);
+        Check(rc == 0, "default auto small exit code");
+        Check(!fs::exists(dir / "recompiled_game_shared.hpp"), "default auto small stays single file");
+        Check(fs::exists(mainPath), "default auto small writes main file");
+    }
+
+    // --- DOL grande: auto (default) e --split 1 alzano comunque il numero di TU ---
+    for (const auto& [name, split] : std::vector<std::pair<const char*, std::string>>{
+             {"auto_large", ""}, {"floor_large", "1"}}) {
+        const fs::path dir = outRoot / name;
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+        const fs::path mainPath = dir / "recompiled_game.cpp";
+        std::string log;
+        int rc = Run(largeDolPath, mainPath.string(), split, log);
+        Check(rc == 0, "large DOL split exit code");
+        Check(fs::exists(dir / "recompiled_game_shared.hpp"), "large DOL creates shared header");
+        Check(fs::exists(dir / "recompiled_game_1.cpp"), "large DOL creates at least one part");
+        Check(Contains(log, "[SPLIT] Suddivisione in "), "large DOL logs effective split");
+        if (split == "1")
+            Check(Contains(log, "[SPLIT] Limite dimensione TU: split 1 ->"),
+                  "large DOL raises even explicit split 1");
     }
 
     if (failures != 0) {
