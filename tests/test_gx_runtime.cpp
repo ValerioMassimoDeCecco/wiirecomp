@@ -622,6 +622,347 @@ int main() {
     CHECK(gx->GetInternalScale() == 1 && gx->efbW == GXCommandProcessor::EFB_MAX_W);
     CHECK(gx->efbColor[0] == 0xFF000000u);
 
+    // 13. F2: mipmap selection + LOD bias (G3)
+    {
+        // 13a. TX_SETMODE0/1 BP decode for all 8 maps (4..7 live at 0xA0..0xA7)
+        gx->ResetState();
+        for (uint8_t m = 0; m < 8; ++m) {
+            const uint8_t reg0 = (m < 4) ? (uint8_t)(0x80 + m) : (uint8_t)(0xA0 + (m - 4));
+            const uint8_t reg1 = (m < 4) ? (uint8_t)(0x84 + m) : (uint8_t)(0xA4 + (m - 4));
+            const int8_t bias = (m == 0) ? (int8_t)-3 : (int8_t)(m * 7 - 20);
+            const uint32_t val0 = 2u | (1u << 2) | (1u << 4) | (2u << 5) | (1u << 7) |
+                                  (1u << 8) | ((uint32_t)(uint8_t)bias << 9) | (2u << 19) | (1u << 21);
+            gx->HandleBPRegister(reg0, val0);
+            const auto& tx = gx->textures[m];
+            CHECK(tx.wrapS == 2 && tx.wrapT == 1);
+            CHECK(tx.magFilter == 1 && tx.mipmapFilter == 2 && tx.minFilter == 1);
+            CHECK(tx.diagLod && tx.lodBias == bias && tx.maxAniso == 2 && tx.lodClamp);
+            const uint32_t minL = (uint32_t)m + 1, maxL = 0x10u + m * 3;
+            gx->HandleBPRegister(reg1, minL | (maxL << 8));
+            CHECK(tx.minLod == minL && tx.maxLod == maxL);
+        }
+        CHECK(gx->textures[0].lodBias == -3 && gx->textures[4].lodBias == (int8_t)8);
+
+        // 13b. Mip chain decode for 4x4 RGBA8 (levels 4x4, 2x2, 1x1; 64B each)
+        auto FillUniform = [](uint8_t tex[16][4], uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            for (int i = 0; i < 16; ++i) {
+                tex[i][0] = r; tex[i][1] = g; tex[i][2] = b; tex[i][3] = a;
+            }
+        };
+        uint8_t lvl0[16][4], lvl1[16][4], lvl2[16][4];
+        FillUniform(lvl0, 200, 10, 20, 255);
+        FillUniform(lvl1, 100, 30, 40, 255);
+        FillUniform(lvl2, 50, 60, 70, 80);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4000, lvl0);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4040, lvl1);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4080, lvl2);
+        gx->texCache.clear();
+        gx->SetTextureFilterEnabled(true);
+        gx->HandleBPRegister(0x80, 0u | (1u << 4) | (2u << 5) | (1u << 7));
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        gx->HandleBPRegister(0x88, 3u | (3u << 10) | (6u << 20));
+        gx->HandleBPRegister(0x94, 0x80004000u >> 5);
+        CHECK(gx->textures[0].addr == 0x4000u);
+        const auto& c0 = gx->GetDecodedTexture(0);
+        CHECK(c0.addr == 0x4000u && c0.width == 4 && c0.height == 4 && c0.byteLen == 64);
+        CHECK(c0.mips.size() == 2);
+        CHECK(c0.mips[0].width == 2 && c0.mips[0].height == 2 && c0.mips[0].offset == 64 && c0.mips[0].byteLen == 64);
+        CHECK(c0.mips[1].width == 1 && c0.mips[1].height == 1 && c0.mips[1].offset == 128 && c0.mips[1].byteLen == 64);
+        CHECK(c0.rgba[0] == PackRGBA8(lvl0[0]));
+        CHECK(c0.mips[0].rgba[0] == PackRGBA8(lvl1[0]));
+        CHECK(c0.mips[1].rgba[0] == PackRGBA8(lvl2[0]));
+        const auto& c0b = gx->GetDecodedTexture(0);
+        CHECK(&c0b == &c0);
+        // Config changes produce distinct decode entries.
+        gx->HandleBPRegister(0x84, 0x10u << 8);
+        const auto& cOne = gx->GetDecodedTexture(0);
+        CHECK(&cOne != &c0 && cOne.maxLod == 0x10 && cOne.mips.size() == 1);
+        gx->HandleBPRegister(0x80, 0u);
+        const auto& cNone = gx->GetDecodedTexture(0);
+        CHECK(cNone.mipmapFilter == 0 && cNone.mips.empty());
+        // Per-mip signature invalidation.
+        gx->HandleBPRegister(0x80, 0u | (1u << 4) | (2u << 5) | (1u << 7));
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        const auto& cBase = gx->GetDecodedTexture(0);
+        CHECK(cBase.mips.size() == 2);
+        uint8_t lvl1b[16][4]; FillUniform(lvl1b, 11, 22, 33, 44);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4040, lvl1b);
+        const auto& cM1 = gx->GetDecodedTexture(0);
+        CHECK(&cM1 != &cBase && cM1.mips.size() == 2 && cM1.mips[0].rgba[0] == PackRGBA8(lvl1b[0]));
+        uint8_t lvl2b[16][4]; FillUniform(lvl2b, 55, 66, 77, 88);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4080, lvl2b);
+        const auto& cM2 = gx->GetDecodedTexture(0);
+        CHECK(&cM2 != &cM1 && cM2.mips[1].rgba[0] == PackRGBA8(lvl2b[0]));
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4040, lvl1);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4080, lvl2);
+        // Guest truncation: non-power-of-two 0xFFD0 window makes the next mip's
+        // 64-byte span exceed the end of memory (no wrapped fallback inside the 0x80 window).
+        {
+            std::vector<uint8_t> tiny(0xFFD0, 0);
+            gx->BindMemory(tiny.data(), tiny.size(), gm2.data(), gm2.size(), nullptr);
+            gx->texCache.clear();
+            gx->textures[0].addr = 0x8000FF40u;
+            const auto& ct1 = gx->GetDecodedTexture(0);
+            CHECK(ct1.mips.size() == 1 && ct1.mips[0].offset == 64);
+            gx->textures[0].addr = 0x8000FF80u;
+            const auto& ct0 = gx->GetDecodedTexture(0);
+            CHECK(ct0.mips.empty());
+            gx->BindMemory(gm1.data(), gm1.size(), gm2.data(), gm2.size(), nullptr);
+            gx->texCache.clear();
+        }
+
+        // 13c. GX_CopyTex overlap invalidation includes every decoded mip span.
+        gx->HandleBPRegister(0x80, 0u | (1u << 4) | (2u << 5) | (1u << 7));
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        gx->HandleBPRegister(0x88, 3u | (3u << 10) | (6u << 20));
+        gx->HandleBPRegister(0x94, 0x80004000u >> 5);
+        const auto& cCopy = gx->GetDecodedTexture(0);
+        CHECK(cCopy.addr == 0x4000u && cCopy.mips.size() == 2);
+        auto CacheHas4000 = [&]() {
+            for (const auto& kv : gx->texCache) if (kv.second->addr == 0x4000u) return true;
+            return false;
+        };
+        gx->efbCopySrcX = 0; gx->efbCopySrcY = 0; gx->efbCopySrcW = 4; gx->efbCopySrcH = 4;
+        gx->efbPixelFormat = 1;
+        gx->xfbCopyDstAddr = 0x4C00u; gx->xfbCopyStrideBytes = 64;
+        gx->ExecuteEFBCopy(12u << 3);
+        CHECK(CacheHas4000());
+        gx->HandleBPRegister(0x4B, 0x4080u >> 5);
+        CHECK(gx->xfbCopyDstAddr == 0x4080u);
+        gx->ExecuteEFBCopy(12u << 3);
+        CHECK(!CacheHas4000());
+        // The overlapping copy wrote EFB bytes over mip level 2 in guest memory.
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4080, lvl2);
+        gx->texCache.clear();
+
+        // 13d. BuildQueuedState captures full sampler config and anyMip flags.
+        const uint32_t mode0Common = 0u | (1u << 4) | (1u << 5) | (1u << 7);
+        gx->HandleBPRegister(0x80, mode0Common);
+        gx->HandleBPRegister(0x81, mode0Common);
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        gx->HandleBPRegister(0x85, 0x20u << 8);
+        gx->HandleBPRegister(0x88, 3u | (3u << 10) | (6u << 20));
+        gx->HandleBPRegister(0x89, 3u | (3u << 10) | (6u << 20));
+        gx->HandleBPRegister(0x94, 0x80004000u >> 5);
+        gx->HandleBPRegister(0x95, 0x80004000u >> 5);
+        gx->HandleBPRegister(0x00, 2u | (1u << 4) | (1u << 10));
+        gx->HandleBPRegister(0x28, (0u | (1u << 6) | (7u << 7)) |
+                                   ((1u | (1u << 6) | (7u << 7)) << 12));
+        gx->HandleBPRegister(0xC0, (15u << 12) | (15u << 8) | (15u << 4) | 8u | (1u << 19));
+        gx->HandleBPRegister(0xC1, (7u << 13) | (7u << 10) | (7u << 7) | (4u << 4) | (1u << 19));
+        gx->HandleBPRegister(0xC2, (15u << 12) | (15u << 8) | (15u << 4) | 8u | (1u << 19));
+        gx->HandleBPRegister(0xC3, (7u << 13) | (7u << 10) | (7u << 7) | (4u << 4) | (1u << 19));
+        gx->BuildQueuedState(st);
+        CHECK(st.singleTexPtr != nullptr && st.singleTexMipmapFilter == 1);
+        CHECK(st.singleTexMinLod == 0 && st.singleTexMaxLod == 0x20);
+        CHECK(st.anyMip && st.textureFilterEnabled);
+        // Different lod_bias on map 1 (same decoded texture pointer) disables the fast state.
+        gx->HandleBPRegister(0x81, mode0Common | (2u << 9));
+        gx->BuildQueuedState(st);
+        CHECK(st.singleTexPtr == nullptr && st.anyMip);
+        gx->HandleBPRegister(0x81, mode0Common);
+        gx->BuildQueuedState(st);
+        CHECK(st.singleTexPtr != nullptr && st.anyMip);
+        gx->SetTextureFilterEnabled(false);
+        gx->BuildQueuedState(st);
+        CHECK(!st.anyMip && !st.textureFilterEnabled);
+        gx->SetTextureFilterEnabled(true);
+        // mipmapFilter None clears anyMip while keeping singleTexPtr.
+        gx->HandleBPRegister(0x80, 0u | (1u << 4) | (1u << 7));
+        gx->HandleBPRegister(0x81, 0u | (1u << 4) | (1u << 7));
+        gx->BuildQueuedState(st);
+        CHECK(!st.anyMip && st.singleTexPtr != nullptr);
+
+        // 13e. EvaluateTEV: 6-arg fallback, derivative selection, bias, clamps, disabled/none.
+        gx->ResetState();
+        gx->SetTextureFilterEnabled(true);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4000, lvl0);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4040, lvl1);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4080, lvl2);
+        gx->texCache.clear();
+        gx->HandleBPRegister(0x40, 7u << 1);
+        gx->HandleBPRegister(0x41, (1u << 3) | (1u << 4));
+        gx->HandleBPRegister(0xF3, (7u << 16) | (7u << 19));
+        gx->HandleBPRegister(0x00, 1u | (1u << 4));
+        gx->HandleBPRegister(0x28, (1u << 6) | (7u << 7));
+        gx->HandleBPRegister(0xC0, (15u << 12) | (15u << 8) | (15u << 4) | 8u | (1u << 19));
+        gx->HandleBPRegister(0xC1, (7u << 13) | (7u << 10) | (7u << 7) | (4u << 4) | (1u << 19));
+        gx->HandleBPRegister(0x80, 0u | (1u << 5)); // point mip filter, nearest mag/min
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        gx->HandleBPRegister(0x88, 3u | (3u << 10) | (6u << 20));
+        gx->HandleBPRegister(0x94, 0x80004000u >> 5);
+        gx->BuildQueuedState(st);
+        CHECK(st.anyMip && st.stageTex[0] != nullptr && st.stageTex[0]->mips.size() == 2);
+        const float uT[8] = {0.5f, 0.5f}, vT[8] = {0.5f, 0.5f};
+        float duDx[8] = {}, dvDx[8] = {}, duDy[8] = {}, dvDy[8] = {};
+        uint8_t out[4]{};
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, out);
+        CHECK(std::memcmp(out, lvl0[0], 4) == 0);
+        gx->HandleBPRegister(0x84, 0x10u | (0x20u << 8));
+        gx->BuildQueuedState(st);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, out);
+        CHECK(std::memcmp(out, lvl1[0], 4) == 0);
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        gx->BuildQueuedState(st);
+        duDx[0] = 0.75f; // width 4 * 0.75 = 3.0 -> LOD 24 (1.5)
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, duDx, dvDx, duDy, dvDy, out);
+        CHECK(std::memcmp(out, lvl2[0], 4) == 0); // point mip rounds 1.5 -> level 2
+        gx->HandleBPRegister(0x80, 0u | (2u << 5));
+        gx->BuildQueuedState(st);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, duDx, dvDx, duDy, dvDy, out);
+        const uint8_t blendExpected[4] = {75, 45, 55, 167};
+        CHECK(std::memcmp(out, blendExpected, 4) == 0);
+        // Bias is signed s2.5, shifted right once into LOD s28.4.
+        gx->HandleBPRegister(0x80, 0u | (1u << 5) | (0xF0u << 9)); // bias -16 -> -8 LOD units
+        gx->BuildQueuedState(st);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, duDx, dvDx, duDy, dvDy, out);
+        CHECK(std::memcmp(out, lvl1[0], 4) == 0); // 24 - 8 = 16 -> mip 1
+        duDx[0] = 0.5f; // raw LOD 16
+        gx->HandleBPRegister(0x80, 0u | (1u << 5) | (0x10u << 9)); // bias +16 -> +8 LOD units
+        gx->BuildQueuedState(st);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, duDx, dvDx, duDy, dvDy, out);
+        CHECK(std::memcmp(out, lvl2[0], 4) == 0); // 16 + 8 = 24 -> mip 2
+        // max_lod clamp keeps both mips decoded (0x11 -> 2 mips) and clamps raw 24 -> 17 -> mip 1.
+        duDx[0] = 0.75f;
+        gx->HandleBPRegister(0x80, 0u | (1u << 5));
+        gx->HandleBPRegister(0x84, 0x11u << 8);
+        gx->BuildQueuedState(st);
+        CHECK(st.stageTex[0] != nullptr && st.stageTex[0]->mips.size() == 2);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, duDx, dvDx, duDy, dvDy, out);
+        CHECK(std::memcmp(out, lvl1[0], 4) == 0);
+        // min_lod clamp on zero gradient (raw -2032 -> 32 -> mip 2).
+        gx->HandleBPRegister(0x84, 0x20u | (0x20u << 8));
+        gx->BuildQueuedState(st);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, out);
+        CHECK(std::memcmp(out, lvl2[0], 4) == 0);
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        // WII_TEX_FILTER=nearest / filtering disabled keeps legacy point level 0.
+        gx->SetTextureFilterEnabled(false);
+        gx->BuildQueuedState(st);
+        CHECK(!st.anyMip && !st.textureFilterEnabled);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, duDx, dvDx, duDy, dvDy, out);
+        CHECK(std::memcmp(out, lvl0[0], 4) == 0);
+        gx->SetTextureFilterEnabled(true);
+        // mipmapFilter None keeps anyMip false and legacy point-sampled level 0 even with
+        // linear mag/min bits and nonzero derivatives.
+        gx->HandleBPRegister(0x80, 0u | (1u << 4) | (1u << 7));
+        gx->BuildQueuedState(st);
+        CHECK(!st.anyMip);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uT, vT, duDx, dvDx, duDy, dvDy, out);
+        CHECK(std::memcmp(out, lvl0[0], 4) == 0);
+
+        // 13f. Indirect path: indirect map mip selection and main stage mip selection.
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4000, colorTex);
+        auto FillInd = [](uint8_t tex[16][4], uint8_t a, uint8_t b) {
+            for (int i = 0; i < 16; ++i) {
+                tex[i][0] = 0; tex[i][1] = 128; tex[i][2] = b; tex[i][3] = a;
+            }
+        };
+        uint8_t indL0[16][4], indL1[16][4], indL2[16][4];
+        FillInd(indL0, 130, 126); // (+1, -1) S17.7 texels with scaleExp 0
+        FillInd(indL1, 130, 130); // (+1, +1)
+        FillInd(indL2, 126, 130); // (-1, +1)
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4400, indL0);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4440, indL1);
+        EncodeRGBA8Tile4x4(gm1.data() + 0x4480, indL2);
+        gx->texCache.clear();
+        // map0: repeat, mipmaps off, main pattern plus decoded mip colors at 0x4040/0x4080.
+        gx->HandleBPRegister(0x80, 1u | (1u << 2));
+        gx->HandleBPRegister(0x84, 0u);
+        gx->HandleBPRegister(0x88, 3u | (3u << 10) | (6u << 20));
+        gx->HandleBPRegister(0x94, 0x80004000u >> 5);
+        // map1: indirect texture, point mipmaps, 4x4 RGBA8 at 0x4400.
+        gx->HandleBPRegister(0x81, 0u | (1u << 5));
+        gx->HandleBPRegister(0x85, 0x20u << 8);
+        gx->HandleBPRegister(0x89, 3u | (3u << 10) | (6u << 20));
+        gx->HandleBPRegister(0x95, 0x80004400u >> 5);
+        gx->HandleBPRegister(0x00, 2u | (1u << 4) | (1u << 16)); // 2 texgens, 1 ind stage
+        gx->HandleBPRegister(0x27, 1u | (1u << 3));              // ind0: map1, tc1
+        gx->HandleBPRegister(0x25, 0u);
+        gx->HandleBPRegister(0x06, Pack11(512) | (Pack11(0) << 11) | (1u << 22));
+        gx->HandleBPRegister(0x07, Pack11(0) | (Pack11(512) << 11) | (0u << 22));
+        gx->HandleBPRegister(0x08, Pack11(0) | (Pack11(0) << 11) | (1u << 22)); // scaleExp = 0
+        gx->HandleBPRegister(0x10, 0u | (0u << 2) | (3u << 4) | (1u << 9));    // ITF_8, ITB_ST, ITM_0
+        gx->BuildQueuedState(st);
+        CHECK(st.hasIndirect && st.anyMip && st.singleTexPtr == nullptr);
+        CHECK(st.indTex[0] != nullptr && st.indTex[0]->mips.size() == 2);
+        const float uIndT[8] = {0.125f, 0.125f}, vIndT[8] = {0.125f, 0.125f};
+        const float zero8[8] = {};
+        uint8_t indOut[4]{};
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uIndT, vIndT, zero8, zero8, zero8, zero8, indOut);
+        CHECK(std::memcmp(indOut, colorTex[3 * 4 + 1], 4) == 0); // ind level0 => (+1,-1)
+        float dIndU[8] = {}, dIndV[8] = {}, dIndUy[8] = {}, dIndVy[8] = {};
+        dIndU[1] = 0.75f; // indirect width 4 * 0.75 -> LOD 24 -> mip 2 (-1,+1)
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uIndT, vIndT, dIndU, dIndV, dIndUy, dIndVy, indOut);
+        CHECK(std::memcmp(indOut, colorTex[1 * 4 + 3], 4) == 0);
+        gx->HandleBPRegister(0x81, 0u | (2u << 5)); // linear mip -> warp dS=0, dT=+1
+        gx->BuildQueuedState(st);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uIndT, vIndT, dIndU, dIndV, dIndUy, dIndVy, indOut);
+        CHECK(std::memcmp(indOut, colorTex[1 * 4 + 0], 4) == 0);
+        // Main stage mip selection through the indirect path.
+        gx->HandleBPRegister(0x80, 1u | (1u << 2) | (1u << 5));
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        gx->HandleBPRegister(0x81, 0u); // indirect map back to non-mip level 0
+        gx->BuildQueuedState(st);
+        CHECK(st.hasIndirect && st.anyMip);
+        float dMainU[8] = {}, dMainV[8] = {}, dMainUy[8] = {}, dMainVy[8] = {};
+        dMainU[0] = 0.75f;
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uIndT, vIndT, dMainU, dMainV, dMainUy, dMainVy, indOut);
+        CHECK(std::memcmp(indOut, lvl2[0], 4) == 0);
+        gx->HandleBPRegister(0x80, 1u | (1u << 2) | (2u << 5));
+        gx->BuildQueuedState(st);
+        GXCommandProcessor::EvaluateTEV(st, ras, ras1, uIndT, vIndT, dMainU, dMainV, dMainUy, dMainVy, indOut);
+        CHECK(std::memcmp(indOut, blendExpected, 4) == 0);
+
+        // 13g. Affine and perspective mip textured triangle rendering.
+        gx->ResetState();
+        gx->SetTextureFilterEnabled(true);
+        gx->HandleBPRegister(0x40, (1u << 0) | (7u << 1) | (1u << 4));
+        gx->HandleBPRegister(0x41, (1u << 3) | (1u << 4));
+        gx->HandleBPRegister(0xF3, (7u << 16) | (7u << 19));
+        gx->HandleBPRegister(0x00, 1u | (1u << 4));
+        gx->HandleBPRegister(0x28, (1u << 6) | (7u << 7));
+        gx->HandleBPRegister(0xC0, (15u << 12) | (15u << 8) | (15u << 4) | 8u | (1u << 19));
+        gx->HandleBPRegister(0xC1, (7u << 13) | (7u << 10) | (7u << 7) | (4u << 4) | (1u << 19));
+        gx->HandleBPRegister(0x80, 0u | (1u << 5)); // point mip
+        gx->HandleBPRegister(0x84, 0x20u << 8);
+        gx->HandleBPRegister(0x88, 3u | (3u << 10) | (6u << 20));
+        gx->HandleBPRegister(0x94, 0x80004000u >> 5);
+        auto ResetEfbForMip = [&]() {
+            std::fill(gx->efbColor.begin(), gx->efbColor.end(), 0u);
+            std::fill(gx->efbDepth24.begin(), gx->efbDepth24.end(), 0x00FFFFFFu);
+            gx->stateDirty = true;
+        };
+        auto MakeVert = [](float x, float y, float iw, float u) {
+            RasterVertex v{};
+            v.sx = x; v.sy = y; v.sz = 100.0f; v.invW = iw;
+            v.u[0] = u; v.v[0] = 0.125f;
+            return v;
+        };
+        ResetEfbForMip();
+        RasterVertex a0 = MakeVert(0, 0, 1.0f, 0.0f), a1 = MakeVert(4, 0, 1.0f, 3.0f);
+        RasterVertex a2 = MakeVert(4, 4, 1.0f, 3.0f), a3 = MakeVert(0, 4, 1.0f, 0.0f);
+        gx->QueueTriangle(a0, a1, a2);
+        gx->QueueTriangle(a0, a2, a3);
+        gx->FlushRasterBatch();
+        CHECK(gx->efbColor[1 * GXCommandProcessor::EFB_MAX_W + 1] == Efb6(PackRGBA8(lvl2[0])));
+        gx->HandleBPRegister(0x80, 0u | (2u << 5)); // linear mip
+        ResetEfbForMip();
+        gx->QueueTriangle(a0, a1, a2);
+        gx->QueueTriangle(a0, a2, a3);
+        gx->FlushRasterBatch();
+        CHECK(gx->efbColor[1 * GXCommandProcessor::EFB_MAX_W + 1] == Efb6(PackRGBA8(blendExpected)));
+        ResetEfbForMip();
+        RasterVertex p0 = MakeVert(0, 0, 1.0f, 0.0f);
+        RasterVertex p1 = MakeVert(4, 0, 1.0f, 2.8125f);
+        RasterVertex p2 = MakeVert(4, 4, 0.5f, 2.8125f);
+        RasterVertex p3 = MakeVert(0, 4, 0.5f, 0.0f);
+        gx->QueueTriangle(p0, p1, p2);
+        gx->QueueTriangle(p0, p2, p3);
+        gx->FlushRasterBatch();
+        CHECK(gx->efbColor[0 * GXCommandProcessor::EFB_MAX_W + 2] == Efb6(PackRGBA8(blendExpected)));
+    }
+
     std::puts("ALL GX RUNTIME TESTS PASSED");
     return 0;
 }

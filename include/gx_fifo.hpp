@@ -63,8 +63,14 @@ struct GXTextureState {
     uint32_t addr = 0;
     uint32_t width = 1, height = 1;
     uint32_t format = 6; // RGBA8
-    uint32_t wrapS = 0, wrapT = 0; // 0=clamp, 1=repeat, 2=mirror
+    uint32_t wrapS = 0, wrapT = 0; // 0=clamp, 1=repeat, 2=mirror, 3=clamp (hardware quirk)
     uint8_t  magFilter = 0, minFilter = 0; // TexMode0 bit 4 / bit 7: 0=near, 1=linear
+    uint8_t  mipmapFilter = 0; // TexMode0 bits 5..6: 0=none, 1=point, 2=linear
+    bool     diagLod = false;  // TexMode0 bit 8: 0=edge, 1=diagonal
+    int8_t   lodBias = 0;      // TexMode0 bits 9..16: signed s2.5 LOD bias (raw bits)
+    uint8_t  maxAniso = 0;     // TexMode0 bits 19..20 (parsed, filtering stays isotropic)
+    bool     lodClamp = false; // TexMode0 bit 21 (parsed; clamp is applied unconditionally)
+    uint16_t minLod = 0, maxLod = 0; // TexMode1 s28.4 units (1/16 LOD)
     uint32_t tlutAddr = 0;
     uint32_t tlutFmt = 0;
     uint32_t tmemOffset = 0;
@@ -189,12 +195,21 @@ public:
     uint32_t efbW = EFB_MAX_W, efbH = EFB_MAX_H;
 
     // Texture decode cache per frame (unique_ptr keeps CachedTexture* stable across inserts)
+    struct CachedMipLevel {
+        uint32_t width = 0, height = 0;
+        uint32_t offset = 0, byteLen = 0; // offset is relative to the base texture address
+        uint32_t sig0 = 0, sigMid = 0, sigEnd = 0;
+        std::vector<uint32_t> rgba;
+    };
     struct CachedTexture {
         uint32_t width = 0, height = 0;
         uint32_t addr = 0, byteLen = 0, sig0 = 0, sigMid = 0, sigEnd = 0;
         uint64_t tlutSig = 0;
         uint8_t tlutFmt = 0;
-        std::vector<uint32_t> rgba;
+        uint8_t mipmapFilter = 0; // decode configuration that produced mips[]
+        uint16_t minLod = 0, maxLod = 0;
+        std::vector<uint32_t> rgba; // level 0
+        std::vector<CachedMipLevel> mips; // levels 1..N-1, decoded only when mipmaps are enabled
     };
     std::unordered_map<uint64_t, std::unique_ptr<CachedTexture>> texCache;
     uint32_t tlutEpoch = 1;
@@ -466,6 +481,13 @@ private:
         const CachedTexture* singleTexPtr = nullptr;
         uint32_t singleTexWrapS = 0, singleTexWrapT = 0;
         bool singleTexBilinear = false;
+        uint8_t singleTexMagFilter = 0, singleTexMinFilter = 0, singleTexMipmapFilter = 0;
+        bool singleTexDiagLod = false;
+        int8_t singleTexLodBias = 0;
+        uint8_t singleTexMaxAniso = 0;
+        bool singleTexLodClamp = false;
+        uint16_t singleTexMinLod = 0, singleTexMaxLod = 0;
+        bool textureFilterEnabled = true, anyMip = false;
         uint8_t kcsel[16] = {}, kasel[16] = {};
         bool hasIndirect = false;
         uint8_t numIndStages = 0, indIMask = 0xFF;
@@ -936,12 +958,23 @@ private:
             ++tlutEpoch;
         } else if (reg == 0x66) { // TX_INVALIDATE
             // Content-verified texture cache validates signatures on lookup.
-        } else if ((reg >= 0x80 && reg <= 0x83) || (reg >= 0xA0 && reg <= 0xA3)) {
+        } else if ((reg >= 0x80 && reg <= 0x83) || (reg >= 0xA0 && reg <= 0xA3)) { // TX_SETMODE0
             uint8_t idx = (reg >= 0xA0) ? (4 + (reg - 0xA0)) : (reg - 0x80);
-            textures[idx].wrapS = val & 3;
-            textures[idx].wrapT = (val >> 2) & 3;
-            textures[idx].magFilter = (uint8_t)((val >> 4) & 1u);
-            textures[idx].minFilter = (uint8_t)((val >> 7) & 1u);
+            auto& tx = textures[idx];
+            tx.wrapS = val & 3;
+            tx.wrapT = (val >> 2) & 3;
+            tx.magFilter = (uint8_t)((val >> 4) & 1u);
+            tx.mipmapFilter = (uint8_t)((val >> 5) & 3u);
+            tx.minFilter = (uint8_t)((val >> 7) & 1u);
+            tx.diagLod = ((val >> 8) & 1u) != 0;
+            tx.lodBias = (int8_t)((val >> 9) & 0xFFu);
+            tx.maxAniso = (uint8_t)((val >> 19) & 3u);
+            tx.lodClamp = ((val >> 21) & 1u) != 0;
+        } else if ((reg >= 0x84 && reg <= 0x87) || (reg >= 0xA4 && reg <= 0xA7)) { // TX_SETMODE1
+            uint8_t idx = (reg >= 0xA4) ? (4 + (reg - 0xA4)) : (reg - 0x84);
+            auto& tx = textures[idx];
+            tx.minLod = (uint16_t)(val & 0xFFu);
+            tx.maxLod = (uint16_t)((val >> 8) & 0xFFu);
         } else if ((reg >= 0x88 && reg <= 0x8B) || (reg >= 0xA8 && reg <= 0xAB)) {
             uint8_t idx = (reg >= 0xA8) ? (4 + (reg - 0xA8)) : (reg - 0x88);
             textures[idx].width  = (val & 0x3FF) + 1;
@@ -1445,6 +1478,12 @@ private:
         }
     }
 
+    static WII_FORCEINLINE uint32_t IntLog2U32(uint32_t v) {
+        uint32_t r = 0;
+        while ((v >>= 1) != 0) ++r;
+        return r;
+    }
+
     const CachedTexture& GetDecodedTexture(uint8_t mapId) {
         const auto& ts = textures[mapId & 7];
         uint32_t w = std::max<uint32_t>(1, ts.width);
@@ -1452,8 +1491,6 @@ private:
         uint32_t byteLen = ComputeTextureByteLen(ts.format, w, h);
         bool isPaletted = (ts.format == 0x8 || ts.format == 0x9);
 
-        uint64_t key = ((uint64_t)ts.addr << 24) ^ ((uint64_t)ts.format << 20) ^
-                       ((uint64_t)w << 10) ^ (uint64_t)h ^ ((uint64_t)ts.tmemOffset << 12);
         uint64_t tlutSig = 0;
         if (isPaletted) {
             uint32_t cnt = (ts.format == 0x8) ? 16u : 256u;
@@ -1463,8 +1500,13 @@ private:
                 h64 = (h64 ^ tmemTlut[tidx]) * 1099511628211ULL;
             }
             tlutSig = h64;
-            key ^= tlutSig;
         }
+
+        uint64_t key = 14695981039346656037ULL;
+        auto MixKey = [&](uint64_t v) { key ^= v; key *= 1099511628211ULL; };
+        MixKey(ts.addr); MixKey(ts.format); MixKey(w); MixKey(h); MixKey(ts.tmemOffset);
+        MixKey(ts.mipmapFilter); MixKey(ts.minLod); MixKey(ts.maxLod);
+        if (isPaletted) { MixKey(ts.tlutFmt); MixKey(tlutSig); }
 
         const uint8_t* src = (byteLen > 0) ? GuestPtr(ts.addr, byteLen) : nullptr;
         uint32_t sig0 = 0, sigMid = 0, sigEnd = 0;
@@ -1474,12 +1516,62 @@ private:
             std::memcpy(&sigEnd, src + byteLen - 4, 4);
         }
 
+        struct MipDesc {
+            uint32_t width = 0, height = 0, offset = 0, byteLen = 0;
+            uint32_t sig0 = 0, sigMid = 0, sigEnd = 0;
+            const uint8_t* src = nullptr;
+        };
+        std::vector<MipDesc> mipDescs;
+        if (ts.mipmapFilter != 0) {
+            // TX_SETMODE1.max_lod is s28.4; a mip level exists for every 0x10 units.
+            // Mirrors Dolphin TextureInfo's raw/limited mip count, with the last level at 1x1.
+            const uint32_t rawMipCount = ((uint32_t)ts.maxLod + 0xFu) / 0x10u;
+            const uint32_t limitedMipCount =
+                std::min<uint32_t>(IntLog2U32(std::max(w, h)) + 1u, rawMipCount + 1u) - 1u;
+            uint64_t off64 = byteLen;
+            for (uint32_t level = 1; level <= limitedMipCount; ++level) {
+                const uint32_t mw = std::max<uint32_t>(w >> level, 1u);
+                const uint32_t mh = std::max<uint32_t>(h >> level, 1u);
+                const uint32_t ml = ComputeTextureByteLen(ts.format, mw, mh);
+                if (ml == 0) break;
+                if (off64 + ml > 0xFFFFFFFFull) break;
+                const uint32_t off = (uint32_t)off64;
+                if ((uint64_t)ts.addr + off > 0xFFFFFFFFull) break;
+                const uint8_t* msrc = GuestPtr(ts.addr + off, ml);
+                if (!msrc) break;
+                MipDesc md;
+                md.width = mw; md.height = mh; md.offset = off; md.byteLen = ml; md.src = msrc;
+                if (ml >= 4) {
+                    std::memcpy(&md.sig0, msrc, 4);
+                    std::memcpy(&md.sigMid, msrc + (ml >> 1), 4);
+                    std::memcpy(&md.sigEnd, msrc + ml - 4, 4);
+                }
+                mipDescs.push_back(md);
+                off64 += ml;
+            }
+        }
+
         auto it = texCache.find(key);
         if (it != texCache.end()) {
             const CachedTexture* c = it->second.get();
-            if (c->addr == ts.addr && c->width == w && c->height == h && c->byteLen == byteLen &&
-                c->sig0 == sig0 && c->sigMid == sigMid && c->sigEnd == sigEnd &&
-                (!isPaletted || (c->tlutSig == tlutSig && c->tlutFmt == (uint8_t)ts.tlutFmt))) {
+            bool match = (c->addr == ts.addr && c->width == w && c->height == h && c->byteLen == byteLen &&
+                          c->sig0 == sig0 && c->sigMid == sigMid && c->sigEnd == sigEnd &&
+                          c->mipmapFilter == ts.mipmapFilter && c->minLod == ts.minLod && c->maxLod == ts.maxLod &&
+                          c->mips.size() == mipDescs.size() &&
+                          (!isPaletted || (c->tlutSig == tlutSig && c->tlutFmt == (uint8_t)ts.tlutFmt)));
+            if (match) {
+                for (size_t i = 0; i < mipDescs.size(); ++i) {
+                    const auto& cm = c->mips[i];
+                    const auto& md = mipDescs[i];
+                    if (cm.width != md.width || cm.height != md.height || cm.offset != md.offset ||
+                        cm.byteLen != md.byteLen || cm.sig0 != md.sig0 || cm.sigMid != md.sigMid ||
+                        cm.sigEnd != md.sigEnd) {
+                        match = false;
+                        break;
+                    }
+                }
+            }
+            if (match) {
                 g_Prof.texHits++;
                 return *c;
             }
@@ -1500,7 +1592,9 @@ private:
         ct.sigEnd = sigEnd;
         ct.tlutSig = tlutSig;
         ct.tlutFmt = (uint8_t)ts.tlutFmt;
-        ct.rgba.assign((size_t)w * h, 0xFFFFFFFFu);
+        ct.mipmapFilter = ts.mipmapFilter;
+        ct.minLod = ts.minLod;
+        ct.maxLod = ts.maxLod;
 
         auto DecodeTlutColor = [&](uint16_t raw) -> uint32_t {
             if (ts.tlutFmt == 0) { // IA8
@@ -1527,37 +1621,39 @@ private:
             }
         };
 
+        auto DecodeLevel = [&](const uint8_t* lsrc, uint32_t lw, uint32_t lh, std::vector<uint32_t>& out) {
+            out.assign((size_t)lw * lh, 0xFFFFFFFFu);
         switch (ts.format) {
             case 0x0: { // I4 (8x8)
-                uint32_t bw = (w + 7) / 8, bh = (h + 7) / 8;
-                if (src) {
+                uint32_t bw = (lw + 7) / 8, bh = (lh + 7) / 8;
+                if (lsrc) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
-                        const uint8_t* tile = src + ((ty * bw + tx) * 32);
+                        const uint8_t* tile = lsrc + ((ty * bw + tx) * 32);
                         for (uint32_t y = 0; y < 8; ++y) for (uint32_t x = 0; x < 8; ++x) {
                             uint32_t px = tx * 8 + x, py = ty * 8 + y;
-                            if (px >= w || py >= h) continue;
+                            if (px >= lw || py >= lh) continue;
                             uint8_t b = tile[y * 4 + (x >> 1)];
                             uint8_t v = ((x & 1) ? (b & 0xF) : (b >> 4)) * 17;
-                            ct.rgba[py * w + px] = v | (v << 8) | (v << 16) | ((uint32_t)v << 24);
+                            out[py * lw + px] = v | (v << 8) | (v << 16) | ((uint32_t)v << 24);
                         }
                     }
                 }
                 break;
             }
             case 0x1: case 0x2: { // I8 / IA4 (8x4)
-                uint32_t bw = (w + 7) / 8, bh = (h + 3) / 4;
-                if (src) {
+                uint32_t bw = (lw + 7) / 8, bh = (lh + 3) / 4;
+                if (lsrc) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
-                        const uint8_t* tile = src + ((ty * bw + tx) * 32);
+                        const uint8_t* tile = lsrc + ((ty * bw + tx) * 32);
                         for (uint32_t y = 0; y < 4; ++y) for (uint32_t x = 0; x < 8; ++x) {
                             uint32_t px = tx * 8 + x, py = ty * 4 + y;
-                            if (px >= w || py >= h) continue;
+                            if (px >= lw || py >= lh) continue;
                             uint8_t v = tile[y * 8 + x];
                             if (ts.format == 0x1) {
-                                ct.rgba[py * w + px] = v | (v << 8) | (v << 16) | ((uint32_t)v << 24);
+                                out[py * lw + px] = v | (v << 8) | (v << 16) | ((uint32_t)v << 24);
                             } else {
                                 uint8_t a = (v >> 4) * 17, c = (v & 0xF) * 17;
-                                ct.rgba[py * w + px] = c | (c << 8) | (c << 16) | ((uint32_t)a << 24);
+                                out[py * lw + px] = c | (c << 8) | (c << 16) | ((uint32_t)a << 24);
                             }
                         }
                     }
@@ -1565,34 +1661,34 @@ private:
                 break;
             }
             case 0x3: case 0x4: case 0x5: { // IA8 / RGB565 / RGB5A3 (4x4, 16bpp)
-                uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
-                if (src) {
+                uint32_t bw = (lw + 3) / 4, bh = (lh + 3) / 4;
+                if (lsrc) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
-                        const uint8_t* tile = src + ((ty * bw + tx) * 32);
+                        const uint8_t* tile = lsrc + ((ty * bw + tx) * 32);
                         for (uint32_t y = 0; y < 4; ++y) for (uint32_t x = 0; x < 4; ++x) {
                             uint32_t px = tx * 4 + x, py = ty * 4 + y;
-                            if (px >= w || py >= h) continue;
+                            if (px >= lw || py >= lh) continue;
                             uint16_t raw = BE16(tile + (y * 4 + x) * 2);
                             if (ts.format == 0x3) {
                                 uint8_t a = raw >> 8, c = raw & 0xFF;
-                                ct.rgba[py * w + px] = c | (c << 8) | (c << 16) | ((uint32_t)a << 24);
+                                out[py * lw + px] = c | (c << 8) | (c << 16) | ((uint32_t)a << 24);
                             } else if (ts.format == 0x4) {
                                 uint8_t r = (uint8_t)(((raw >> 11) & 0x1F) * 255 / 31);
                                 uint8_t g = (uint8_t)(((raw >> 5) & 0x3F) * 255 / 63);
                                 uint8_t b = (uint8_t)((raw & 0x1F) * 255 / 31);
-                                ct.rgba[py * w + px] = r | (g << 8) | (b << 16) | 0xFF000000u;
+                                out[py * lw + px] = r | (g << 8) | (b << 16) | 0xFF000000u;
                             } else {
                                 if (raw & 0x8000) {
                                     uint8_t r = (uint8_t)(((raw >> 10) & 0x1F) * 255 / 31);
                                     uint8_t g = (uint8_t)(((raw >> 5) & 0x1F) * 255 / 31);
                                     uint8_t b = (uint8_t)((raw & 0x1F) * 255 / 31);
-                                    ct.rgba[py * w + px] = r | (g << 8) | (b << 16) | 0xFF000000u;
+                                    out[py * lw + px] = r | (g << 8) | (b << 16) | 0xFF000000u;
                                 } else {
                                     uint8_t a = (uint8_t)(((raw >> 12) & 7) * 255 / 7);
                                     uint8_t r = (uint8_t)(((raw >> 8) & 0xF) * 17);
                                     uint8_t g = (uint8_t)(((raw >> 4) & 0xF) * 17);
                                     uint8_t b = (uint8_t)((raw & 0xF) * 17);
-                                    ct.rgba[py * w + px] = r | (g << 8) | (b << 16) | ((uint32_t)a << 24);
+                                    out[py * lw + px] = r | (g << 8) | (b << 16) | ((uint32_t)a << 24);
                                 }
                             }
                         }
@@ -1601,60 +1697,60 @@ private:
                 break;
             }
             case 0x6: { // RGBA8 (4x4, 64 bytes/tile: 32B AR + 32B GB)
-                uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
-                if (src) {
+                uint32_t bw = (lw + 3) / 4, bh = (lh + 3) / 4;
+                if (lsrc) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
-                        const uint8_t* tile = src + ((ty * bw + tx) * 64);
+                        const uint8_t* tile = lsrc + ((ty * bw + tx) * 64);
                         for (uint32_t y = 0; y < 4; ++y) for (uint32_t x = 0; x < 4; ++x) {
                             uint32_t px = tx * 4 + x, py = ty * 4 + y;
-                            if (px >= w || py >= h) continue;
+                            if (px >= lw || py >= lh) continue;
                             uint32_t idx = (y * 4 + x) * 2;
                             uint8_t a = tile[idx], r = tile[idx + 1];
                             uint8_t g = tile[32 + idx], b = tile[32 + idx + 1];
-                            ct.rgba[py * w + px] = r | (g << 8) | (b << 16) | ((uint32_t)a << 24);
+                            out[py * lw + px] = r | (g << 8) | (b << 16) | ((uint32_t)a << 24);
                         }
                     }
                 }
                 break;
             }
             case 0x8: { // CI4 (8x8)
-                uint32_t bw = (w + 7) / 8, bh = (h + 7) / 8;
-                if (src) {
+                uint32_t bw = (lw + 7) / 8, bh = (lh + 7) / 8;
+                if (lsrc) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
-                        const uint8_t* tile = src + ((ty * bw + tx) * 32);
+                        const uint8_t* tile = lsrc + ((ty * bw + tx) * 32);
                         for (uint32_t y = 0; y < 8; ++y) for (uint32_t x = 0; x < 8; ++x) {
                             uint32_t px = tx * 8 + x, py = ty * 8 + y;
-                            if (px >= w || py >= h) continue;
+                            if (px >= lw || py >= lh) continue;
                             uint8_t b = tile[y * 4 + (x >> 1)];
                             uint8_t ci = (x & 1) ? (b & 0xF) : (b >> 4);
                             uint32_t tIdx = (ts.tmemOffset + ci) & 0x3FFF;
-                            ct.rgba[py * w + px] = DecodeTlutColor(tmemTlut[tIdx]);
+                            out[py * lw + px] = DecodeTlutColor(tmemTlut[tIdx]);
                         }
                     }
                 }
                 break;
             }
             case 0x9: { // CI8 (8x4)
-                uint32_t bw = (w + 7) / 8, bh = (h + 3) / 4;
-                if (src) {
+                uint32_t bw = (lw + 7) / 8, bh = (lh + 3) / 4;
+                if (lsrc) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
-                        const uint8_t* tile = src + ((ty * bw + tx) * 32);
+                        const uint8_t* tile = lsrc + ((ty * bw + tx) * 32);
                         for (uint32_t y = 0; y < 4; ++y) for (uint32_t x = 0; x < 8; ++x) {
                             uint32_t px = tx * 8 + x, py = ty * 4 + y;
-                            if (px >= w || py >= h) continue;
+                            if (px >= lw || py >= lh) continue;
                             uint8_t ci = tile[y * 8 + x];
                             uint32_t tIdx = (ts.tmemOffset + ci) & 0x3FFF;
-                            ct.rgba[py * w + px] = DecodeTlutColor(tmemTlut[tIdx]);
+                            out[py * lw + px] = DecodeTlutColor(tmemTlut[tIdx]);
                         }
                     }
                 }
                 break;
             }
             case 0xE: { // CMPR (8x8 tiles = 2x2 sub-blocks DXT1 4x4)
-                uint32_t bw = (w + 7) / 8, bh = (h + 7) / 8;
-                if (src) {
+                uint32_t bw = (lw + 7) / 8, bh = (lh + 7) / 8;
+                if (lsrc) {
                     for (uint32_t ty = 0; ty < bh; ++ty) for (uint32_t tx = 0; tx < bw; ++tx) {
-                        const uint8_t* tile = src + ((ty * bw + tx) * 32);
+                        const uint8_t* tile = lsrc + ((ty * bw + tx) * 32);
                         for (uint32_t sb = 0; sb < 4; ++sb) {
                             const uint8_t* blk = tile + sb * 8;
                             uint16_t c0 = BE16(blk), c1 = BE16(blk + 2);
@@ -1681,9 +1777,9 @@ private:
                             uint32_t bx = (sb & 1) * 4, by = (sb >> 1) * 4;
                             for (uint32_t y = 0; y < 4; ++y) for (uint32_t x = 0; x < 4; ++x) {
                                 uint32_t px = tx * 8 + bx + x, py = ty * 8 + by + y;
-                                if (px >= w || py >= h) continue;
+                                if (px >= lw || py >= lh) continue;
                                 uint32_t idx = (bits >> (30 - (y * 4 + x) * 2)) & 3;
-                                ct.rgba[py * w + px] = pal[idx][0] | (pal[idx][1] << 8) | (pal[idx][2] << 16) | ((uint32_t)pal[idx][3] << 24);
+                                out[py * lw + px] = pal[idx][0] | (pal[idx][1] << 8) | (pal[idx][2] << 16) | ((uint32_t)pal[idx][3] << 24);
                             }
                         }
                     }
@@ -1692,6 +1788,22 @@ private:
             }
             default:
                 break;
+        }
+        };
+
+        DecodeLevel(src, w, h, ct.rgba);
+        ct.mips.reserve(mipDescs.size());
+        for (const auto& md : mipDescs) {
+            CachedMipLevel ml;
+            ml.width = md.width;
+            ml.height = md.height;
+            ml.offset = md.offset;
+            ml.byteLen = md.byteLen;
+            ml.sig0 = md.sig0;
+            ml.sigMid = md.sigMid;
+            ml.sigEnd = md.sigEnd;
+            DecodeLevel(md.src, md.width, md.height, ml.rgba);
+            ct.mips.push_back(std::move(ml));
         }
         const CachedTexture* res = ctPtr.get();
         texCache[key] = std::move(ctPtr);
@@ -1732,8 +1844,8 @@ private:
 
 public:
     // 4-tap bilinear fetch from 16.16 texel coordinates (u,v scaled by width/height).
-    // GX_LINEAR magnification is this; for minification it filters level 0, because mip
-    // selection is not implemented yet: shortcut: no mips, upgrade when LOD lands.
+    // Used for mipmapFilter == None (mag/min linear filters level 0) and for legacy
+    // non-mip raster paths; mip-enabled textures go through SampleTextureDeriv/SampleMipFp.
     static WII_FORCEINLINE uint32_t SampleBilinearFp(const uint32_t* rgba, int32_t w, int32_t h,
                                                      uint32_t wrapS, uint32_t wrapT,
                                                      int64_t fpU, int64_t fpV) {
@@ -1759,6 +1871,183 @@ public:
                            ((t01 >> 16) & 0xFFu) * w01 + ((t11 >> 16) & 0xFFu) * w11;
         return 0xFF000000u | (uint32_t)((rg >> 16) & 0xFFu) |
                (uint32_t)((rg >> 40) & 0xFF00u) | (((b + 32768u) >> 16) << 16);
+    }
+
+    // Hardware wrap rules used by the fixed-point mip sampler (Dolphin software sampler):
+    // repeat/mirror are power-of-two logical masks, invalid wrap mode 3 behaves as clamp.
+    static WII_FORCEINLINE int32_t WrapCoordHw(int32_t c, int32_t dim, uint32_t wrap) {
+        if (dim <= 1) return 0;
+        if (wrap == 1) return c & (dim - 1);
+        if (wrap == 2) {
+            if ((c & dim) != 0) c = ~c;
+            return c & (dim - 1);
+        }
+        return (c < 0) ? 0 : (c >= dim ? dim - 1 : c);
+    }
+
+    // Dolphin software renderer approximation of log2(f) in s28.4 (16 * log2).
+    // Zero/non-finite inputs map to -2032 so the LOD clamp falls back to min_lod.
+    static WII_FORCEINLINE int32_t FixedLog2S28_4(float f) {
+        if (!(f > 0.0f) || !std::isfinite(f)) return -2032;
+        uint32_t x = 0;
+        std::memcpy(&x, &f, sizeof(x));
+        const int32_t logInt = (int32_t)((x & 0x7F800000u) >> 19) - 2032;
+        const int32_t logFract = (int32_t)((x & 0x007FFFFFu) >> 19);
+        return logInt + logFract;
+    }
+
+    // LOD selection matching Dolphin software CalculateLOD. Derivatives are normalized
+    // screen-space UV derivatives; the engine does not decode BP 0x30-0x3F TCG texture
+    // coordinate scale registers, so the hardware auto scale (= texture size) is assumed
+    // to map normalized [0,1] UVs into level-0 texel space.
+    static WII_FORCEINLINE void CalculateLod(const GXTextureState& tx, uint32_t texW, uint32_t texH,
+                                             float duDx, float duDy, float dvDx, float dvDy,
+                                             int32_t& lodOut, bool& linearOut) {
+        const float dudx = std::abs(duDx * (float)texW);
+        const float dvdx = std::abs(dvDx * (float)texH);
+        const float dudy = std::abs(duDy * (float)texW);
+        const float dvdy = std::abs(dvDy * (float)texH);
+        float sDelta, tDelta;
+        if (tx.diagLod) {
+            sDelta = dudx + dudy;
+            tDelta = dvdx + dvdy;
+        } else {
+            sDelta = std::max(dudx, dudy);
+            tDelta = std::max(dvdx, dvdy);
+        }
+        int32_t lod = FixedLog2S28_4(std::max(sDelta, tDelta));
+        // Dolphin software uses bias >> 1 (LOD is S28.4, bias is S2.5).
+        lod += ((int32_t)tx.lodBias >> 1);
+        linearOut = ((lod > 0 && tx.minFilter == 1) || (lod <= 0 && tx.magFilter == 1));
+        // Hardware testing: clamp is unconditional regardless of lod_clamp; max-before-min
+        // order matters when min_lod > max_lod.
+        if (lod > (int32_t)tx.maxLod) lod = (int32_t)tx.maxLod;
+        else if (lod < (int32_t)tx.minLod) lod = (int32_t)tx.minLod;
+        lodOut = lod;
+    }
+
+    // Convert a normalized texture coordinate to S17.7 fixed point (texel * 128),
+    // truncating toward zero like Dolphin's hardware/software conversion. The clamp
+    // keeps subsequent shifts/subtractions inside int32.
+    static WII_FORCEINLINE int32_t NormToS17_7(float uv, uint32_t dim) {
+        const double v = (double)uv * (double)dim * 128.0;
+        if (!(v == v)) return 0;
+        if (v >= 268435456.0) return 268435456;
+        if (v <= -268435456.0) return -268435456;
+        return (int32_t)v;
+    }
+
+    // Convert a normalized texture coordinate to 16.16 fixed point for SampleBilinearFp.
+    static WII_FORCEINLINE int64_t NormTo16_16(float uv, uint32_t dim) {
+        const double v = (double)uv * (double)dim * 65536.0;
+        if (!(v == v)) return 0;
+        if (v >= 1.0e14) return 100000000000000LL;
+        if (v <= -1.0e14) return -100000000000000LL;
+        return FastRoundI64(v);
+    }
+
+    // Sample one decoded mip level from S17.7 texel coordinates. Level 0 lives in
+    // CachedTexture::rgba; levels >= 1 live in CachedTexture::mips (clamped to the last
+    // decoded level). `linear` selects Dolphin's 4-tap bilinear fetch with >>14 truncation.
+    static WII_FORCEINLINE uint32_t SampleMipLevelFp(const CachedTexture& tex, int32_t level,
+                                                     int32_t s, int32_t t, bool linear,
+                                                     uint32_t wrapS, uint32_t wrapT) {
+        int32_t effLevel = level;
+        if (effLevel < 0) effLevel = 0;
+        const int32_t maxLevel = (int32_t)tex.mips.size();
+        if (effLevel > maxLevel) effLevel = maxLevel;
+        const std::vector<uint32_t>* pixels = &tex.rgba;
+        int32_t w = (int32_t)tex.width, h = (int32_t)tex.height;
+        if (effLevel > 0) {
+            const auto& m = tex.mips[(size_t)effLevel - 1];
+            pixels = &m.rgba;
+            w = (int32_t)m.width;
+            h = (int32_t)m.height;
+        }
+        if (pixels->empty() || w <= 0 || h <= 0) return 0xFFFFFFFFu;
+        const uint32_t* rgba = pixels->data();
+        s >>= effLevel;
+        t >>= effLevel;
+        if (linear) {
+            s -= 64;
+            t -= 64;
+            const int32_t imageS = s >> 7, imageT = t >> 7;
+            const int32_t fractS = s & 0x7F, fractT = t & 0x7F;
+            const int32_t x0 = WrapCoordHw(imageS, w, wrapS), x1 = WrapCoordHw(imageS + 1, w, wrapS);
+            const int32_t y0 = WrapCoordHw(imageT, h, wrapT), y1 = WrapCoordHw(imageT + 1, h, wrapT);
+            const uint32_t t00 = rgba[(size_t)y0 * (size_t)w + (size_t)x0];
+            const uint32_t t10 = rgba[(size_t)y0 * (size_t)w + (size_t)x1];
+            const uint32_t t01 = rgba[(size_t)y1 * (size_t)w + (size_t)x0];
+            const uint32_t t11 = rgba[(size_t)y1 * (size_t)w + (size_t)x1];
+            const uint32_t w00 = (uint32_t)(128 - fractS) * (uint32_t)(128 - fractT);
+            const uint32_t w10 = (uint32_t)fractS * (uint32_t)(128 - fractT);
+            const uint32_t w01 = (uint32_t)(128 - fractS) * (uint32_t)fractT;
+            const uint32_t w11 = (uint32_t)fractS * (uint32_t)fractT;
+            uint32_t out = 0;
+            for (int ch = 0; ch < 4; ++ch) {
+                const uint32_t sh = (uint32_t)(ch * 8);
+                const uint32_t sum = ((t00 >> sh) & 0xFFu) * w00 + ((t10 >> sh) & 0xFFu) * w10 +
+                                     ((t01 >> sh) & 0xFFu) * w01 + ((t11 >> sh) & 0xFFu) * w11;
+                out |= (sum >> 14) << sh;
+            }
+            return out;
+        }
+        const int32_t x = WrapCoordHw(s >> 7, w, wrapS);
+        const int32_t y = WrapCoordHw(t >> 7, h, wrapT);
+        return rgba[(size_t)y * (size_t)w + (size_t)x];
+    }
+
+    // Mip selection + optional trilinear blend from S17.7 texel coordinates and s28.4 LOD,
+    // following Dolphin software TextureSampler::Sample.
+    static WII_FORCEINLINE uint32_t SampleMipFp(const CachedTexture& tex, const GXTextureState& tx,
+                                                int32_t s, int32_t t, int32_t lod, bool linear) {
+        int32_t baseMip = 0;
+        bool mipLinear = false;
+        const int32_t lodFract = lod & 0xF;
+        if (lod > 0 && tx.mipmapFilter != 0) {
+            baseMip = lod >> 4;
+            mipLinear = (lodFract != 0 && tx.mipmapFilter == 2);
+            if (tx.mipmapFilter == 1 && lodFract >= 8) ++baseMip;
+        }
+        if (mipLinear) {
+            const uint32_t fract = (uint32_t)lodFract;
+            const uint32_t c0 = SampleMipLevelFp(tex, baseMip, s, t, linear, tx.wrapS, tx.wrapT);
+            const uint32_t c1 = SampleMipLevelFp(tex, baseMip + 1, s, t, linear, tx.wrapS, tx.wrapT);
+            uint32_t out = 0;
+            for (int ch = 0; ch < 4; ++ch) {
+                const uint32_t sh = (uint32_t)(ch * 8);
+                const uint32_t v = (((c0 >> sh) & 0xFFu) * (16u - fract) +
+                                    ((c1 >> sh) & 0xFFu) * fract) >> 4;
+                out |= v << sh;
+            }
+            return out;
+        }
+        return SampleMipLevelFp(tex, baseMip, s, t, linear, tx.wrapS, tx.wrapT);
+    }
+
+    // Derivative-aware texture sample used by the mip/LOD rasterizer path.
+    // With filtering disabled it preserves legacy point sampling of level 0.
+    static WII_FORCEINLINE uint32_t SampleTextureDeriv(const CachedTexture& tex, const GXTextureState& tx,
+                                                       bool filteringEnabled, float u, float v,
+                                                       float duDx, float duDy, float dvDx, float dvDy) {
+        if (!filteringEnabled) {
+            return SampleCachedTextureFast(tex, tx.wrapS, tx.wrapT, u, v);
+        }
+        if (tx.mipmapFilter != 0) {
+            int32_t lod = 0;
+            bool linear = false;
+            CalculateLod(tx, tex.width, tex.height, duDx, duDy, dvDx, dvDy, lod, linear);
+            const int32_t s = NormToS17_7(u, tex.width);
+            const int32_t t = NormToS17_7(v, tex.height);
+            return SampleMipFp(tex, tx, s, t, lod, linear);
+        }
+        if (tx.magFilter != 0 || tx.minFilter != 0) {
+            const int64_t fpU = NormTo16_16(u, tex.width);
+            const int64_t fpV = NormTo16_16(v, tex.height);
+            return SampleBilinearFp(tex.rgba.data(), (int32_t)tex.width, (int32_t)tex.height,
+                                    tx.wrapS, tx.wrapT, fpU, fpV);
+        }
+        return SampleCachedTextureFast(tex, tx.wrapS, tx.wrapT, u, v);
     }
 
     // Flipper dithering on the RGBA6 EFB write: 2x2 Bayer bias
@@ -2135,7 +2424,10 @@ private:
     }
 
     static WII_NOINLINE void EvaluateTEVIndirect(const QueuedState& state, const int32_t ras[4], const int32_t ras1[4],
-                                                 const float u[8], const float v[8], uint8_t out[4]) {
+                                                 const float u[8], const float v[8], uint8_t out[4],
+                                                 const float* duDx = nullptr, const float* dvDx = nullptr,
+                                                 const float* duDy = nullptr, const float* dvDy = nullptr) {
+        const bool deriv = (duDx && dvDx && duDy && dvDy);
         const uint8_t nInd = std::min<uint8_t>(state.numIndStages, 4);
         uint8_t indRaw[4][3]{}; // [b][0=A(S), 1=B(T), 2=G(U)]
         for (uint8_t b = 0; b < nInd; ++b) {
@@ -2144,8 +2436,12 @@ private:
             const uint8_t tc = cfg.texCoord & 7;
             const float invSS = kPow2Neg[cfg.scaleS & 0xFu];
             const float invST = kPow2Neg[cfg.scaleT & 0xFu];
-            const uint32_t c = SampleCachedTextureFast(*state.indTex[b], state.textures[cfg.texMap & 7],
-                                                       u[tc] * invSS, v[tc] * invST);
+            const auto& txsInd = state.textures[cfg.texMap & 7];
+            const float uInd = u[tc] * invSS, vInd = v[tc] * invST;
+            const uint32_t c = deriv
+                ? SampleTextureDeriv(*state.indTex[b], txsInd, state.textureFilterEnabled, uInd, vInd,
+                                     duDx[tc] * invSS, duDy[tc] * invSS, dvDx[tc] * invST, dvDy[tc] * invST)
+                : SampleCachedTextureFast(*state.indTex[b], txsInd, uInd, vInd);
             indRaw[b][0] = (uint8_t)((c >> 24) & 0xFFu);
             indRaw[b][1] = (uint8_t)((c >> 16) & 0xFFu);
             indRaw[b][2] = (uint8_t)((c >> 8) & 0xFFu);
@@ -2227,6 +2523,20 @@ private:
                 const CachedTexture* tex = state.stageTex[si];
                 if (!tex) return 0xFFFFFFFFu;
                 const auto& txs = state.textures[state.tevStages[si].texMap & 7];
+                if (deriv) {
+                    const uint8_t stc = state.tevStages[si].texCoord & 7;
+                    if (state.textureFilterEnabled && txs.mipmapFilter != 0) {
+                        int32_t lod = 0;
+                        bool linear = false;
+                        CalculateLod(txs, tex->width, tex->height,
+                                     duDx[stc], duDy[stc], dvDx[stc], dvDy[stc], lod, linear);
+                        return SampleMipFp(*tex, txs, curS, curT, lod, linear);
+                    }
+                    if (state.textureFilterEnabled && (txs.magFilter != 0 || txs.minFilter != 0)) {
+                        return SampleBilinearFp(tex->rgba.data(), (int32_t)tex->width, (int32_t)tex->height,
+                                                txs.wrapS, txs.wrapT, (int64_t)curS << 9, (int64_t)curT << 9);
+                    }
+                }
                 const int32_t tx = WrapCoordFast(curS >> 7, (int32_t)tex->width, txs.wrapS);
                 const int32_t ty = WrapCoordFast(curT >> 7, (int32_t)tex->height, txs.wrapT);
                 return tex->rgba[(size_t)ty * tex->width + (size_t)tx];
@@ -2240,14 +2550,47 @@ private:
 
     static void EvaluateTEV(const QueuedState& state, const int32_t ras[4], const int32_t ras1[4], const float u[8], const float v[8],
                             uint8_t out[4]) {
+        // Exact legacy path: point-sampled level-0 fast fetch (including filtering disabled
+        // via WII_TEX_FILTER=nearest) and non-mip textures keep their old behavior.
+        if (!state.anyMip || !state.textureFilterEnabled) {
+            if (!state.hasIndirect) {
+                EvaluateTEVImpl(state, ras, ras1, [&](uint8_t s) -> uint32_t {
+                    const uint8_t tc = state.tevStages[s].texCoord & 7;
+                    return SampleCachedTextureFast(*state.stageTex[s], state.textures[state.tevStages[s].texMap & 7], u[tc], v[tc]);
+                }, out);
+                return;
+            }
+            EvaluateTEVIndirect(state, ras, ras1, u, v, out);
+            return;
+        }
+        // Mip/LOD path without screen-space derivatives: zero-gradient fallback (min_lod).
+        static const float kZeroDeriv[8] = {};
+        EvaluateTEV(state, ras, ras1, u, v, kZeroDeriv, kZeroDeriv, kZeroDeriv, kZeroDeriv, out);
+    }
+
+    // Mip/LOD-aware entry point. Derivatives are normalized screen-space derivatives of the
+    // stage texture coordinates (duDx[t], dvDx[t], duDy[t], dvDy[t]).
+    static void EvaluateTEV(const QueuedState& state, const int32_t ras[4], const int32_t ras1[4],
+                            const float u[8], const float v[8],
+                            const float duDx[8], const float dvDx[8],
+                            const float duDy[8], const float dvDy[8],
+                            uint8_t out[4]) {
+        if (!state.anyMip || !state.textureFilterEnabled) {
+            EvaluateTEV(state, ras, ras1, u, v, out);
+            return;
+        }
         if (!state.hasIndirect) {
             EvaluateTEVImpl(state, ras, ras1, [&](uint8_t s) -> uint32_t {
+                const CachedTexture* tex = state.stageTex[s];
+                if (!tex) return 0xFFFFFFFFu;
                 const uint8_t tc = state.tevStages[s].texCoord & 7;
-                return SampleCachedTextureFast(*state.stageTex[s], state.textures[state.tevStages[s].texMap & 7], u[tc], v[tc]);
+                const auto& tx = state.textures[state.tevStages[s].texMap & 7];
+                return SampleTextureDeriv(*tex, tx, state.textureFilterEnabled, u[tc], v[tc],
+                                          duDx[tc], duDy[tc], dvDx[tc], dvDy[tc]);
             }, out);
             return;
         }
-        EvaluateTEVIndirect(state, ras, ras1, u, v, out);
+        EvaluateTEVIndirect(state, ras, ras1, u, v, out, duDx, dvDx, duDy, dvDy);
     }
 
     static inline bool TestAlpha(uint8_t a, uint8_t ref, uint8_t comp) {
@@ -2754,6 +3097,8 @@ private:
         std::memcpy(st.tevStages, tevStages, sizeof(tevStages)); std::memcpy(st.tevReg, tevReg, sizeof(tevReg));
         std::memcpy(st.tevKonst, tevKonst, sizeof(tevKonst)); std::memcpy(st.kSelRaw, kSelRaw, sizeof(kSelRaw));
         std::memcpy(st.swapTable, swapTable, sizeof(swapTable)); std::memcpy(st.textures, textures, sizeof(textures));
+        st.textureFilterEnabled = bilinearFilterEnabled;
+        st.anyMip = false;
         st.numIndStages = std::min<uint8_t>(numIndStages, 4);
         st.indIMask = indIMask;
         std::memcpy(st.indStages, indStages, sizeof(indStages));
@@ -2780,6 +3125,10 @@ private:
         st.hasAnyTex = st.needRas = st.needRas1 = st.usesRegs123 = false;
         st.usedTcMask = st.singleTexCoord = st.texStageCount = 0;
         st.singleTexPtr = nullptr; st.singleTexWrapS = st.singleTexWrapT = 0;
+        st.singleTexBilinear = false;
+        st.singleTexMagFilter = st.singleTexMinFilter = st.singleTexMipmapFilter = 0;
+        st.singleTexDiagLod = false; st.singleTexLodBias = 0; st.singleTexMaxAniso = 0; st.singleTexLodClamp = false;
+        st.singleTexMinLod = st.singleTexMaxLod = 0;
         bool singleTexOk = true, regByteC[4], regByteA[4];
         for (int r = 0; r < 4; ++r) { regByteC[r] = IsByte3(tevReg[r]); regByteA[r] = IsByte1(tevReg[r][3]); }
 
@@ -2826,8 +3175,23 @@ private:
                 const uint8_t tc = ts.texCoord & 7; st.usedTcMask |= (uint8_t)(1u << tc);
                 const auto& tx = textures[ts.texMap & 7];
                 const bool txBilinear = bilinearFilterEnabled && ((tx.magFilter != 0) || (tx.minFilter != 0));
-                if (!st.singleTexPtr) { st.singleTexPtr = st.stageTex[s]; st.singleTexCoord = tc; st.singleTexWrapS = tx.wrapS; st.singleTexWrapT = tx.wrapT; st.singleTexBilinear = txBilinear; }
-                else if (st.singleTexPtr != st.stageTex[s] || st.singleTexCoord != tc || st.singleTexWrapS != tx.wrapS || st.singleTexWrapT != tx.wrapT || st.singleTexBilinear != txBilinear) singleTexOk = false;
+                if (bilinearFilterEnabled && tx.mipmapFilter != 0) st.anyMip = true;
+                if (!st.singleTexPtr) {
+                    st.singleTexPtr = st.stageTex[s]; st.singleTexCoord = tc;
+                    st.singleTexWrapS = tx.wrapS; st.singleTexWrapT = tx.wrapT; st.singleTexBilinear = txBilinear;
+                    st.singleTexMagFilter = tx.magFilter; st.singleTexMinFilter = tx.minFilter;
+                    st.singleTexMipmapFilter = tx.mipmapFilter; st.singleTexDiagLod = tx.diagLod;
+                    st.singleTexLodBias = tx.lodBias; st.singleTexMaxAniso = tx.maxAniso;
+                    st.singleTexLodClamp = tx.lodClamp; st.singleTexMinLod = tx.minLod; st.singleTexMaxLod = tx.maxLod;
+                } else if (st.singleTexPtr != st.stageTex[s] || st.singleTexCoord != tc ||
+                           st.singleTexWrapS != tx.wrapS || st.singleTexWrapT != tx.wrapT ||
+                           st.singleTexBilinear != txBilinear || st.singleTexMagFilter != tx.magFilter ||
+                           st.singleTexMinFilter != tx.minFilter || st.singleTexMipmapFilter != tx.mipmapFilter ||
+                           st.singleTexDiagLod != tx.diagLod || st.singleTexLodBias != tx.lodBias ||
+                           st.singleTexMaxAniso != tx.maxAniso || st.singleTexLodClamp != tx.lodClamp ||
+                           st.singleTexMinLod != tx.minLod || st.singleTexMaxLod != tx.maxLod) {
+                    singleTexOk = false;
+                }
             } else if (st.hasIndirect && (ts.texEnable || StageUsesIndirect(ts))) {
                 st.usedTcMask |= (uint8_t)(1u << (ts.texCoord & 7));
             }
@@ -2838,6 +3202,7 @@ private:
             if (needB) {
                 st.usedTcMask |= (uint8_t)(1u << (indStages[b].texCoord & 7));
                 st.hasAnyTex = true;
+                if (bilinearFilterEnabled && textures[indStages[b].texMap & 7].mipmapFilter != 0) st.anyMip = true;
             }
         }
         if (!singleTexOk || !st.hasAnyTex || st.hasIndirect) st.singleTexPtr = nullptr;
@@ -3184,6 +3549,7 @@ private:
         const double dx2 = (double)v1.sx - (double)v0.sx, dy2 = (double)v1.sy - (double)v0.sy;
         const double A0 = -dy0 * sign, A1 = -dy1 * sign, A2 = -dy2 * sign;
         const double db0D = A0 * tri.invArea, db1D = A1 * tri.invArea;
+        const double db0DyD = dx0 * sign * tri.invArea, db1DyD = dx1 * sign * tri.invArea;
         const float dw0 = (float)A0, dw1 = (float)A1, invAreaF = (float)tri.invArea, db0 = (float)db0D, db1 = (float)db1D;
         const double dz = (st.zEnable && !tri.flatZ) ? (db0D * ((double)v0.sz - (double)v2.sz) + db1D * ((double)v1.sz - (double)v2.sz)) : 0.0;
         const float r0 = (float)v0.c[0], r1 = (float)v1.c[0], r2 = (float)v2.c[0];
@@ -3194,7 +3560,8 @@ private:
         const int32_t flatRas1[4] = {(int32_t)v0.c1[0], (int32_t)v0.c1[1], (int32_t)v0.c1[2], (int32_t)v0.c1[3]};
         const bool smoothRas = st.needRas && !tri.flatColor;
 
-        const bool singleTcPath = (st.singleTexPtr != nullptr) && ((st.usedTcMask & (st.usedTcMask - 1)) == 0);
+        const bool mipPath = st.anyMip && st.textureFilterEnabled;
+        const bool singleTcPath = !mipPath && (st.singleTexPtr != nullptr) && ((st.usedTcMask & (st.usedTcMask - 1)) == 0);
         const uint8_t singleTc = st.singleTexCoord;
         const CachedTexture* singleTex = singleTcPath ? st.singleTexPtr : nullptr;
         const int32_t texW = singleTex ? (int32_t)singleTex->width : 0, texH = singleTex ? (int32_t)singleTex->height : 0;
@@ -3209,9 +3576,22 @@ private:
         const int64_t affFpDa = (tri.affine && smoothRas) ? FastRoundI64((double)(db0 * (a0 - a2) + db1 * (a1 - a2)) * 65536.0) : 0;
 
         float affDu0 = 0.0f, affDv0 = 0.0f, affDu[8] = {}, affDv[8] = {};
+        float affDuDx[8] = {}, affDuDy[8] = {}, affDvDx[8] = {}, affDvDy[8] = {};
         bool canAffFixedTex = false, canAffMultiFp = false;
         int64_t affFpDu = 0, affFpDv = 0, affStFpDu[16] = {}, affStFpDv[16] = {};
         if (tri.affine && st.hasAnyTex) {
+            if (mipPath) {
+                for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                    const double u0c = (double)v0.u[t] - (double)v2.u[t];
+                    const double u1c = (double)v1.u[t] - (double)v2.u[t];
+                    const double v0c = (double)v0.v[t] - (double)v2.v[t];
+                    const double v1c = (double)v1.v[t] - (double)v2.v[t];
+                    affDuDx[t] = (float)(db0D * u0c + db1D * u1c);
+                    affDuDy[t] = (float)(db0DyD * u0c + db1DyD * u1c);
+                    affDvDx[t] = (float)(db0D * v0c + db1D * v1c);
+                    affDvDy[t] = (float)(db0DyD * v0c + db1DyD * v1c);
+                }
+            }
             if (singleTex) {
                 affDu0 = db0 * (v0.u[singleTc] - v2.u[singleTc]) + db1 * (v1.u[singleTc] - v2.u[singleTc]);
                 affDv0 = db0 * (v0.v[singleTc] - v2.v[singleTc]) + db1 * (v1.v[singleTc] - v2.v[singleTc]);
@@ -3238,8 +3618,26 @@ private:
             }
         }
 
+        float mipDqDx = 0.0f, mipDqDy = 0.0f;
+        float mipDuqDx[8] = {}, mipDuqDy[8] = {}, mipDvqDx[8] = {}, mipDvqDy[8] = {};
+        if (mipPath && !tri.affine) {
+            const double iw0c = (double)v0.invW - (double)v2.invW;
+            const double iw1c = (double)v1.invW - (double)v2.invW;
+            mipDqDx = (float)(db0D * iw0c + db1D * iw1c);
+            mipDqDy = (float)(db0DyD * iw0c + db1DyD * iw1c);
+            for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                const double u0q = (double)v0.u[t] * (double)v0.invW - (double)v2.u[t] * (double)v2.invW;
+                const double u1q = (double)v1.u[t] * (double)v1.invW - (double)v2.u[t] * (double)v2.invW;
+                const double v0q = (double)v0.v[t] * (double)v0.invW - (double)v2.v[t] * (double)v2.invW;
+                const double v1q = (double)v1.v[t] * (double)v1.invW - (double)v2.v[t] * (double)v2.invW;
+                mipDuqDx[t] = (float)(db0D * u0q + db1D * u1q);
+                mipDuqDy[t] = (float)(db0DyD * u0q + db1DyD * u1q);
+                mipDvqDx[t] = (float)(db0D * v0q + db1D * v1q);
+                mipDvqDy[t] = (float)(db0DyD * v0q + db1DyD * v1q);
+            }
+        }
         const float minTriIW = (std::min)(v0.invW, (std::min)(v1.invW, v2.invW));
-        const bool perspSpanOk = !tri.affine && !st.needRas1 && (st.hasAnyTex || st.hasIndirect || smoothRas) && (minTriIW > 1e-6f);
+        const bool perspSpanOk = !mipPath && !tri.affine && !st.needRas1 && (st.hasAnyTex || st.hasIndirect || smoothRas) && (minTriIW > 1e-6f);
         float dq = 0.0f, duq[8] = {}, dvq[8] = {}, drq = 0.0f, dgq = 0.0f, dbq = 0.0f, daq = 0.0f;
         if (perspSpanOk) {
             dq = db0 * (v0.invW - v2.invW) + db1 * (v1.invW - v2.invW);
@@ -3406,7 +3804,7 @@ private:
             const float b0_0 = (float)b0D, b1_0 = (float)b1D, b2_0 = (float)b2D;
             const double zStart = (!st.zEnable || tri.flatZ) ? 0.0 : ((double)v2.sz + b0D * ((double)v0.sz - (double)v2.sz) + b1D * ((double)v1.sz - (double)v2.sz));
 
-            if (tri.affine && !st.needRas1) {
+            if (tri.affine && !st.needRas1 && !mipPath) {
                 const int64_t fpR = smoothRas ? FastFloor64((double)(b0_0 * r0 + b1_0 * r1 + b2_0 * r2) * 65536.0) : 0;
                 const int64_t fpG = smoothRas ? FastFloor64((double)(b0_0 * g0 + b1_0 * g1 + b2_0 * g2) * 65536.0) : 0;
                 const int64_t fpB = smoothRas ? FastFloor64((double)(b0_0 * b0c + b1_0 * b1c + b2_0 * b2c) * 65536.0) : 0;
@@ -3580,7 +3978,24 @@ private:
                         ras1Ptr = dynRas1;
                     }
                     for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) { iu[t] = p0 * v0.u[t] + p1 * v1.u[t] + p2 * v2.u[t]; iv[t] = p0 * v0.v[t] + p1 * v1.v[t] + p2 * v2.v[t]; }
-                    uint8_t px[4]; EvaluateTEV(st, rasPtr, ras1Ptr, iu, iv, px);
+                    float duDx[8] = {}, dvDx[8] = {}, duDy[8] = {}, dvDy[8] = {};
+                    if (mipPath) {
+                        if (tri.affine) {
+                            for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                                duDx[t] = affDuDx[t]; duDy[t] = affDuDy[t]; dvDx[t] = affDvDx[t]; dvDy[t] = affDvDy[t];
+                            }
+                        } else {
+                            for (uint8_t t = 0; t < 8; ++t) if (st.usedTcMask & (1u << t)) {
+                                duDx[t] = (mipDuqDx[t] - iu[t] * mipDqDx) * w;
+                                dvDx[t] = (mipDvqDx[t] - iv[t] * mipDqDx) * w;
+                                duDy[t] = (mipDuqDy[t] - iu[t] * mipDqDy) * w;
+                                dvDy[t] = (mipDvqDy[t] - iv[t] * mipDqDy) * w;
+                            }
+                        }
+                    }
+                    uint8_t px[4];
+                    if (mipPath) EvaluateTEV(st, rasPtr, ras1Ptr, iu, iv, duDx, dvDx, duDy, dvDy, px);
+                    else EvaluateTEV(st, rasPtr, ras1Ptr, iu, iv, px);
                     if (st.alphaAlways || AlphaPass(px[3], st)) { if (st.zEnable && st.zUpdate) efbDepth24[idx] = z24; WriteColorEFB(idx, st, px, z24); }
                 }
             }
@@ -3829,11 +4244,18 @@ private:
                     }
                     const uint64_t copyStart = xfbCopyDstAddr;
                     const uint64_t copyEnd = copyStart + (uint64_t)copyBytes;
+                    auto SpanOverlaps = [&](uint64_t start, uint64_t len) {
+                        return len > 0 && start < copyEnd && copyStart < start + len;
+                    };
                     for (auto it = texCache.begin(); it != texCache.end(); ) {
                         const auto& c = it->second;
-                        const uint64_t cStart = c->addr;
-                        const uint64_t cEnd = cStart + c->byteLen;
-                        if (c->byteLen > 0 && cStart < copyEnd && copyStart < cEnd) {
+                        bool hit = SpanOverlaps((uint64_t)c->addr, (uint64_t)c->byteLen);
+                        if (!hit) {
+                            for (const auto& m : c->mips) {
+                                if (SpanOverlaps((uint64_t)c->addr + (uint64_t)m.offset, (uint64_t)m.byteLen)) { hit = true; break; }
+                            }
+                        }
+                        if (hit) {
                             it = texCache.erase(it);
                         } else {
                             ++it;

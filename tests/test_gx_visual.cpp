@@ -5,10 +5,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "gx_fifo.hpp"
@@ -312,6 +314,226 @@ void TestBilinearAllWeights() {
     }
 }
 
+void TestMipFixedPointHelpers() {
+    using GX = GXCommandProcessor;
+    CHECK(GX::FixedLog2S28_4(1.0f) == 0);
+    CHECK(GX::FixedLog2S28_4(2.0f) == 16);
+    CHECK(GX::FixedLog2S28_4(4.0f) == 32);
+    CHECK(GX::FixedLog2S28_4(0.5f) == -16);
+    CHECK(GX::FixedLog2S28_4(0.0f) == -2032);
+    CHECK(GX::FixedLog2S28_4(-1.0f) == -2032);
+    CHECK(GX::FixedLog2S28_4(std::numeric_limits<float>::quiet_NaN()) == -2032);
+    CHECK(GX::FixedLog2S28_4(std::numeric_limits<float>::infinity()) == -2032);
+
+    CHECK(GX::NormToS17_7(0.125f, 4) == 64);
+    CHECK(GX::NormToS17_7(0.1f, 4) == 51);
+    CHECK(GX::NormToS17_7(-0.1f, 4) == -51);
+    CHECK(GX::NormToS17_7(0.00001f, 4) == 0);
+    CHECK(GX::NormToS17_7(std::numeric_limits<float>::quiet_NaN(), 4) == 0);
+    CHECK(GX::NormToS17_7(1.0e9f, 4) == 268435456);
+    CHECK(GX::NormToS17_7(-1.0e9f, 4) == -268435456);
+
+    CHECK(GX::NormTo16_16(0.125f, 4) == 32768);
+    CHECK(GX::NormTo16_16(0.00001f, 4) == 3);
+    CHECK(GX::NormTo16_16(std::numeric_limits<float>::quiet_NaN(), 4) == 0);
+    CHECK(GX::NormTo16_16(1.0e9f, 4) == 100000000000000LL);
+    CHECK(GX::NormTo16_16(-1.0e9f, 4) == -100000000000000LL);
+
+    CHECK(GX::WrapCoordHw(-5, 1, 1) == 0);
+    CHECK(GX::WrapCoordHw(3, 0, 0) == 0);
+    CHECK(GX::WrapCoordHw(-1, 4, 0) == 0);
+    CHECK(GX::WrapCoordHw(4, 4, 0) == 3);
+    CHECK(GX::WrapCoordHw(-1, 4, 1) == 3);
+    CHECK(GX::WrapCoordHw(4, 4, 1) == 0);
+    CHECK(GX::WrapCoordHw(2, 4, 1) == 2);
+    CHECK(GX::WrapCoordHw(0, 4, 2) == 0);
+    CHECK(GX::WrapCoordHw(1, 4, 2) == 1);
+    CHECK(GX::WrapCoordHw(2, 4, 2) == 2);
+    CHECK(GX::WrapCoordHw(3, 4, 2) == 3);
+    CHECK(GX::WrapCoordHw(4, 4, 2) == 3);
+    CHECK(GX::WrapCoordHw(5, 4, 2) == 2);
+    CHECK(GX::WrapCoordHw(6, 4, 2) == 1);
+    CHECK(GX::WrapCoordHw(7, 4, 2) == 0);
+    CHECK(GX::WrapCoordHw(-1, 4, 2) == 0);
+    CHECK(GX::WrapCoordHw(-2, 4, 2) == 1);
+    CHECK(GX::WrapCoordHw(-1, 4, 3) == 0);
+    CHECK(GX::WrapCoordHw(10, 4, 3) == 3);
+    CHECK(GX::WrapCoordHw(5, 3, 1) == 0); // power-of-two mask even for NPOT logical size
+
+    GXTextureState tx{};
+    tx.maxLod = 0x100;
+    tx.minLod = 0;
+    int32_t lod = 0;
+    bool linear = false;
+    // Edge uses max(|du/dx|, |du/dy|); diagonal sums both.
+    GX::CalculateLod(tx, 4, 4, 0.25f, 0.25f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 0 && !linear);
+    tx.diagLod = true;
+    GX::CalculateLod(tx, 4, 4, 0.25f, 0.25f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 16 && !linear);
+    tx.diagLod = false;
+
+    // The linear flag is chosen from the pre-clamp LOD, but the clamp is unconditional.
+    tx.minFilter = 1; tx.magFilter = 0;
+    tx.minLod = 0x20;
+    GX::CalculateLod(tx, 4, 4, 0.25f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 0x20 && !linear);
+    tx.minFilter = 0; tx.magFilter = 1;
+    tx.minLod = 0;
+    GX::CalculateLod(tx, 4, 4, 0.25f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 0 && linear);
+    tx.minFilter = 1; tx.magFilter = 0;
+    GX::CalculateLod(tx, 4, 4, 0.5f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 16 && linear);
+
+    // LOD bias is signed s2.5, shifted right once into s28.4.
+    tx.minFilter = 0; tx.magFilter = 0;
+    tx.lodBias = 0;
+    GX::CalculateLod(tx, 4, 4, 0.5f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 16);
+    tx.lodBias = 2;
+    GX::CalculateLod(tx, 4, 4, 0.5f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 17);
+    tx.lodBias = -2;
+    GX::CalculateLod(tx, 4, 4, 0.5f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 15);
+    tx.lodBias = 0;
+
+    // Max is applied before min when min_lod > max_lod; lod_clamp is ignored.
+    tx.maxLod = 0x10;
+    GX::CalculateLod(tx, 4, 4, 0.75f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 0x10);
+    tx.minLod = 0x30;
+    tx.maxLod = 0x20;
+    tx.lodClamp = false;
+    GX::CalculateLod(tx, 4, 4, 0.75f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 0x30);
+    tx.lodClamp = true;
+    GX::CalculateLod(tx, 4, 4, 0.75f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 0x30);
+
+    // Zero and non-finite derivatives fall back to min_lod.
+    tx.lodClamp = false;
+    tx.minLod = 0x10;
+    tx.maxLod = 0x100;
+    GX::CalculateLod(tx, 4, 4, 0.0f, 0.0f, 0.0f, 0.0f, lod, linear);
+    CHECK(lod == 0x10);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    GX::CalculateLod(tx, 4, 4, nan, nan, nan, nan, lod, linear);
+    CHECK(lod == 0x10);
+}
+
+void TestSampleMipLevelFp() {
+    using GX = GXCommandProcessor;
+    GX::CachedTexture tex{};
+    tex.width = 2; tex.height = 2;
+    tex.rgba = {Pack(10, 0, 0), Pack(20, 0, 0), Pack(30, 0, 0), Pack(40, 0, 0)};
+    GX::CachedMipLevel mip1{};
+    mip1.width = 1; mip1.height = 1;
+    mip1.rgba = {Pack(100, 0, 0)};
+    tex.mips.push_back(mip1);
+
+    CHECK(GX::SampleMipLevelFp(tex, 0, 0, 0, false, 0, 0) == Pack(10, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, 0, 128, 0, false, 0, 0) == Pack(20, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, 0, 0, 128, false, 0, 0) == Pack(30, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, 0, 128, 128, false, 0, 0) == Pack(40, 0, 0));
+    // Levels are clamped and coordinates are shifted by the effective level.
+    CHECK(GX::SampleMipLevelFp(tex, 5, 0, 0, false, 0, 0) == Pack(100, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, -3, 128, 0, false, 0, 0) == Pack(20, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, 5, 1000, 1000, false, 0, 0) == Pack(100, 0, 0));
+
+    // Hardware wrap rules on level 0 (dimension 2).
+    CHECK(GX::SampleMipLevelFp(tex, 0, 256, 0, false, 0, 0) == Pack(20, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, 0, 256, 0, false, 1, 0) == Pack(10, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, 0, 256, 0, false, 2, 0) == Pack(20, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, 0, 384, 0, false, 2, 0) == Pack(10, 0, 0));
+    CHECK(GX::SampleMipLevelFp(tex, 0, 256, 0, false, 3, 0) == Pack(20, 0, 0));
+
+    // Linear path uses S17.7 half-texel subtraction and truncating >>14 averaging.
+    GX::CachedTexture ramp{};
+    ramp.width = 2; ramp.height = 2;
+    ramp.rgba = {Pack(0, 0, 0), Pack(101, 0, 0), Pack(0, 0, 0), Pack(101, 0, 0)};
+    CHECK(GX::SampleMipLevelFp(ramp, 0, 128, 64, true, 0, 0) == Pack(50, 0, 0));
+
+    GX::CachedTexture empty{};
+    CHECK(GX::SampleMipLevelFp(empty, 0, 0, 0, false, 0, 0) == 0xFFFFFFFFu);
+}
+
+void TestSampleMipFp() {
+    using GX = GXCommandProcessor;
+    GX::CachedTexture tex{};
+    tex.width = 2; tex.height = 2;
+    tex.rgba.assign(4, Pack(7, 8, 9, 10));
+    GX::CachedMipLevel m1{}, m2{};
+    m1.width = m1.height = 1; m1.rgba = {Pack(100, 0, 0, 255)};
+    m2.width = m2.height = 1; m2.rgba = {Pack(50, 60, 70, 80)};
+    tex.mips = {m1, m2};
+    GXTextureState tx{};
+
+    tx.mipmapFilter = 2; // linear mip filter
+    CHECK(GX::SampleMipFp(tex, tx, 0, 0, 24, false) == Pack(75, 30, 35, 167));
+    CHECK(GX::SampleMipFp(tex, tx, 0, 0, 16, false) == Pack(100, 0, 0, 255));
+    tx.mipmapFilter = 1; // point mip filter
+    CHECK(GX::SampleMipFp(tex, tx, 0, 0, 24, false) == Pack(50, 60, 70, 80));
+    CHECK(GX::SampleMipFp(tex, tx, 0, 0, 23, false) == Pack(100, 0, 0, 255));
+    CHECK(GX::SampleMipFp(tex, tx, 0, 0, 16, false) == Pack(100, 0, 0, 255));
+    CHECK(GX::SampleMipFp(tex, tx, 0, 0, 31, false) == Pack(50, 60, 70, 80));
+    CHECK(GX::SampleMipFp(tex, tx, 0, 0, 0, false) == Pack(7, 8, 9, 10));
+    CHECK(GX::SampleMipFp(tex, tx, 0, 0, -5, false) == Pack(7, 8, 9, 10));
+}
+
+void TestSampleTextureDeriv() {
+    using GX = GXCommandProcessor;
+    GX::CachedTexture tex{};
+    tex.width = 2; tex.height = 2;
+    tex.rgba = {Pack(0, 0, 0), Pack(200, 0, 0), Pack(0, 0, 0), Pack(200, 0, 0)};
+    GX::CachedMipLevel m1{};
+    m1.width = m1.height = 1; m1.rgba = {Pack(100, 0, 0)};
+    tex.mips = {m1};
+    GXTextureState tx{};
+    tx.magFilter = tx.minFilter = 1;
+    tx.mipmapFilter = 2;
+    tx.minLod = 0; tx.maxLod = 0x100;
+
+    // WII_TEX_FILTER=nearest / filtering disabled keeps legacy point-sampled level 0.
+    CHECK(GX::SampleTextureDeriv(tex, tx, false, 0.75f, 0.25f, 0.75f, 0.0f, 0.0f, 0.0f) == Pack(200, 0, 0));
+
+    // Mipmap None + linear filters uses the legacy 16.16 bilinear level-0 path.
+    tx.mipmapFilter = 0;
+    const uint32_t bil = GX::SampleTextureDeriv(tex, tx, true, 0.5f, 0.25f, 0.0f, 0.0f, 0.0f, 0.0f);
+    const uint32_t refBil = GX::SampleBilinearFp(tex.rgba.data(), 2, 2, tx.wrapS, tx.wrapT,
+                                                 GX::NormTo16_16(0.5f, 2), GX::NormTo16_16(0.25f, 2));
+    CHECK(bil == refBil);
+    CHECK(bil == Pack(100, 0, 0));
+    // Mipmap None + nearest filters stays point-sampled.
+    tx.magFilter = tx.minFilter = 0;
+    CHECK(GX::SampleTextureDeriv(tex, tx, true, 0.75f, 0.25f, 0.0f, 0.0f, 0.0f, 0.0f) == Pack(200, 0, 0));
+
+    // duDx = 0.75 on a 2-texel-wide texture gives LOD 8 (0.5): point picks mip 1,
+    // linear mip filter blends level 0 and mip 1 50/50.
+    tx.magFilter = tx.minFilter = 1;
+    tx.mipmapFilter = 1;
+    CHECK(GX::SampleTextureDeriv(tex, tx, true, 0.25f, 0.25f, 0.75f, 0.0f, 0.0f, 0.0f) == Pack(100, 0, 0));
+    tx.mipmapFilter = 2;
+    CHECK(GX::SampleTextureDeriv(tex, tx, true, 0.25f, 0.25f, 0.75f, 0.0f, 0.0f, 0.0f) == Pack(50, 0, 0));
+
+    // Bias and LOD clamps move the selected level.
+    tx.mipmapFilter = 1;
+    tx.magFilter = tx.minFilter = 0;
+    tx.minLod = 0; tx.maxLod = 0x100;
+    tx.lodBias = 0;
+    CHECK(GX::SampleTextureDeriv(tex, tx, true, 0.75f, 0.25f, 0.5f, 0.0f, 0.0f, 0.0f) == Pack(200, 0, 0));
+    tx.lodBias = 16; // s2.5 +1.0 -> +8 in s28.4
+    CHECK(GX::SampleTextureDeriv(tex, tx, true, 0.75f, 0.25f, 0.5f, 0.0f, 0.0f, 0.0f) == Pack(100, 0, 0));
+    tx.lodBias = -32; // s2.5 -2.0 -> -16 in s28.4
+    CHECK(GX::SampleTextureDeriv(tex, tx, true, 0.75f, 0.25f, 1.0f, 0.0f, 0.0f, 0.0f) == Pack(200, 0, 0));
+    tx.lodBias = 0;
+    tx.minLod = 0x10; tx.maxLod = 0x100;
+    CHECK(GX::SampleTextureDeriv(tex, tx, true, 0.75f, 0.25f, 0.5f, 0.0f, 0.0f, 0.0f) == Pack(100, 0, 0));
+    tx.minLod = 0; tx.maxLod = 0;
+    CHECK(GX::SampleTextureDeriv(tex, tx, true, 0.75f, 0.25f, 1.0f, 0.0f, 0.0f, 0.0f) == Pack(200, 0, 0));
+}
+
 } // namespace
 
 int main() {
@@ -324,6 +546,10 @@ int main() {
     TestBilinearMidpoints();
     TestBilinearWrapModes();
     TestBilinearAllWeights();
+    TestMipFixedPointHelpers();
+    TestSampleMipLevelFp();
+    TestSampleMipFp();
+    TestSampleTextureDeriv();
     std::printf("ALL GX VISUAL TESTS PASSED\n");
     return 0;
 }

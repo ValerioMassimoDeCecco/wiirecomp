@@ -463,10 +463,11 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
 ## 🚩 Known limitations
 
 * **1:1 visual parity with the Wii has not been reached.** The GX rasterizer is a
-  reimplementation, not a hardware clone. Bilinear texture filtering (`GX_LINEAR` for both
-  magnification and minification) and EFB dithering are implemented; mip selection/LOD, EFB
-  pixel-format quantisation when dithering is off, the copy filter/deflicker, VI gamma and the
-  1-pixel behaviour of shared triangle edges are not. The error has **never been measured**:
+  reimplementation, not a hardware clone. Bilinear texture filtering (`GX_LINEAR` magnification
+  and minification), mipmap selection with point/linear mip filtering and LOD bias/clamping, and
+  EFB dithering are implemented; anisotropic filtering, EFB pixel-format quantisation when
+  dithering is off, texture-copy filtering/deflicker, VI gamma and the 1-pixel behaviour of shared
+  triangle edges are not. The error has **never been measured**:
   the comparison tool (`tools/frame_diff.py`) and the deterministic capture switches exist, the
   baseline numbers do not, so the gap is known qualitatively, not numerically. Gap list with code
   locations, measurement plan and priorities: [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
@@ -522,16 +523,22 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   whole columns and break the glyph strokes, so the bilinear filter is kept in that case. The default `aspectRatio` in `config.ini` is now `0` (Auto, the aspect from the VI timing
   registers, no distortion, like Dolphin's default); `-1` (ForceWide) stretches a 4:3 frame to
   fill a 16:9 window, which widens every glyph by ~33%.
-* **Texture filtering:** GX `TexMode0` is decoded for the wrap modes and for the
-  magnification/minification filter bits; with `GX_LINEAR` the sampler does a 4-tap bilinear
-  fetch (half-texel offset, hardware wrap rules), covered by `tests/test_gx_visual.cpp`. Mip
-  selection is still missing: `TX_SETMODE1` (min/max LOD) and the LOD bias are ignored, so
-  minification filters the base level instead of choosing a mip, and there is no anisotropic
-  filtering. The bilinear path covers the single-texture case (what HUD and text use); a TEV
-  configuration that samples two different textures in one draw is still point-sampled. Text and
-  small glyphs drawn through GX therefore still differ from Dolphin where a mip level would be
-  picked (02.013). `WII_TEX_FILTER=nearest` ignores the filter bits and restores point sampling,
-  which is the quick way to tell a filtering problem from a content problem.
+* **Texture filtering:** GX `TexMode0` (all eight maps, BP `0x80-0x87`/`0xA0-0xA7`) decodes the
+  wrap modes, magnification/minification/mipmap filters, `diag_lod`, signed LOD bias, `max_aniso`
+  and `lod_clamp`; `TexMode1` decodes min/max LOD. With `GX_LINEAR` the sampler does a 4-tap
+  bilinear fetch (half-texel offset, hardware wrap rules), and with mip filtering enabled it
+  decodes the mip chain, computes screen-space LOD from derivatives and samples point or linear
+  mip levels (trilinear blend), covered by `tests/test_gx_visual.cpp` and
+  `tests/test_gx_runtime.cpp`. Limitations remain: anisotropic filtering is not implemented
+  (`max_aniso` is parsed but filtering stays isotropic); TCG texture-coordinate scale registers
+  (`BP 0x30-0x3F`) are not decoded, so the auto scale is assumed to equal the level-0 texture
+  size; and the indirect LOD offset (`indUtcLod`) is not resolved or applied. With
+  `mipmapFilter == None` the single-texture raster fast path still uses bilinear sampling when
+  mag/min filtering is linear, while the legacy 6-argument `EvaluateTEV` and multi-texture
+  non-mip paths remain point-sampled. `WII_TEX_FILTER=nearest` ignores the filter bits and
+  restores point sampling of level 0, which is the quick way to tell a filtering problem from a
+  content problem. Mip/LOD parity (S3) has not been measured against Dolphin or hardware yet
+  (02.013, 02.015).
 * **EFB dithering and pixel format:** `CMODE0` bit 2 (dither) is decoded and applied on the EFB
   write as the hardware 2x2 Bayer matrix followed by RGBA6 quantisation. Quantisation runs only
   together with dithering, so with dithering off the EFB keeps 8 bits and `RGBA6`/`RGB565` targets

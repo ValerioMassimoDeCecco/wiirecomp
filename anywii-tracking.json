@@ -180,10 +180,11 @@
       "status": "done",
       "evidence": [
         "include/gx_fifo.hpp (ComputeTextureByteLen and decoders for I4/I8/IA4/IA8/RGB565/RGB5A3/RGBA8/CMPR)",
-        "include/gx_fifo.hpp (TX_SETMODE0 mag_filter/min_filter, SampleBilinearFp 4-tap with half-texel offset)",
-        "tests/test_gx_visual.cpp (bilinear at texel centres, midpoints, clamp/repeat wrap)"
+        "include/gx_fifo.hpp (TX_SETMODE0/1 decode, mip chain decode/cache, CalculateLod, SampleMipFp, SampleTextureDeriv, 6/10-arg EvaluateTEV)",
+        "tests/test_gx_visual.cpp (mip fixed-point/LOD helpers, mip sampling, bilinear at texel centres/midpoints, wrap)",
+        "tests/test_gx_runtime.cpp (BP decode, mip cache/truncation, copy invalidation, EvaluateTEV and rendered mip paths)"
       ],
-      "notes": "All listed formats decode with correct tiling. No sRGB/linear conversion. GX_LINEAR now samples 4-tap bilinear (mag and min); minification filters level 0 because mip selection/LOD bias are not implemented yet (no TX_SETMODE1 decode)."
+      "notes": "All listed formats decode with correct tiling; no sRGB/linear conversion. GX_LINEAR uses 4-tap bilinear and decoded mipmaps with point/linear mip selection, LOD bias and min/max LOD clamps. Limitations: no BP 0x30-0x3F TCG coordinate scale decode (auto scale = texture size assumed), isotropic filtering only (max_aniso parsed but not applied), indirect LOD offset (indUtcLod) unresolved; S3 parity baseline unmeasured."
     },
     {
       "id": "02.014",
@@ -204,9 +205,9 @@
       "status": "done",
       "evidence": [
         "include/gx_fifo.hpp (GENMODE numIndStages, IND_MTXA/B/C 0x06-0x0E, IND_IMASK 0x0F, IND_CMD 0x10-0x1F, RAS1_SS 0x25-0x26, RAS1_IREF 0x27, EvaluateTEVIndirect)",
-        "tests/test_gx_runtime.cpp (BP register decode, passthrough parity, static/dynamic matrix warp, wrap, addPrev, bump alpha, affine & perspective quad raster tests)"
+        "tests/test_gx_runtime.cpp (BP register decode, passthrough parity, static/dynamic matrix warp, wrap, addPrev, bump alpha, indirect/main-stage mip sampling, affine & perspective quad raster tests)"
       ],
-      "notes": "4 indirect stages, ITF_8/5/4/3 formats, static/dynamic matrices, wrap modes and bump alpha apply on active draws with zero overhead on non-indirect paths. Mipmap LOD offset (utcLod) is parsed without mip selection."
+      "notes": "4 indirect stages, ITF_8/5/4/3 formats, static/dynamic matrices, wrap modes and bump alpha apply on active draws with zero overhead on non-indirect paths. Indirect and main-stage texture sampling support mip selection/LOD when the mip-aware derivative path is active; indirect LOD offset (utcLod/indUtcLod) is parsed but its semantics remain unresolved and it is not applied."
     },
     {
       "id": "02.016",
