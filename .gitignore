@@ -6,6 +6,7 @@
 
 # Build & Binary Directories
 build/
+build-linux/
 bin/
 out/
 .vs/

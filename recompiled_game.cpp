@@ -2,7 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "wii_platform.hpp"
 #include <iostream>
 #include <string>
 #include <cstdlib>

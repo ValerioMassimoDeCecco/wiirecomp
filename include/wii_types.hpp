@@ -6,7 +6,8 @@
 #include <atomic>
 #include <cstdio>
 #include <iostream>
-#include <windows.h>
+#include <chrono>
+#include "wii_platform.hpp"
 
 #if defined(_MSC_VER)
     #include <intrin.h>
@@ -61,11 +62,18 @@ inline std::string BuildCommit() { return WII_STR(WII_BUILD_COMMIT); }
 
 
 inline uint64_t GetTimeBaseTicks() {
+#if defined(_WIN32)
     static LARGE_INTEGER freq;
     static bool init = (QueryPerformanceFrequency(&freq), true);
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
     return (uint64_t)((double)counter.QuadPart * (60750000.0 / (double)freq.QuadPart));
+#else
+    // Stessa unita' del timebase Wii (60.75 MHz) da orologio monotono host.
+    const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return (uint64_t)((double)ns * 0.06075);
+#endif
 }
 
 // Rappresentazione del registro a 64-bit / Paired-Single SIMD (modello Broadway PSE=1)
@@ -222,16 +230,30 @@ inline ProfCounters g_Prof{};
 inline uint64_t ProfCyc() {
 #if defined(_MSC_VER)
     return __rdtsc();
-#else
+#elif defined(__x86_64__) || defined(__i386__)
     return __builtin_ia32_rdtsc();
+#elif defined(__aarch64__)
+    uint64_t v = 0;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#elif defined(_WIN32)
+    return __builtin_ia32_rdtsc();
+#else
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 #endif
 }
 
 inline uint64_t ProfUs() {
+#if defined(_WIN32)
     static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
     return (uint64_t)((double)c.QuadPart * 1000000.0 / (double)f.QuadPart);
+#else
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 }
 
 // Rettangolo letterbox per presentare un contenuto con aspect `srcAspect`

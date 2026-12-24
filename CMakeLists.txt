@@ -34,14 +34,23 @@ endif()
 message(STATUS "WiiRecomp build commit: ${WII_BUILD_COMMIT}")
 add_compile_definitions(WII_BUILD_COMMIT=${WII_BUILD_COMMIT})
 
-if(MINGW)
-    # Static runtime so the built .exe files do not need MinGW DLLs on the user machine.
-    add_link_options(-static -static-libgcc -static-libstdc++)
-    set(WII_XINPUT xinput1_4)
-    set(WII_XAUDIO2 xaudio2_8)
+if(WIN32)
+    if(MINGW)
+        # Static runtime so the built .exe files do not need MinGW DLLs on the user machine.
+        add_link_options(-static -static-libgcc -static-libstdc++)
+        set(WII_XINPUT xinput1_4)
+        set(WII_XAUDIO2 xaudio2_8)
+    else()
+        set(WII_XINPUT xinput)
+        set(WII_XAUDIO2 xaudio2)
+    endif()
+    set(WII_PLATFORM_LIBS bcrypt)
 else()
-    set(WII_XINPUT xinput)
-    set(WII_XAUDIO2 xaudio2)
+    # Linux/Ubuntu: OpenSSL (AES-CBC WBFS), SDL2 (input/finestra/audio), pthreads.
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    find_package(SDL2 REQUIRED)
+    set(WII_PLATFORM_LIBS OpenSSL::Crypto Threads::Threads SDL2::SDL2)
 endif()
 
 # 1. Tool CLI di Ricompilazione Statica AOT (eseguibile da sviluppatore)
@@ -49,7 +58,11 @@ add_executable(wiirecomp
     src/recompiler/main.cpp
     src/recompiler/cli_main.cpp
 )
-target_link_libraries(wiirecomp PRIVATE bcrypt)
+if(WIN32)
+    target_link_libraries(wiirecomp PRIVATE bcrypt)
+else()
+    target_link_libraries(wiirecomp PRIVATE ${WII_PLATFORM_LIBS})
+endif()
 if(MSVC)
     target_compile_options(wiirecomp PRIVATE /MP)
 endif()
@@ -57,11 +70,15 @@ endif()
 # 2. Libreria Runtime Nativo Windows
 add_library(WiiNativeRuntime INTERFACE)
 target_include_directories(WiiNativeRuntime INTERFACE include)
-target_link_libraries(WiiNativeRuntime INTERFACE bcrypt)
+if(WIN32)
+    target_link_libraries(WiiNativeRuntime INTERFACE bcrypt)
+else()
+    target_link_libraries(WiiNativeRuntime INTERFACE ${WII_PLATFORM_LIBS})
+endif()
 
 # 3. Target del Gioco Finale Nativo (Windows Win32 / DirectX 12)
 # Quando 'recompiled_game.cpp' viene generato da wiirecomp, questo target produce Game_Native.exe
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game.cpp")
     # Il ricompilatore puo' suddividere il codice generato in piu' TU
     # (recompiled_game_1.cpp, ...) compilabili in parallelo su tutti i core.
     file(GLOB RECOMPILED_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game*.cpp")
@@ -105,6 +122,7 @@ endif()
 
 # 4. Interfaccia Grafica della Ricompilazione Statica (Studio)
 # Include lo stesso motore del CLI: un solo eseguibile fa da GUI e da ricompilatore.
+if(WIN32)
 add_executable(WiiRecomp_Studio WIN32
     src/gui/main_gui.cpp
     src/recompiler/main.cpp
@@ -145,6 +163,7 @@ target_link_libraries(WiiRecomp_Studio PRIVATE
     dwmapi
     shell32
 )
+endif()
 
 # 5. Test di regressione (REL loader, Wiimote feedback, asset, IOS, audio AX)
 option(WII_BUILD_TESTS "Build regression tests" ON)
@@ -153,13 +172,20 @@ if(WII_BUILD_TESTS)
 
     add_executable(test_rel_loader tests/test_rel_loader.cpp)
     target_include_directories(test_rel_loader PRIVATE include)
+    if(NOT WIN32)
+        target_link_libraries(test_rel_loader PRIVATE ${WII_PLATFORM_LIBS})
+    endif()
     if(MSVC)
         target_compile_options(test_rel_loader PRIVATE /MP)
     endif()
 
     add_executable(test_wiimote_feedback tests/test_wiimote_feedback.cpp)
     target_include_directories(test_wiimote_feedback PRIVATE include)
-    target_link_libraries(test_wiimote_feedback PRIVATE bcrypt ${WII_XINPUT})
+    if(WIN32)
+        target_link_libraries(test_wiimote_feedback PRIVATE bcrypt ${WII_XINPUT})
+    else()
+        target_link_libraries(test_wiimote_feedback PRIVATE ${WII_PLATFORM_LIBS})
+    endif()
     if(MSVC)
         target_compile_options(test_wiimote_feedback PRIVATE /MP)
     endif()
@@ -167,26 +193,43 @@ if(WII_BUILD_TESTS)
 
     add_executable(test_asset_formats tests/test_asset_formats.cpp)
     target_include_directories(test_asset_formats PRIVATE include)
+    if(NOT WIN32)
+        target_link_libraries(test_asset_formats PRIVATE ${WII_PLATFORM_LIBS})
+    endif()
     add_test(NAME asset_formats COMMAND test_asset_formats)
 
     add_executable(test_system_ios tests/test_system_ios.cpp)
     target_include_directories(test_system_ios PRIVATE include)
-    target_link_libraries(test_system_ios PRIVATE bcrypt ${WII_XINPUT})
+    if(WIN32)
+        target_link_libraries(test_system_ios PRIVATE bcrypt ${WII_XINPUT})
+    else()
+        target_link_libraries(test_system_ios PRIVATE ${WII_PLATFORM_LIBS})
+    endif()
     add_test(NAME system_ios COMMAND test_system_ios)
 
     add_executable(test_audio_ax tests/test_audio_ax.cpp)
     target_include_directories(test_audio_ax PRIVATE include)
-    target_link_libraries(test_audio_ax PRIVATE bcrypt ${WII_XINPUT})
+    if(WIN32)
+        target_link_libraries(test_audio_ax PRIVATE bcrypt ${WII_XINPUT})
+    else()
+        target_link_libraries(test_audio_ax PRIVATE ${WII_PLATFORM_LIBS})
+    endif()
     add_test(NAME audio_ax COMMAND test_audio_ax)
 
     # Fedelta' visiva GX: dithering RGBA6 e filtro texture bilineare.
     add_executable(test_gx_visual tests/test_gx_visual.cpp)
     target_include_directories(test_gx_visual PRIVATE include)
+    if(NOT WIN32)
+        target_link_libraries(test_gx_visual PRIVATE ${WII_PLATFORM_LIBS})
+    endif()
     add_test(NAME gx_visual COMMAND test_gx_visual)
 
     # Coerenza degli hook libc risolti per firma (cluster heap tutto HLE o tutto guest).
     add_executable(test_libogc_resolver tests/test_libogc_resolver.cpp)
     target_include_directories(test_libogc_resolver PRIVATE include)
+    if(NOT WIN32)
+        target_link_libraries(test_libogc_resolver PRIVATE ${WII_PLATFORM_LIBS})
+    endif()
     add_test(NAME libogc_resolver COMMAND test_libogc_resolver)
 
     # Compile-only check: rel_runtime.hpp must stay compatible with wii_runtime.hpp.

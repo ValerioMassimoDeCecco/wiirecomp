@@ -406,7 +406,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     out << "#ifndef NOMINMAX\n";
     out << "#define NOMINMAX\n";
     out << "#endif\n";
-    out << "#include <windows.h>\n";
+    out << "#include \"wii_platform.hpp\"\n";
     out << "#include <iostream>\n";
     out << "#include <string>\n";
     out << "#include <cstdlib>\n";
@@ -1133,7 +1133,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
             "#ifndef NOMINMAX\n"
             "#define NOMINMAX\n"
             "#endif\n"
-            "#include <windows.h>\n"
+            "#include \"wii_platform.hpp\"\n"
             "#include <iostream>\n"
             "#include <string>\n"
             "#include <cstdlib>\n"

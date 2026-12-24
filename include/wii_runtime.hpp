@@ -15,6 +15,7 @@
 #include <iostream>
 #include <mutex>
 #include "wii_types.hpp"
+#include "wii_fiber.hpp"
 #include "gx_fifo.hpp"
 #include "ios_ipc.hpp"
 #include "dol_loader.hpp"
@@ -242,7 +243,7 @@ public:
 
     // Supporto multi-threading OSThread cooperativo tramite Win32 Fibers
     struct GuestFiber {
-        LPVOID handle = nullptr;
+        WiiFiber handle = nullptr;
         uint32_t startPc = 0;
         bool parkedInIdle = false;
         uint32_t resumePc = 0;
@@ -265,8 +266,8 @@ public:
             c->fpscr = it->second.fpscr;
         }
     }
-    LPVOID bootFiber = nullptr;
-    LPVOID idleFiber = nullptr;
+    WiiFiber bootFiber = nullptr;
+    WiiFiber idleFiber = nullptr;
     uint32_t activeGuestThread = 0;
     // true quando un DOL e' stato caricato: gli IRQ hardware (VI retrace, decrementer,
     // IPC) vanno consegnati anche senza disco, altrimenti VIDEO_WaitVSync non ritorna mai.
@@ -283,7 +284,7 @@ public:
 
     void EnsureBootFiber() {
         if (!bootFiber) {
-            bootFiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
+            bootFiber = WiiFiberIsThreadAFiber() ? WiiFiberCurrent() : WiiFiberConvertThreadToFiber(nullptr);
         }
     }
     void EnsureIdleFiber();
@@ -742,7 +743,7 @@ public:
     }
 
     WII_NOINLINE void MaybeBootstrapBootFiber(uint32_t val) {
-        if (val != 0 && fibers.empty() && GetCurrentFiber() != idleFiber) {
+        if (val != 0 && fibers.empty() && WiiFiberCurrent() != idleFiber) {
             EnsureBootFiber();
             activeGuestThread = val;
             fibers[val] = GuestFiber{ bootFiber, 0, false, 0 };
@@ -2449,15 +2450,15 @@ inline void NativeWiiRuntime::Write8Slow(uint32_t addr, uint8_t val) {
 extern NativeWiiRuntime g_Memory;
 extern PPCContext g_GameContext;
 
-inline void CALLBACK GuestFiberTrampoline(LPVOID) {
+inline void GuestFiberTrampoline(void*) {
     uint32_t startPc = g_Memory.pendingFiberStartPc;
     g_Memory.DispatchIndirectBranch(&g_GameContext, startPc);
-    if (g_Memory.bootFiber && GetCurrentFiber() != g_Memory.bootFiber) {
-        SwitchToFiber(g_Memory.bootFiber);
+    if (g_Memory.bootFiber && WiiFiberCurrent() != g_Memory.bootFiber) {
+        WiiFiberSwitch(g_Memory.bootFiber);
     }
 }
 
-inline void CALLBACK GuestIdleFiberTrampoline(LPVOID) {
+inline void GuestIdleFiberTrampoline(void*) {
     while (true) {
         g_GameContext.msr |= 0x8000u;
         if (g_Memory.idleResumePc != 0) {
@@ -2482,7 +2483,7 @@ inline void CALLBACK GuestIdleFiberTrampoline(LPVOID) {
 
 inline void NativeWiiRuntime::EnsureIdleFiber() {
     if (!idleFiber) {
-        idleFiber = CreateFiber(2 * 1024 * 1024, GuestIdleFiberTrampoline, nullptr);
+        idleFiber = WiiFiberCreate(GuestIdleFiberTrampoline, nullptr);
     }
 }
 
@@ -2719,18 +2720,18 @@ inline void PPC_SetMSR(PPCContext* ctx, uint32_t newMsr) {
     uint32_t oldMsr = ctx->msr;
     ctx->msr = newMsr;
     if ((newMsr & 0x8000u) && g_Memory.disc.isOpen && g_Memory.Read32(0x800000E4u) == 0u &&
-        g_Memory.activeGuestThread != 0 && GetCurrentFiber() != g_Memory.idleFiber) {
+        g_Memory.activeGuestThread != 0 && WiiFiberCurrent() != g_Memory.idleFiber) {
         uint32_t sleepingThread = g_Memory.activeGuestThread;
         g_Memory.EnsureBootFiber();
         g_Memory.EnsureIdleFiber();
         if (g_Memory.idleFiber) {
             g_Memory.SaveFiberFpu(sleepingThread, ctx);
-            g_Memory.fibers[sleepingThread].handle = GetCurrentFiber();
+            g_Memory.fibers[sleepingThread].handle = WiiFiberCurrent();
             g_Memory.fibers[sleepingThread].parkedInIdle = true;
             g_Memory.idleResumePc = ctx->lr;
             g_Memory.activeGuestThread = 0;
             g_Memory.deliveringIrq = false;
-            SwitchToFiber(g_Memory.idleFiber);
+            WiiFiberSwitch(g_Memory.idleFiber);
             g_Memory.fibers[sleepingThread].parkedInIdle = false;
             g_Memory.wokeResumePc = g_Memory.fibers[sleepingThread].resumePc;
             g_Memory.wokeFromIdle = true;
@@ -2771,21 +2772,21 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
             g_Memory.EnsureBootFiber();
             uint32_t prevThread = g_Memory.activeGuestThread;
             if (prevThread != 0 && prevThread != newThread && !g_Memory.fibers.count(prevThread)) {
-                g_Memory.fibers[prevThread] = { GetCurrentFiber(), 0, false, 0 };
+                g_Memory.fibers[prevThread] = { WiiFiberCurrent(), 0, false, 0 };
             }
             g_Memory.activeGuestThread = newThread;
             g_Memory.deliveringIrq = false;
             auto it = g_Memory.fibers.find(newThread);
             if (it == g_Memory.fibers.end() || it->second.handle == nullptr) {
                 g_Memory.pendingFiberStartPc = targetPc;
-                LPVOID nf = CreateFiber(2 * 1024 * 1024, GuestFiberTrampoline, nullptr);
+                WiiFiber nf = WiiFiberCreate(GuestFiberTrampoline, nullptr);
                 if (nf) {
                     g_Memory.fibers[newThread] = { nf, targetPc, false, 0 };
                     it = g_Memory.fibers.find(newThread);
                 }
             }
-            if (it != g_Memory.fibers.end() && it->second.handle && it->second.handle != GetCurrentFiber()) {
-                SwitchToFiber(it->second.handle);
+            if (it != g_Memory.fibers.end() && it->second.handle && it->second.handle != WiiFiberCurrent()) {
+                WiiFiberSwitch(it->second.handle);
                 // Ripresi: l'epilogo dell'altro thread ha ricaricato i nostri registri.
                 g_Memory.rfiUnwind = true;
                 return;
@@ -2800,7 +2801,7 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
         bool wasIdle = (prevThread == 0);
         if (prevThread != 0) {
             if (!g_Memory.fibers.count(prevThread)) {
-                g_Memory.fibers[prevThread] = { GetCurrentFiber(), 0, false, 0 };
+                g_Memory.fibers[prevThread] = { WiiFiberCurrent(), 0, false, 0 };
             }
             // If deliveringIrq is active, preIrqThread's clean pre-IRQ FPU was already saved before 0x80000500/900
             if (!g_Memory.deliveringIrq) {
@@ -2818,7 +2819,7 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
                 Log("[FIBER] switch " + HexStr(prevThread) + " -> " + HexStr(curOsThread) + " srr0=" + HexStr(targetPc));
             }
             g_Memory.RestoreFiberFpu(curOsThread, ctx);
-            SwitchToFiber(it->second.handle);
+            WiiFiberSwitch(it->second.handle);
         } else {
             static int s_fiberCreateLog = 0;
             if (s_fiberCreateLog < 32) {
@@ -2828,10 +2829,10 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
             std::memset(ctx->f, 0, sizeof(ctx->f));
             ctx->fpscr = 0;
             g_Memory.pendingFiberStartPc = targetPc;
-            LPVOID nf = CreateFiber(2 * 1024 * 1024, GuestFiberTrampoline, nullptr);
+            WiiFiber nf = WiiFiberCreate(GuestFiberTrampoline, nullptr);
             if (nf) {
                 g_Memory.fibers[curOsThread] = { nf, targetPc, false, 0 };
-                SwitchToFiber(nf);
+                WiiFiberSwitch(nf);
             }
         }
         if (wasIdle || g_GameContext.pc == MAGIC_IRQ_RETURN) {

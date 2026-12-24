@@ -2,8 +2,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "wii_platform.hpp"
+#if defined(_WIN32)
 #include <bcrypt.h>
+#else
+#include <cstdio>
+#include <openssl/evp.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -15,7 +20,9 @@
 #include <iostream>
 #include "wii_types.hpp"
 
+#if defined(_WIN32)
 #pragma comment(lib, "bcrypt.lib")
+#endif
 
 namespace WiiPort {
 
@@ -57,10 +64,34 @@ public:
     std::vector<uint8_t> fstData;
 
 private:
+#if defined(_WIN32)
     HANDLE fileHandle = INVALID_HANDLE_VALUE;
     BCRYPT_ALG_HANDLE aesAlg = nullptr;
     BCRYPT_KEY_HANDLE aesKey = nullptr;
+#else
+    FILE* fileHandle = nullptr;
+    std::vector<uint8_t> persistentAesKey;
+    bool hasAesKey = false;
+#endif
     mutable std::mutex ioMutex;
+
+    bool HasAesKey() const {
+#if defined(_WIN32)
+        return aesKey != nullptr;
+#else
+        return hasAesKey && persistentAesKey.size() == 16;
+#endif
+    }
+
+    void DestroyAes() {
+#if defined(_WIN32)
+        if (aesKey) { BCryptDestroyKey(aesKey); aesKey = nullptr; }
+        if (aesAlg) { BCryptCloseAlgorithmProvider(aesAlg, 0); aesAlg = nullptr; }
+#else
+        persistentAesKey.clear();
+        hasAesKey = false;
+#endif
+    }
 
     // Cache cluster decifrati (indice cluster -> 0x7C00 byte)
     mutable std::unordered_map<uint64_t, std::vector<uint8_t>> clusterCache;
@@ -75,6 +106,7 @@ private:
     }
 
     bool RawFileRead(uint64_t offset, void* dst, uint32_t size) const {
+#if defined(_WIN32)
         if (fileHandle == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER li;
         li.QuadPart = (LONGLONG)offset;
@@ -91,8 +123,21 @@ private:
             totalRead += (uint32_t)got;
         }
         return true;
+#else
+        if (!fileHandle) return false;
+        if (fseeko(fileHandle, (off_t)offset, SEEK_SET) != 0) return false;
+        uint8_t* out = reinterpret_cast<uint8_t*>(dst);
+        uint32_t totalRead = 0;
+        while (totalRead < size) {
+            size_t got = std::fread(out + totalRead, 1, (size_t)(size - totalRead), fileHandle);
+            if (got == 0) return false;
+            totalRead += (uint32_t)got;
+        }
+        return true;
+#endif
     }
 
+#if defined(_WIN32)
     static bool AesCbcDecryptOneShot(const uint8_t key[16], const uint8_t ivIn[16], const uint8_t* src, uint8_t* dst, uint32_t len) {
         BCRYPT_ALG_HANDLE hAlg = nullptr;
         BCRYPT_KEY_HANDLE hKey = nullptr;
@@ -120,6 +165,39 @@ private:
         if (BCryptGenerateSymmetricKey(aesAlg, &aesKey, nullptr, 0, const_cast<PUCHAR>(key), 16, 0) != 0) return false;
         return true;
     }
+
+    bool DecryptAesCbc(const uint8_t* src, const uint8_t ivIn[16], uint8_t* dst, uint32_t len) const {
+        if (!aesKey) return false;
+        uint8_t iv[16];
+        std::memcpy(iv, ivIn, 16);
+        ULONG outLen = 0;
+        return BCryptDecrypt(aesKey, const_cast<PUCHAR>(src), (ULONG)len, nullptr,
+                             iv, 16, dst, (ULONG)len, &outLen, 0) == 0;
+    }
+#else
+    static bool AesCbcDecryptOneShot(const uint8_t key[16], const uint8_t ivIn[16], const uint8_t* src, uint8_t* dst, uint32_t len) {
+        EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+        if (!ctx) return false;
+        int outLen = 0, finalLen = 0;
+        bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr, key, ivIn) == 1;
+        if (ok) ok = EVP_CIPHER_CTX_set_padding(ctx, 0) == 1;
+        if (ok) ok = EVP_DecryptUpdate(ctx, dst, &outLen, src, (int)len) == 1;
+        if (ok) ok = EVP_DecryptFinal_ex(ctx, dst + outLen, &finalLen) == 1;
+        EVP_CIPHER_CTX_free(ctx);
+        return ok && (uint32_t)(outLen + finalLen) == len;
+    }
+
+    bool InitPersistentAesKey(const uint8_t key[16]) {
+        persistentAesKey.assign(key, key + 16);
+        hasAesKey = (persistentAesKey.size() == 16);
+        return hasAesKey;
+    }
+
+    bool DecryptAesCbc(const uint8_t* src, const uint8_t ivIn[16], uint8_t* dst, uint32_t len) const {
+        if (!HasAesKey()) return false;
+        return AesCbcDecryptOneShot(persistentAesKey.data(), ivIn, src, dst, len);
+    }
+#endif
 
     bool ReadDiscInternal(uint64_t discOffset, void* dst, uint32_t size) const {
         if (!isWbfs) {
@@ -158,12 +236,10 @@ private:
         }
 
         std::vector<uint8_t> dec(CLUSTER_DATA_SIZE, 0);
-        if (isPartitionEncrypted && aesKey) {
+        if (isPartitionEncrypted && HasAesKey()) {
             uint8_t iv[16];
             std::memcpy(iv, raw.data() + 0x3D0, 16);
-            ULONG outLen = 0;
-            if (BCryptDecrypt(aesKey, raw.data() + CLUSTER_HASH_SIZE, (ULONG)CLUSTER_DATA_SIZE,
-                              nullptr, iv, 16, dec.data(), (ULONG)CLUSTER_DATA_SIZE, &outLen, 0) != 0) {
+            if (!DecryptAesCbc(raw.data() + CLUSTER_HASH_SIZE, iv, dec.data(), (uint32_t)CLUSTER_DATA_SIZE)) {
                 return nullptr;
             }
         } else {
@@ -190,13 +266,22 @@ public:
         if (low.size() >= 5 && low.substr(low.size() - 5) == ".wbfs") return true;
         if (low.size() >= 4 && low.substr(low.size() - 4) == ".iso")  return true;
 
+        uint8_t hdr[0x24] = {};
+        size_t got = 0;
+#if defined(_WIN32)
         HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
-        uint8_t hdr[0x24] = {};
-        DWORD got = 0;
-        BOOL ok = ::ReadFile(h, hdr, sizeof(hdr), &got, nullptr);
+        DWORD dwGot = 0;
+        BOOL ok = ::ReadFile(h, hdr, sizeof(hdr), &dwGot, nullptr);
         CloseHandle(h);
-        if (!ok || got < 0x20) return false;
+        got = ok ? (size_t)dwGot : 0;
+#else
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        got = std::fread(hdr, 1, sizeof(hdr), f);
+        std::fclose(f);
+#endif
+        if (got < 0x20) return false;
         if (std::memcmp(hdr, "WBFS", 4) == 0) return true;
         if (ReadBE32(hdr + 0x18) == 0x5D1C9EA3u || ReadBE32(hdr + 0x1C) == 0xC2339F3Du) return true;
         return false;
@@ -213,17 +298,25 @@ public:
         clusterLru.clear();
         bootAndBi2.clear();
         fstData.clear();
-        if (aesKey) { BCryptDestroyKey(aesKey); aesKey = nullptr; }
-        if (aesAlg) { BCryptCloseAlgorithmProvider(aesAlg, 0); aesAlg = nullptr; }
+        DestroyAes();
+#if defined(_WIN32)
         if (fileHandle != INVALID_HANDLE_VALUE) { CloseHandle(fileHandle); fileHandle = INVALID_HANDLE_VALUE; }
+#else
+        if (fileHandle) { std::fclose(fileHandle); fileHandle = nullptr; }
+#endif
     }
 
     bool Open(const std::string& path) {
         Close();
         std::lock_guard<std::mutex> lock(ioMutex);
 
+#if defined(_WIN32)
         HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
+#else
+        FILE* h = std::fopen(path.c_str(), "rb");
+        if (!h) {
+#endif
             std::cerr << "[DISC] Impossibile aprire immagine disco: " << path << "\n";
             Log("[DISC] Impossibile aprire immagine disco: " + path);
             return false;

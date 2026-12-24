@@ -2,14 +2,18 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "wii_platform.hpp"
+#if defined(_WIN32)
 #include <xinput.h>
+#pragma comment(lib, "xinput.lib")
+#else
+#include <SDL.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string>
-
-#pragma comment(lib, "xinput.lib")
+#include <algorithm>
 
 namespace WiiPort {
 
@@ -72,7 +76,11 @@ struct VirtualWiimoteState {
 };
 
 inline std::wstring FormatWiimoteWindowTitle(uint8_t leds, bool rumble) {
+#if defined(_WIN32)
     std::wstring title = L"Wii Game - Native Windows Port (DirectX 12) [LED: ";
+#else
+    std::wstring title = L"Wii Game - Native Linux Port (SDL2) [LED: ";
+#endif
     for (int i = 0; i < 4; ++i) {
         title.push_back((leds & (1u << i)) ? L'\u25CF' : L'\u25CB');
     }
@@ -89,12 +97,18 @@ public:
     bool xinputChecked[4]{};
     bool xinputConnected[4]{};
     bool appliedRumble[4]{};
+#if !defined(_WIN32)
+    SDL_GameController* sdlPads[4]{};
+    bool sdlSubsystemTried = false;
+    uint32_t sdlLastMouseButtons = 0;
+#endif
 
     bool msgKeys[256]{};
     bool msgMouseL = false;
     bool msgMouseR = false;
     bool msgMouseM = false;
 
+#if defined(_WIN32)
     static DWORD WriteXInputRumble(uint32_t slot, bool enabled) {
         XINPUT_VIBRATION vib{};
         if (enabled) {
@@ -103,6 +117,14 @@ public:
         }
         return XInputSetState((DWORD)slot, &vib);
     }
+#else
+    DWORD WriteXInputRumble(uint32_t slot, bool enabled) {
+        if (slot >= 4u || !sdlPads[slot]) return 1;
+        const Uint16 strength = enabled ? (Uint16)kRumbleMotorSpeed : 0;
+        const int rc = SDL_GameControllerRumble(sdlPads[slot], strength, strength, enabled ? 10000u : 0u);
+        return rc == 0 ? 0u : 1u;
+    }
+#endif
 
     void ApplyFeedback(uint32_t slot, bool rumble, uint8_t leds) {
         if (slot >= 4) return;
@@ -126,6 +148,16 @@ public:
                 appliedRumble[i] = false;
             }
         }
+#if !defined(_WIN32)
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (sdlPads[i]) {
+                SDL_GameControllerClose(sdlPads[i]);
+                sdlPads[i] = nullptr;
+            }
+            xinputChecked[i] = false;
+            xinputConnected[i] = false;
+        }
+#endif
     }
 
     static void ResetSlotInputs(VirtualWiimoteState& s) {
@@ -153,6 +185,7 @@ public:
     }
 
     // Aggiorna lo stato combinando Controller Xbox (XInput 0..3), Tastiera e Mouse di Windows (slot 0)
+#if defined(_WIN32)
     void Poll(HWND hwnd) {
         // 1. Controller 0..3 via XInput
         for (uint32_t slot = 0; slot < 4u; ++slot) {
@@ -343,6 +376,300 @@ public:
         if (st.irY < 0.0f) st.irY = 0.0f;
         if (st.irY > 1.0f) st.irY = 1.0f;
     }
+#else // !_WIN32: backend SDL2 (GameController + tastiera + mouse)
+    static int ScancodeToVk(SDL_Scancode sc) {
+        if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) return 'A' + (sc - SDL_SCANCODE_A);
+        if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) return '1' + (sc - SDL_SCANCODE_1);
+        if (sc == SDL_SCANCODE_0) return '0';
+        if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) return VK_F1 + (sc - SDL_SCANCODE_F1);
+        switch (sc) {
+            case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: return VK_RETURN;
+            case SDL_SCANCODE_BACKSPACE: return VK_BACK;
+            case SDL_SCANCODE_TAB: return VK_TAB;
+            case SDL_SCANCODE_ESCAPE: return VK_ESCAPE;
+            case SDL_SCANCODE_SPACE: return VK_SPACE;
+            case SDL_SCANCODE_LEFT: return VK_LEFT;
+            case SDL_SCANCODE_RIGHT: return VK_RIGHT;
+            case SDL_SCANCODE_UP: return VK_UP;
+            case SDL_SCANCODE_DOWN: return VK_DOWN;
+            case SDL_SCANCODE_HOME: return VK_HOME;
+            case SDL_SCANCODE_END: return VK_END;
+            case SDL_SCANCODE_PAGEUP: return VK_PRIOR;
+            case SDL_SCANCODE_PAGEDOWN: return VK_NEXT;
+            case SDL_SCANCODE_INSERT: return VK_INSERT;
+            case SDL_SCANCODE_DELETE: return VK_DELETE;
+            case SDL_SCANCODE_LSHIFT: return VK_LSHIFT;
+            case SDL_SCANCODE_RSHIFT: return VK_RSHIFT;
+            case SDL_SCANCODE_LCTRL: return VK_LCONTROL;
+            case SDL_SCANCODE_RCTRL: return VK_RCONTROL;
+            case SDL_SCANCODE_LALT: return VK_LMENU;
+            case SDL_SCANCODE_RALT: return VK_RMENU;
+            case SDL_SCANCODE_LGUI: return VK_LWIN;
+            case SDL_SCANCODE_KP_2: return VK_NUMPAD2;
+            case SDL_SCANCODE_KP_4: return VK_NUMPAD4;
+            case SDL_SCANCODE_KP_6: return VK_NUMPAD6;
+            case SDL_SCANCODE_KP_8: return VK_NUMPAD8;
+            default: return 0;
+        }
+    }
+
+    bool IsKeyDown(int vk) const {
+        return (vk >= 0 && vk < 256) ? msgKeys[vk] : false;
+    }
+
+    void EnsureSdlControllers() {
+        if (!sdlSubsystemTried) {
+            sdlSubsystemTried = true;
+            if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) {
+                SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS);
+            }
+        }
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (sdlPads[i] && !SDL_GameControllerGetAttached(sdlPads[i])) {
+                SDL_GameControllerClose(sdlPads[i]);
+                sdlPads[i] = nullptr;
+            }
+        }
+        if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0) return;
+        const int n = SDL_NumJoysticks();
+        for (int j = 0; j < n; ++j) {
+            if (!SDL_IsGameController(j)) continue;
+            bool alreadyOpen = false;
+            for (uint32_t i = 0; i < 4u; ++i) {
+                if (sdlPads[i] && SDL_GameControllerGetJoystick(sdlPads[i]) == SDL_JoystickFromInstanceID(SDL_JoystickGetDeviceInstanceID(j))) {
+                    alreadyOpen = true;
+                    break;
+                }
+            }
+            if (alreadyOpen) continue;
+            uint32_t freeSlot = 4u;
+            for (uint32_t i = 0; i < 4u; ++i) if (!sdlPads[i]) { freeSlot = i; break; }
+            if (freeSlot == 4u) break;
+            sdlPads[freeSlot] = SDL_GameControllerOpen(j);
+        }
+    }
+
+    void Poll(HWND hwnd) {
+        EnsureSdlControllers();
+
+        // 1. Controller 0..3 via SDL_GameController
+        for (uint32_t slot = 0; slot < 4u; ++slot) {
+            auto& s = controllerState[slot];
+            ResetSlotInputs(s);
+            SDL_GameController* pad = sdlPads[slot];
+            if (pad && SDL_GameControllerGetAttached(pad)) {
+                const bool reconnected = !xinputConnected[slot];
+                xinputChecked[slot] = true;
+                xinputConnected[slot] = true;
+                if (reconnected && s.rumble && !appliedRumble[slot]) {
+                    if (WriteXInputRumble(slot, true) == 0) appliedRumble[slot] = true;
+                }
+                auto btn = [&](SDL_GameControllerButton b) -> bool {
+                    return SDL_GameControllerGetButton(pad, b) != 0;
+                };
+                auto axis = [&](SDL_GameControllerAxis a) -> float {
+                    const Sint16 v = SDL_GameControllerGetAxis(pad, a);
+                    return v >= 0 ? (float)v / 32767.0f : (float)v / 32768.0f;
+                };
+                auto trig = [&](SDL_GameControllerAxis a) -> float {
+                    return std::clamp((float)SDL_GameControllerGetAxis(pad, a) / 32767.0f, 0.0f, 1.0f);
+                };
+                const bool bA = btn(SDL_CONTROLLER_BUTTON_A);
+                const bool bB = btn(SDL_CONTROLLER_BUTTON_B);
+                const bool bX = btn(SDL_CONTROLLER_BUTTON_X);
+                const bool bY = btn(SDL_CONTROLLER_BUTTON_Y);
+                const bool bLB = btn(SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
+                const bool bRB = btn(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
+                const float tL = trig(SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+                const float tR = trig(SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+
+                s.btnA      = bA;
+                s.ccBtnB    = bB;
+                s.btnB      = s.ccBtnB || bRB || (tR > 0.12f);
+                s.btn1      = bX;
+                s.btn2      = bY;
+                s.btnX      = s.btn1;
+                s.btnY      = s.btn2;
+                s.btnPlus   = btn(SDL_CONTROLLER_BUTTON_START);
+                s.btnMinus  = btn(SDL_CONTROLLER_BUTTON_BACK);
+                s.btnHome   = bLB && bRB;
+
+                s.dpadUp    = btn(SDL_CONTROLLER_BUTTON_DPAD_UP);
+                s.dpadDown  = btn(SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+                s.dpadLeft  = btn(SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+                s.dpadRight = btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+
+                const float lx = axis(SDL_CONTROLLER_AXIS_LEFTX);
+                const float ly = -axis(SDL_CONTROLLER_AXIS_LEFTY);
+                if (fabs(lx) > 0.12f) s.nunchukStickX = lx;
+                if (fabs(ly) > 0.12f) s.nunchukStickY = ly;
+
+                s.btnC     = bLB;
+                s.btnZ     = tL > 0.12f;
+                s.triggerL = tL;
+                s.triggerR = tR;
+                s.btnL     = tL > 0.5f;
+                s.btnR     = tR > 0.5f;
+                s.btnZL    = bLB;
+                s.btnZR    = bRB;
+
+                const float rx = axis(SDL_CONTROLLER_AXIS_RIGHTX);
+                const float ry = -axis(SDL_CONTROLLER_AXIS_RIGHTY);
+                if (fabs(rx) > 0.15f) s.rightStickX = rx;
+                if (fabs(ry) > 0.15f) s.rightStickY = ry;
+                if (slot == 0u && (fabs(rx) > 0.2f || fabs(ry) > 0.2f)) {
+                    s.irX += rx * 0.02f;
+                    s.irY -= ry * 0.02f;
+                }
+
+                s.gyroRoll = s.rightStickX * 300.0f;
+                s.gyroPitch = s.rightStickY * 300.0f;
+                s.gyroYaw = -s.rightStickX * 200.0f;
+                TiltAccel(s.rightStickX, s.rightStickY, s.accelX, s.accelY, s.accelZ);
+                TiltAccel(s.nunchukStickX, s.nunchukStickY, s.nunchukAccelX, s.nunchukAccelY, s.nunchukAccelZ);
+            } else {
+                xinputChecked[slot] = true;
+                xinputConnected[slot] = false;
+                appliedRumble[slot] = false;
+            }
+        }
+
+        auto& st = controllerState[0];
+
+        // 2. Tastiera via SDL_GetKeyboardState -> codici VK in msgKeys
+        for (bool& k : msgKeys) k = false;
+        if (const Uint8* keys = SDL_GetKeyboardState(nullptr)) {
+            const int numKeys = SDL_NUM_SCANCODES;
+            for (int sc = 0; sc < numKeys; ++sc) {
+                if (!keys[sc]) continue;
+                const int vk = ScancodeToVk((SDL_Scancode)sc);
+                if (vk >= 0 && vk < 256) msgKeys[vk] = true;
+            }
+        }
+        auto keyDown = [&](int vk) -> bool {
+            return IsKeyDown(vk);
+        };
+
+        if (keyDown(VK_RETURN) || keyDown(VK_SPACE) || keyDown('K')) st.btnA = true;
+        if (keyDown(VK_BACK) || keyDown(VK_RSHIFT) || keyDown('L') || keyDown('B')) { st.btnB = true; st.ccBtnB = true; }
+        if (keyDown('Q') || keyDown('U') || keyDown('1')) { st.btn1 = true; st.btnX = true; }
+        if (keyDown('E') || keyDown('I') || keyDown('2')) { st.btn2 = true; st.btnY = true; }
+        if (keyDown('P') || keyDown('M') || keyDown(VK_F1)) st.btnPlus = true;
+        if (keyDown(VK_TAB)) st.btnMinus = true;
+        if (keyDown(VK_ESCAPE) || keyDown('H')) st.btnHome = true;
+
+        if (keyDown(VK_UP))    st.dpadUp = true;
+        if (keyDown(VK_DOWN))  st.dpadDown = true;
+        if (keyDown(VK_LEFT))  st.dpadLeft = true;
+        if (keyDown(VK_RIGHT)) st.dpadRight = true;
+
+        if (keyDown('A')) st.nunchukStickX = -1.0f;
+        if (keyDown('D')) st.nunchukStickX =  1.0f;
+        if (keyDown('W')) st.nunchukStickY =  1.0f;
+        if (keyDown('S')) st.nunchukStickY = -1.0f;
+
+        if (keyDown(VK_NUMPAD4)) st.rightStickX = -1.0f;
+        if (keyDown(VK_NUMPAD6)) st.rightStickX =  1.0f;
+        if (keyDown(VK_NUMPAD8)) st.rightStickY =  1.0f;
+        if (keyDown(VK_NUMPAD2)) st.rightStickY = -1.0f;
+
+        if (keyDown(VK_LSHIFT) || keyDown('C')) { st.btnC = true; st.btnL = true; if (st.triggerL < 1.0f) st.triggerL = 1.0f; }
+        if (keyDown(VK_CONTROL) || keyDown('Z')) { st.btnZ = true; st.btnR = true; if (st.triggerR < 1.0f) st.triggerR = 1.0f; }
+        if (keyDown('R')) st.btnZL = true;
+        if (keyDown('F')) st.btnZR = true;
+
+        // 3. Mouse via SDL (relativo alla finestra SDL passata come HWND)
+        static int prevMouseX = INT32_MIN, prevMouseY = INT32_MIN;
+        static float prevMxF = 0.5f, prevMyF = 0.5f;
+        static float shakeX = 0.0f, shakeY = 0.0f;
+        bool mouseInside = false;
+        Uint32 mouseButtons = 0;
+        if (hwnd) {
+            SDL_Window* win = reinterpret_cast<SDL_Window*>(hwnd);
+            const Uint32 focusFlags = SDL_GetWindowFlags(win);
+            (void)focusFlags;
+            int wx = 0, wy = 0, ww = 0, wh = 0;
+            SDL_GetWindowPosition(win, &wx, &wy);
+            SDL_GetWindowSize(win, &ww, &wh);
+            int gx = 0, gy = 0;
+            mouseButtons = SDL_GetGlobalMouseState(&gx, &gy);
+            if (SDL_GetMouseFocus() == win) {
+                int mxRaw = 0, myRaw = 0;
+                mouseButtons = SDL_GetMouseState(&mxRaw, &myRaw);
+                if (ww > 0 && wh > 0) {
+                    const float mx = (float)mxRaw / (float)ww;
+                    const float my = (float)myRaw / (float)wh;
+                    if (mx >= 0.0f && mx <= 1.0f && my >= 0.0f && my <= 1.0f) {
+                        mouseInside = true;
+                        if (prevMouseX == INT32_MIN) {
+                            prevMouseX = mxRaw;
+                            prevMouseY = myRaw;
+                        } else if (mxRaw != prevMouseX || myRaw != prevMouseY || msgMouseL || msgMouseR) {
+                            prevMouseX = mxRaw;
+                            prevMouseY = myRaw;
+                            st.irX = mx;
+                            st.irY = my;
+                            const float dx = mx - prevMxF;
+                            const float dy = my - prevMyF;
+                            st.gyroYaw = std::clamp(-dx * 1200.0f, -900.0f, 900.0f);
+                            st.gyroPitch = std::clamp(dy * 1200.0f, -900.0f, 900.0f);
+                            st.gyroRoll = std::clamp(-dx * 600.0f, -600.0f, 600.0f);
+                            const float speed = std::sqrt(dx * dx + dy * dy);
+                            if (speed > 0.06f) {
+                                shakeX = std::clamp(dx * 6.0f, -1.5f, 1.5f);
+                                shakeY = std::clamp(-dy * 6.0f, -1.5f, 1.5f);
+                            }
+                            prevMxF = mx;
+                            prevMyF = my;
+                        }
+                    } else {
+                        prevMouseX = mxRaw;
+                        prevMouseY = myRaw;
+                    }
+                }
+            }
+        }
+        const bool mLeft   = msgMouseL || ((mouseButtons & SDL_BUTTON_LMASK) != 0);
+        const bool mRight  = msgMouseR || ((mouseButtons & SDL_BUTTON_RMASK) != 0);
+        const bool mMiddle = msgMouseM || ((mouseButtons & SDL_BUTTON_MMASK) != 0);
+        const bool mX1     = (mouseButtons & SDL_BUTTON_X1MASK) != 0;
+        const bool mX2     = (mouseButtons & SDL_BUTTON_X2MASK) != 0;
+        if (mLeft) st.btnA = true;
+        if (mRight) { st.btnB = true; st.ccBtnB = true; }
+        if (mMiddle) st.btnPlus = true;
+        if (mouseInside && mX1) st.btnZ = true;
+        if (mouseInside && mX2) st.btnC = true;
+
+        // Accelerometro slot 0: inclinazione dalla posizione IR + shake decadente
+        {
+            float ax, ay, az;
+            TiltAccel((0.5f - st.irX) * 1.4f, (st.irY - 0.5f) * 1.4f, ax, ay, az);
+            shakeX *= 0.75f;
+            shakeY *= 0.75f;
+            st.accelX = std::clamp(ax + shakeX, -2.0f, 2.0f);
+            st.accelY = std::clamp(ay + shakeY, -2.0f, 2.0f);
+            st.accelZ = std::max(0.0f, az - std::fabs(shakeX) * 0.2f);
+            TiltAccel(st.nunchukStickX, st.nunchukStickY, st.nunchukAccelX, st.nunchukAccelY, st.nunchukAccelZ);
+        }
+
+        if (st.nunchukStickX < -1.0f) st.nunchukStickX = -1.0f;
+        if (st.nunchukStickX >  1.0f) st.nunchukStickX =  1.0f;
+        if (st.nunchukStickY < -1.0f) st.nunchukStickY = -1.0f;
+        if (st.nunchukStickY >  1.0f) st.nunchukStickY =  1.0f;
+        if (st.rightStickX < -1.0f) st.rightStickX = -1.0f;
+        if (st.rightStickX >  1.0f) st.rightStickX =  1.0f;
+        if (st.rightStickY < -1.0f) st.rightStickY = -1.0f;
+        if (st.rightStickY >  1.0f) st.rightStickY =  1.0f;
+        if (st.triggerL < 0.0f) st.triggerL = 0.0f;
+        if (st.triggerL > 1.0f) st.triggerL = 1.0f;
+        if (st.triggerR < 0.0f) st.triggerR = 0.0f;
+        if (st.triggerR > 1.0f) st.triggerR = 1.0f;
+        if (st.irX < 0.0f) st.irX = 0.0f;
+        if (st.irX > 1.0f) st.irX = 1.0f;
+        if (st.irY < 0.0f) st.irY = 0.0f;
+        if (st.irY > 1.0f) st.irY = 1.0f;
+    }
+#endif
 };
 
 } // namespace WiiPort

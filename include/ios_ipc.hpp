@@ -19,6 +19,16 @@
 #include <map>
 #include <mutex>
 #include "wii_types.hpp"
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include "wbfs_reader.hpp"
 #include "mii_data.hpp"
 
@@ -2883,8 +2893,9 @@ private:
 };
 
 // =============================================================================
-// Winsock2 caricato a runtime via LoadLibrary: evita i conflitti di header
-// tra winsock.h (v1, incluso da windows.h) e winsock2.h in questa TU.
+// Stack socket IOS: su Windows Winsock2 caricato a runtime via LoadLibrary
+// (evita conflitti tra winsock.h e winsock2.h); su Linux API POSIX con la stessa
+// tabella di funzioni e gli stessi codici errore WSA usati da DeviceNetIPTop.
 // =============================================================================
 struct WinsockApi {
     using SockT = uintptr_t;
@@ -2940,6 +2951,7 @@ struct WinsockApi {
     void (*pFreeAddrInfo)(AddrInfo*) = nullptr;
     HostEnt* (*pGetHostByName)(const char*) = nullptr;
 
+#if defined(_WIN32)
     WinsockApi() {
         HMODULE h = LoadLibraryA("ws2_32.dll");
         if (!h) return;
@@ -2968,6 +2980,250 @@ struct WinsockApi {
         static uint8_t wsaBuf[1024];
         ready = (pWSAStartup(0x0202, wsaBuf) == 0);
     }
+#else
+    static inline thread_local int tls_lastError = 0;
+
+    static int MapErrno(int e) {
+        switch (e) {
+            case EAGAIN: return 10035;          // WSAEWOULDBLOCK (== EWOULDBLOCK su Linux)
+            case EINPROGRESS: return 10036;     // WSAEINPROGRESS
+            case EALREADY: return 10037;        // WSAEALREADY
+            case ENOTSOCK: return 10038;        // WSAENOTSOCK
+            case EDESTADDRREQ: return 10039;    // WSAEDESTADDRREQ
+            case EMSGSIZE: return 10040;        // WSAEMSGSIZE
+            case EPROTOTYPE: return 10041;      // WSAEPROTOTYPE
+            case ENOPROTOOPT: return 10042;     // WSAENOPROTOOPT
+            case EPROTONOSUPPORT: return 10043; // WSAEPROTONOSUPPORT
+            case EOPNOTSUPP: return 10045;      // WSAEOPNOTSUPP
+            case EAFNOSUPPORT: return 10047;    // WSAEAFNOSUPPORT
+            case EADDRINUSE: return 10048;      // WSAEADDRINUSE
+            case EADDRNOTAVAIL: return 10049;   // WSAEADDRNOTAVAIL
+            case ENETDOWN: return 10050;        // WSAENETDOWN
+            case ENETUNREACH: return 10051;     // WSAENETUNREACH
+            case ENETRESET: return 10052;       // WSAENETRESET
+            case ECONNABORTED: return 10053;    // WSAECONNABORTED
+            case ECONNRESET: return 10054;      // WSAECONNRESET
+            case ENOBUFS: return 10055;         // WSAENOBUFS
+            case EISCONN: return 10056;         // WSAEISCONN
+            case ENOTCONN: return 10057;        // WSAENOTCONN
+            case ETIMEDOUT: return 10060;       // WSAETIMEDOUT
+            case ECONNREFUSED: return 10061;    // WSAECONNREFUSED
+            case ENAMETOOLONG: return 10063;    // WSAENAMETOOLONG
+            case EHOSTDOWN: return 10064;       // WSAEHOSTDOWN
+            case EHOSTUNREACH: return 10065;    // WSAEHOSTUNREACH
+            case EINTR: return 10004;           // WSAEINTR
+            case EINVAL: return 10022;          // WSAEINVAL
+            case EFAULT: return 10014;          // WSAEFAULT
+            case EACCES: case EPERM: return 10013; // WSAEACCES
+            case EMFILE: return 10024;          // WSAEMFILE
+            case ENOMEM: return 10055;          // WSAENOBUFS
+            default: return 10022;
+        }
+    }
+    static int SetErrno(int r) {
+        if (r < 0) tls_lastError = MapErrno(errno);
+        return r;
+    }
+
+    static int PosixWSAStartup(uint16_t, void*) { return 0; }
+    static SockT PosixSocket(int af, int type, int prot) {
+        int fd = ::socket(af, type, prot);
+        if (fd < 0) { tls_lastError = MapErrno(errno); return INVALID; }
+        return (SockT)(uintptr_t)fd;
+    }
+    static int PosixCloseSocket(SockT s) { return SetErrno(::close((int)(intptr_t)s)); }
+    static int PosixBind(SockT s, const void* a, int len) { return SetErrno(::bind((int)(intptr_t)s, (const sockaddr*)a, (socklen_t)len)); }
+    static int PosixListen(SockT s, int backlog) { return SetErrno(::listen((int)(intptr_t)s, backlog)); }
+    static SockT PosixAccept(SockT s, void* a, int* len) {
+        socklen_t sl = len ? (socklen_t)*len : 0;
+        int fd = ::accept((int)(intptr_t)s, (sockaddr*)a, len ? &sl : nullptr);
+        if (fd < 0) { tls_lastError = MapErrno(errno); return INVALID; }
+        if (len) *len = (int)sl;
+        return (SockT)(uintptr_t)fd;
+    }
+    static int PosixConnect(SockT s, const void* a, int len) {
+        int r = ::connect((int)(intptr_t)s, (const sockaddr*)a, (socklen_t)len);
+        if (r < 0) {
+            // Su Windows un connect non bloccante fallisce con WSAEWOULDBLOCK (10035).
+            tls_lastError = (errno == EINPROGRESS) ? 10035 : MapErrno(errno);
+        }
+        return r;
+    }
+    static int PosixShutdown(SockT s, int how) { return SetErrno(::shutdown((int)(intptr_t)s, how)); }
+    static int PosixSendTo(SockT s, const char* buf, int len, int flags, const void* a, int alen) {
+        return SetErrno((int)::sendto((int)(intptr_t)s, buf, (size_t)len, flags, (const sockaddr*)a, (socklen_t)alen));
+    }
+    static int PosixRecvFrom(SockT s, char* buf, int len, int flags, void* a, int* alen) {
+        socklen_t sl = alen ? (socklen_t)*alen : 0;
+        int r = (int)::recvfrom((int)(intptr_t)s, buf, (size_t)len, flags, (sockaddr*)a, alen ? &sl : nullptr);
+        if (r >= 0 && alen) *alen = (int)sl;
+        return SetErrno(r);
+    }
+    static int PosixSetSockOpt(SockT s, int level, int opt, const char* val, int len) {
+        return SetErrno(::setsockopt((int)(intptr_t)s, level, opt, val, (socklen_t)len));
+    }
+    static int PosixGetSockOpt(SockT s, int level, int opt, char* val, int* len) {
+        socklen_t sl = len ? (socklen_t)*len : 0;
+        int r = ::getsockopt((int)(intptr_t)s, level, opt, val, len ? &sl : nullptr);
+        if (r == 0 && len) *len = (int)sl;
+        return SetErrno(r);
+    }
+    static int PosixGetSockName(SockT s, void* a, int* len) {
+        socklen_t sl = len ? (socklen_t)*len : 0;
+        int r = ::getsockname((int)(intptr_t)s, (sockaddr*)a, len ? &sl : nullptr);
+        if (r == 0 && len) *len = (int)sl;
+        return SetErrno(r);
+    }
+    static int PosixGetPeerName(SockT s, void* a, int* len) {
+        socklen_t sl = len ? (socklen_t)*len : 0;
+        int r = ::getpeername((int)(intptr_t)s, (sockaddr*)a, len ? &sl : nullptr);
+        if (r == 0 && len) *len = (int)sl;
+        return SetErrno(r);
+    }
+    static int PosixIoctlSocket(SockT s, uint32_t cmd, uint32_t* arg) {
+        int req = 0;
+        if (cmd == 0x8004667Eu) req = FIONBIO;      // FIONBIO Winsock -> Linux
+        else if (cmd == 0x4004667Fu) req = FIONREAD; // FIONREAD Winsock -> Linux
+        else { tls_lastError = 10045; return -1; }   // WSAEOPNOTSUPP
+        return SetErrno(::ioctl((int)(intptr_t)s, req, arg));
+    }
+    static int PosixWSAGetLastError() { return tls_lastError; }
+
+    static short ToNativeEvents(int16_t wsa) {
+        short ev = 0;
+        if (wsa & (0x0100 | 0x0200 | 0x0300)) ev |= POLLIN;
+        if (wsa & 0x0400) ev |= POLLPRI;
+        if (wsa & (0x0010 | 0x0020)) ev |= POLLOUT;
+        if (wsa & 0x0001) ev |= POLLERR;
+        if (wsa & 0x0002) ev |= POLLHUP;
+        if (wsa & 0x0004) ev |= POLLNVAL;
+        return ev;
+    }
+    static int16_t FromNativeEvents(short ev) {
+        int16_t wsa = 0;
+        if (ev & POLLIN) wsa |= 0x0100;   // FD_READ (incluso POLLRDNORM)
+        if (ev & POLLPRI) wsa |= 0x0400;  // FD_OOB/POLLPRI
+        if (ev & POLLOUT) wsa |= 0x0010;  // FD_WRITE
+        if (ev & POLLERR) wsa |= 0x0001;
+        if (ev & POLLHUP) wsa |= 0x0002;
+        if (ev & POLLNVAL) wsa |= 0x0004;
+        return wsa;
+    }
+    static int PosixWSAPoll(PollFd* fds, uint32_t nfds, int timeout) {
+        if (nfds > 4096u) { tls_lastError = 10022; return -1; }
+        std::vector<pollfd> pfds;
+        pfds.reserve(nfds);
+        for (uint32_t i = 0; i < nfds; ++i) {
+            pollfd p{};
+            p.fd = (int)(intptr_t)fds[i].fd;
+            p.events = ToNativeEvents(fds[i].events);
+            p.revents = 0;
+            pfds.push_back(p);
+        }
+        int r = ::poll(pfds.data(), (nfds_t)nfds, timeout);
+        if (r < 0) { tls_lastError = MapErrno(errno); return -1; }
+        for (uint32_t i = 0; i < nfds; ++i) fds[i].revents = FromNativeEvents(pfds[i].revents);
+        return r;
+    }
+    static void PosixFreeAddrInfo(AddrInfo* res) {
+        while (res) {
+            AddrInfo* next = res->ai_next;
+            delete res->ai_addr;
+            delete res;
+            res = next;
+        }
+    }
+    static int PosixGetAddrInfo(const char* node, const char* service, const AddrInfo* hints, AddrInfo** res) {
+        if (!res) { tls_lastError = 10022; return 10022; }
+        *res = nullptr;
+        struct addrinfo h{};
+        struct addrinfo* hp = nullptr;
+        if (hints) {
+            h.ai_flags = hints->ai_flags;
+            h.ai_family = hints->ai_family;
+            h.ai_socktype = hints->ai_socktype;
+            h.ai_protocol = hints->ai_protocol;
+            hp = &h;
+        }
+        struct addrinfo* rp = nullptr;
+        int rc = ::getaddrinfo(node, service, hp, &rp);
+        if (rc != 0) {
+            tls_lastError = (rc == EAI_AGAIN) ? 11002 : (rc == EAI_NONAME ? 11001 : 11004);
+            return rc;
+        }
+        AddrInfo* head = nullptr;
+        AddrInfo** tail = &head;
+        for (struct addrinfo* it = rp; it; it = it->ai_next) {
+            auto* n = new AddrInfo();
+            n->ai_flags = it->ai_flags;
+            n->ai_family = it->ai_family;
+            n->ai_socktype = it->ai_socktype;
+            n->ai_protocol = it->ai_protocol;
+            n->ai_addrlen = (size_t)it->ai_addrlen;
+            n->ai_canonname = nullptr;
+            if (it->ai_addr && it->ai_family == AF_INET && it->ai_addrlen >= sizeof(sockaddr_in)) {
+                n->ai_addr = new SockAddrIn();
+                std::memcpy(n->ai_addr, it->ai_addr, sizeof(SockAddrIn));
+            }
+            n->ai_next = nullptr;
+            *tail = n;
+            tail = &n->ai_next;
+        }
+        ::freeaddrinfo(rp);
+        *res = head;
+        tls_lastError = 0;
+        return 0;
+    }
+    static HostEnt* PosixGetHostByName(const char* name) {
+        struct hostent* h = ::gethostbyname(name);
+        if (!h || !h->h_name) { tls_lastError = 11001; return nullptr; }
+        static thread_local HostEnt he{};
+        static thread_local char nameBuf[256];
+        static thread_local uint8_t addrBuf[16][4];
+        static thread_local char* addrPtrs[17];
+        static thread_local char* aliasList[1] = { nullptr };
+        std::snprintf(nameBuf, sizeof(nameBuf), "%s", h->h_name);
+        he.h_name = nameBuf;
+        he.h_aliases = aliasList;
+        he.h_addrtype = (int16_t)h->h_addrtype;
+        he.h_length = (int16_t)h->h_length;
+        int n = 0;
+        if (h->h_addr_list) {
+            for (; h->h_addr_list[n] && n < 16; ++n) {
+                std::memcpy(addrBuf[n], h->h_addr_list[n], 4);
+                addrPtrs[n] = reinterpret_cast<char*>(addrBuf[n]);
+            }
+        }
+        addrPtrs[n] = nullptr;
+        he.h_addr_list = addrPtrs;
+        tls_lastError = 0;
+        return &he;
+    }
+
+    WinsockApi() {
+        pWSAStartup = &PosixWSAStartup;
+        pSocket = &PosixSocket;
+        pCloseSocket = &PosixCloseSocket;
+        pBind = &PosixBind;
+        pListen = &PosixListen;
+        pAccept = &PosixAccept;
+        pConnect = &PosixConnect;
+        pShutdown = &PosixShutdown;
+        pSendTo = &PosixSendTo;
+        pRecvFrom = &PosixRecvFrom;
+        pSetSockOpt = &PosixSetSockOpt;
+        pGetSockOpt = &PosixGetSockOpt;
+        pGetSockName = &PosixGetSockName;
+        pGetPeerName = &PosixGetPeerName;
+        pIoctlSocket = &PosixIoctlSocket;
+        pWSAGetLastError = &PosixWSAGetLastError;
+        pWSAPoll = &PosixWSAPoll;
+        pGetAddrInfo = &PosixGetAddrInfo;
+        pFreeAddrInfo = &PosixFreeAddrInfo;
+        pGetHostByName = &PosixGetHostByName;
+        ready = true;
+    }
+#endif
 
     static const WinsockApi& Get() {
         static WinsockApi api;
