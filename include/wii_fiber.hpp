@@ -24,14 +24,13 @@ struct WiiFiberStartData {
     void* param = nullptr;
 };
 
-inline DWORD WINAPI WiiFiberWinTrampoline(LPVOID lp) {
+inline void WINAPI WiiFiberWinTrampoline(LPVOID lp) {
     auto* sd = static_cast<WiiFiberStartData*>(lp);
-    if (!sd) return 0;
+    if (!sd) return;
     WiiFiberEntry fn = sd->fn;
     void* param = sd->param;
     delete sd;
     if (fn) fn(param);
-    return 0;
 }
 
 inline WiiFiber WiiFiberCreate(WiiFiberEntry fn, void* param, size_t stackSize = 2 * 1024 * 1024) {
