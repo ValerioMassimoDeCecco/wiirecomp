@@ -141,6 +141,52 @@ void TestInlinedVideoVariants() {
     CHECK(res.Get("video_waitvsync") == kBase + 7 * 4);
 }
 
+void TestRecursiveMemsetWrapper() {
+    const uint32_t words[] = {
+        0x2C050000, 0x9421FFF0, 0x93E1000C, 0x7C7F1B78, 0x4182001C,
+        0x7C0802A6, 0x5484063E, 0x90010014, 0x4BFFFFE1, 0x80010014,
+        0x7C0803A6, 0x7FE3FB78, 0x83E1000C, 0x38210010, 0x4E800020
+    };
+    DolExecutable dol;
+    DolSection sec{};
+    sec.address = 0x80004000;
+    sec.isText = true;
+    sec.size = sizeof(words);
+    for (uint32_t word : words) {
+        for (int shift = 24; shift >= 0; shift -= 8) sec.data.push_back((uint8_t)(word >> shift));
+    }
+    dol.sections.push_back(sec);
+    CHECK(ResolveLibogcSymbols(dol).Get("memset") == sec.address);
+    // A call to another routine must remain guest code.
+    dol.sections[0].data[8 * 4 + 3] = 0xE5;
+    CHECK(!ResolveLibogcSymbols(dol).Has("memset"));
+    // Duplicate matches cannot identify the intended wrapper uniquely.
+    dol.sections[0] = sec;
+    sec.address += 0x100;
+    dol.sections.push_back(sec);
+    CHECK(!ResolveLibogcSymbols(dol).Has("memset"));
+}
+
+void TestAdjacentWpadGetters() {
+    const uint32_t getter[] = {
+        0x28030004, 0x41810018, 0x1C630154, 0x3D208027, 0x3929D000,
+        0x7D291A14, 0x80690014, 0x4E800020, 0x38600000, 0x4E800020, 0x60000000
+    };
+    DolExecutable dol;
+    DolSection sec{};
+    sec.address = 0x80004000;
+    sec.isText = true;
+    for (int copy = 0; copy < 2; ++copy) {
+        for (uint32_t word : getter)
+            for (int shift = 24; shift >= 0; shift -= 8) sec.data.push_back((uint8_t)(word >> shift));
+    }
+    sec.size = (uint32_t)sec.data.size();
+    dol.sections.push_back(sec);
+    auto res = ResolveLibogcSymbols(dol);
+    CHECK(res.Get("wpad_b") == sec.address);
+    CHECK(res.Get("wpad_c") == sec.address + sizeof(getter));
+}
+
 } // namespace
 
 int main() {
@@ -149,6 +195,8 @@ int main() {
     TestNoClusterLeavesEverythingAlone();
     TestUnrelatedHooksSurvive();
     TestInlinedVideoVariants();
+    TestRecursiveMemsetWrapper();
+    TestAdjacentWpadGetters();
     std::printf("ALL LIBOGC RESOLVER TESTS PASSED\n");
     return 0;
 }

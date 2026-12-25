@@ -614,8 +614,22 @@ void TestViFieldAddressing() {
 // del fix il presenter riempiva di nero le righe del campo non corrente, dimezzando la
 // risoluzione verticale (testo con righe mancanti e sfarfallio a 30 Hz).
 void TestXfbPresentation() {
+    static_assert(!XfbRefreshDue(115, 100));
+    static_assert(XfbRefreshDue(116, 100));
+    static_assert(XfbRefreshDue(200, 100));
+    static_assert(XfbRefreshDue(4, UINT64_MAX - 11));
     auto sampleR = [](uint32_t px) -> uint32_t { return px & 0xFFu; };
     auto alphaOf = [](uint32_t px) -> uint32_t { return (px >> 24) & 0xFFu; };
+
+    // Crominanza non neutra: RGBA ha il rosso nel byte basso, come il presenter.
+    {
+        const uint8_t xfb[] = {81, 90, 81, 240, 41, 240, 41, 110};
+        uint32_t dst[4]{};
+        CHECK(ConvertXfbToRgba(xfb, 4, 1, dst, 4, false, true,
+                               XfbDeinterlace::Weave, true) == 1);
+        CHECK(dst[0] == 0xFF0000FFu && dst[1] == 0xFF0000FFu);
+        CHECK(dst[2] == 0xFFFF0000u && dst[3] == 0xFFFF0000u);
+    }
 
     // 1. Coppia YUYV bianca di libogc (0xC0,0x80): limited range -> grigio 205, come Dolphin.
     {

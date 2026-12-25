@@ -9,11 +9,16 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <string>
 #include <vector>
 #include <thread>
+#include <atomic>
+#include <array>
+#include <cstring>
 #include <mutex>
 #include <queue>
 #include <sstream>
@@ -22,7 +27,11 @@
 #include <iostream>
 #include <algorithm>
 #include "wii_types.hpp"
+#include "wbfs_reader.hpp"
 #include "recompiler_api.hpp"
+#include "build_log.hpp"
+#include "studio_log_view.hpp"
+#include "studio_version.hpp"
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -37,12 +46,21 @@
 // Custom Window Messages
 #define WM_APP_APPEND_LOG   (WM_APP + 1)
 #define WM_APP_BUILD_DONE   (WM_APP + 2)
+#define WM_APP_UPDATE_DONE  (WM_APP + 3)
+#define WM_APP_UPDATE_PROGRESS (WM_APP + 4)
+#define WM_APP_UPDATE_DOWNLOADED (WM_APP + 5)
 
 // UI IDs
 #define IDC_BTN_BROWSE      102
 #define IDC_BTN_RUN         104
 #define IDC_EDIT_CONSOLE    105
 #define IDC_BTN_COMPILE     107
+#define IDC_CHECK_UPDATES   108
+#define IDC_LOG_INFO        109
+#define IDC_LOG_WARNING     110
+#define IDC_LOG_ERROR       111
+#define IDC_LOG_COPY        112
+#define IDC_LOG_CLEAR       113
 #define IDT_MARQUEE         1
 
 // Palette della scheda (proposta E)
@@ -64,6 +82,13 @@ static const int kRowHeight    = 44;
 static const int kButtonHeight = 38;
 static const int kButtonGap    = 16;
 static const int kLogGap       = 48;
+
+struct LogButtonSpec { int id; const wchar_t* label; int width; };
+static constexpr std::array<LogButtonSpec, 5> kLogButtons{{
+    {IDC_LOG_INFO, L"Info", 72}, {IDC_LOG_WARNING, L"Warning", 92},
+    {IDC_LOG_ERROR, L"Errori", 76}, {IDC_LOG_COPY, L"Copia log", 96},
+    {IDC_LOG_CLEAR, L"Pulisci log", 104}
+}};
 
 // DPI corrente della finestra (96 = 100%).
 static UINT g_Dpi = 96;
@@ -90,6 +115,7 @@ HWND g_hWndMain = nullptr;
 HWND g_hBtnBrowse = nullptr;
 HWND g_hBtnCompile = nullptr;
 HWND g_hBtnRun = nullptr;
+HWND g_hBtnUpdate = nullptr;
 HWND g_hEditConsole = nullptr;
 
 HFONT g_hFontUI = nullptr;
@@ -114,8 +140,21 @@ StatusKind g_StatusKind = StatusKind::None;
 
 std::mutex g_LogMutex;
 std::queue<std::wstring> g_LogQueue;
+bool g_LogMessagePending = false;
+std::ofstream g_BuildLog;
+StudioLogView g_StudioLog;
+std::array<HWND, kLogButtons.size()> g_hLogButtons{};
 std::thread g_WorkerThread;
+std::thread g_UpdateThread;
+std::wstring g_UpdateResult;
+std::wstring g_UpdateInstaller;
+std::string g_UpdateTag;
+bool g_UpdateAvailable = false;
+bool g_UpdateBusy = false;
+std::atomic_bool g_UpdateCancel{false};
 std::wstring g_SelectedDolPath;
+std::wstring g_SelectedDiscLabel;
+bool g_AutoSelectedFallback = false;
 std::filesystem::path g_LastBuiltExe;
 std::filesystem::path g_ProjectRoot;
 bool g_HasRepoSources = false;
@@ -129,15 +168,214 @@ static std::wstring AsciiToWide(const std::string& s) {
     return out;
 }
 
+static void CheckStudioUpdates(HWND hwnd) {
+    g_UpdateAvailable = false;
+    g_UpdateTag.clear();
+    g_UpdateResult = L"Impossibile controllare gli aggiornamenti. Verifica la connessione e riprova.";
+    HINTERNET session = WinHttpOpen(L"WiiRecomp-Studio",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET host = nullptr, request = nullptr;
+    std::string body;
+    if (session) {
+        WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);
+        host = WinHttpConnect(session, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    }
+    if (host) request = WinHttpOpenRequest(host, L"GET",
+        L"/repos/ValerioMassimoDeCecco/wiirecomp/releases/latest", nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    DWORD status = 0, statusSize = sizeof(status);
+    bool ok = request && WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+              WinHttpReceiveResponse(request, nullptr) &&
+              WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX) &&
+              status == 200;
+    if (ok) {
+        char buffer[4096];
+        DWORD count = 0;
+        do {
+            if (!WinHttpReadData(request, buffer, sizeof(buffer), &count)) { ok = false; break; }
+            body.append(buffer, count);
+            if (body.size() > 262144) { ok = false; break; }
+        } while (count);
+    }
+    if (request) WinHttpCloseHandle(request);
+    if (host) WinHttpCloseHandle(host);
+    if (session) WinHttpCloseHandle(session);
+    if (ok) {
+        const auto key = body.find("\"tag_name\"");
+        const auto colon = key == std::string::npos ? key : body.find(':', key + 10);
+        const auto start = colon == std::string::npos ? colon : body.find('"', colon + 1);
+        const auto end = start == std::string::npos ? start : body.find('"', start + 1);
+        if (end != std::string::npos) {
+            const auto tag = body.substr(start + 1, end - start - 1);
+            const auto latest = ParseStudioVersion(tag);
+            const auto current = ParseStudioVersion(kStudioVersion);
+            if (latest && current) {
+                g_UpdateAvailable = *latest > *current;
+                if (g_UpdateAvailable) g_UpdateTag = tag;
+                g_UpdateResult = g_UpdateAvailable
+                    ? L"È disponibile WiiRecomp Studio " + AsciiToWide(tag) + L"."
+                    : L"Studio è aggiornato. Versione installata " + AsciiToWide(kStudioVersion) + L".";
+            }
+        }
+    }
+    PostMessageW(hwnd, WM_APP_UPDATE_DONE, 0, 0);
+}
+
+static void DownloadStudioUpdate(HWND hwnd, std::string tag) {
+    g_UpdateInstaller.clear();
+    g_UpdateResult = L"Impossibile scaricare l'installer. Verifica la connessione e riprova.";
+    const auto assetPath = StudioInstallerPath(tag);
+    if (!assetPath) { PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOADED, 0, 0); return; }
+    HINTERNET session = WinHttpOpen(L"WiiRecomp-Studio", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET host = nullptr, request = nullptr;
+    if (session) {
+        WinHttpSetTimeouts(session, 10000, 10000, 30000, 30000);
+        host = WinHttpConnect(session, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    }
+    const std::wstring path = AsciiToWide(*assetPath);
+    if (host) request = WinHttpOpenRequest(host, L"GET", path.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    DWORD status = 0, size = sizeof(status), expected = 0;
+    bool ok = request && WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                  WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+              WinHttpReceiveResponse(request, nullptr) &&
+              WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) && status == 200;
+    if (ok) {
+        size = sizeof(expected);
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &expected, &size, WINHTTP_NO_HEADER_INDEX);
+    }
+    wchar_t temp[MAX_PATH] = {};
+    std::wstring dir, installer;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    if (ok) {
+        const DWORD length = GetTempPathW(MAX_PATH, temp);
+        if (length && length < MAX_PATH) {
+            dir = std::wstring(temp) + L"WiiRecompUpdate-" + std::to_wstring(GetCurrentProcessId()) +
+                  L"-" + std::to_wstring(GetTickCount64());
+            if (CreateDirectoryW(dir.c_str(), nullptr)) {
+                installer = dir + L"\\WiiRecomp_Studio_Setup.exe";
+                file = CreateFileW(installer.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            }
+        }
+        ok = file != INVALID_HANDLE_VALUE;
+    }
+    uint64_t received = 0;
+    int lastPercent = -1;
+    while (ok && !g_UpdateCancel.load()) {
+        char buffer[32768];
+        DWORD count = 0, written = 0;
+        if (!WinHttpReadData(request, buffer, sizeof(buffer), &count)) { ok = false; break; }
+        if (!count) break;
+        if (!WriteFile(file, buffer, count, &written, nullptr) || written != count) { ok = false; break; }
+        received += count;
+        if (expected) {
+            const int percent = (int)std::min<uint64_t>(100, received * 100 / expected);
+            if (percent != lastPercent) PostMessageW(hwnd, WM_APP_UPDATE_PROGRESS, percent, 0);
+            lastPercent = percent;
+        }
+    }
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (request) WinHttpCloseHandle(request);
+    if (host) WinHttpCloseHandle(host);
+    if (session) WinHttpCloseHandle(session);
+    ok = ok && !g_UpdateCancel.load() && received > 0 && (!expected || received == expected);
+    if (ok) g_UpdateInstaller = installer;
+    else {
+        if (!installer.empty()) DeleteFileW(installer.c_str());
+        if (!dir.empty()) RemoveDirectoryW(dir.c_str());
+    }
+    PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOADED, ok ? 1 : 0, 0);
+}
+
+static int ChooseStudioUpdate(HWND hwnd) {
+    const TASKDIALOG_BUTTON buttons[] = {
+        {201, L"Aggiorna ora"},
+        {202, L"Apri pagina della release"}
+    };
+    TASKDIALOGCONFIG dialog = {};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = hwnd;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    dialog.pszWindowTitle = L"Aggiornamenti Studio";
+    dialog.pszMainInstruction = g_UpdateResult.c_str();
+    dialog.pszContent = L"Puoi installare l'aggiornamento ora oppure consultare la release su GitHub.";
+    dialog.cButtons = ARRAYSIZE(buttons);
+    dialog.pButtons = buttons;
+    dialog.nDefaultButton = 201;
+    int choice = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr))) {
+        const int answer = MessageBoxW(hwnd,
+            (g_UpdateResult + L"\nSì per aggiornare, No per aprire la pagina della release.").c_str(),
+            L"Aggiornamenti Studio", MB_YESNOCANCEL | MB_ICONINFORMATION);
+        choice = answer == IDYES ? 201 : answer == IDNO ? 202 : IDCANCEL;
+    }
+    return choice;
+}
+
 void AppendConsoleLog(const std::wstring& line) {
+    bool notify;
     {
         std::lock_guard<std::mutex> lock(g_LogMutex);
+        notify = g_hWndMain && !g_LogMessagePending;
+        if (notify) g_LogMessagePending = true;
         g_LogQueue.push(line);
+        if (g_BuildLog.is_open()) {
+            std::wstring record = line + L"\r\n";
+            int size = WideCharToMultiByte(CP_UTF8, 0, record.data(), (int)record.size(), nullptr, 0, nullptr, nullptr);
+            std::string bytes(size, '\0');
+            if (size) WideCharToMultiByte(CP_UTF8, 0, record.data(), (int)record.size(), bytes.data(), size, nullptr, nullptr);
+            g_BuildLog.write(bytes.data(), bytes.size());
+            if (!g_BuildLog) {
+                g_BuildLog.close();
+                g_LogQueue.push(L"[ATTENZIONE] Scrittura del log su disco fallita.");
+            }
+        }
     }
-    if (g_hWndMain) {
+    if (notify && g_hWndMain) {
         PostMessageW(g_hWndMain, WM_APP_APPEND_LOG, 0, 0);
     }
 }
+
+struct BuildLog {
+    explicit BuildLog(const std::filesystem::path& root) {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        auto dir = root / L"logs";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        auto name = L"compilazione-" + std::to_wstring(now.wYear) + L"-" +
+            std::to_wstring(now.wMonth) + L"-" + std::to_wstring(now.wDay) + L"-" +
+            std::to_wstring(now.wHour) + L"-" + std::to_wstring(now.wMinute) + L"-" +
+            std::to_wstring(now.wSecond) + L"-" + std::to_wstring(now.wMilliseconds) +
+            L"-" + std::to_wstring(GetCurrentProcessId()) + L".log";
+        bool opened;
+        {
+            std::lock_guard<std::mutex> lock(g_LogMutex);
+            if (!ec) g_BuildLog.open(dir / name, std::ios::binary | std::ios::out);
+            opened = g_BuildLog.is_open();
+        }
+        AppendConsoleLog(opened ? L"[LOG] " + (dir / name).wstring()
+                                : L"[ATTENZIONE] Impossibile aprire il log su disco.");
+    }
+    ~BuildLog() {
+        bool failed = false;
+        {
+            std::lock_guard<std::mutex> lock(g_LogMutex);
+            if (g_BuildLog.is_open()) {
+                g_BuildLog.close();
+                failed = !g_BuildLog;
+            }
+        }
+        if (failed) AppendConsoleLog(L"[ATTENZIONE] Chiusura del log su disco fallita.");
+    }
+};
+
 
 static std::filesystem::path ExeDirectory() {
     wchar_t buf[MAX_PATH] = {};
@@ -146,20 +384,25 @@ static std::filesystem::path ExeDirectory() {
     return std::filesystem::path(buf).parent_path();
 }
 
-// Cartella di lavoro accanto all'exe quando i sorgenti del repo non ci sono:
-// contiene il runtime nativo estratto dalle risorse incorporate (RCDATA).
+// I dati dell'utente restano disponibili anche dopo l'aggiornamento o la rimozione di Studio.
 static std::filesystem::path WorkspacePath() {
-    return ExeDirectory() / L"WiiRecomp_Workspace";
+    wchar_t local[MAX_PATH] = {};
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    const auto base = length && length < MAX_PATH ? std::filesystem::path(local) / L"WiiRecomp"
+                                                  : ExeDirectory() / L"WiiRecomp_Workspace";
+    return base / L"versions" /
+           (AsciiToWide(kStudioVersion) + L"-" + AsciiToWide(WiiPort::BuildCommit()));
 }
 
 // Trova la root del progetto cercando CMakeLists.txt:
 // 1) cartella corrente e antenati (repo usato da terminale/IDE)
 // 2) cartella dell'exe e antenati (exe lanciato dentro il repo)
-// 3) workspace con runtime integrato accanto all'exe (exe scaricato da solo)
+// 3) workspace utente con runtime integrato
 std::filesystem::path FindProjectRoot(bool& outHasRepo) {
     auto searchUp = [](std::filesystem::path cur) {
         for (int i = 0; i < 5; ++i) {
-            if (std::filesystem::exists(cur / "CMakeLists.txt")) return cur;
+            if (std::filesystem::exists(cur / "CMakeLists.txt") &&
+                std::filesystem::exists(cur / "src/gui/main_gui.cpp")) return cur;
             if (cur.has_parent_path() && cur.parent_path() != cur) cur = cur.parent_path();
             else break;
         }
@@ -168,18 +411,15 @@ std::filesystem::path FindProjectRoot(bool& outHasRepo) {
     std::filesystem::path found = searchUp(std::filesystem::current_path());
     if (found.empty()) found = searchUp(ExeDirectory());
     if (!found.empty()) { outHasRepo = true; return found; }
-    std::filesystem::path ws = WorkspacePath();
-    if (std::filesystem::exists(ws / "CMakeLists.txt")) { outHasRepo = true; return ws; }
     outHasRepo = false;
-    return std::filesystem::current_path();
+    return WorkspacePath();
 }
 
 // --- Runtime incorporato -------------------------------------------------
 // CMake genera embedded_runtime.rc con include/*.hpp e
 // src/runtime/native_main.cpp come risorse RCDATA numeriche: la risorsa 1 e'
 // il manifesto (un percorso relativo per riga), la 1001+i contiene l'i-esimo
-// file. Se i sorgenti del repo non sono presenti, l'exe li estrae in
-// WiiRecomp_Workspace e lavora li'.
+// file. Senza il repo, l'exe li estrae nel workspace utente.
 
 static bool ExtractEmbeddedRuntime(const std::filesystem::path& baseDir) {
     const wchar_t* kRcData = MAKEINTRESOURCEW(10); // RT_RCDATA
@@ -201,22 +441,37 @@ static bool ExtractEmbeddedRuntime(const std::filesystem::path& baseDir) {
         if (rel.empty()) continue;
         HRSRC res = FindResourceW(g_hInstance, MAKEINTRESOURCEW(1001 + idx), kRcData);
         ++idx;
-        if (!res) continue;
+        if (!res) return false;
         HGLOBAL h = LoadResource(g_hInstance, res);
-        if (!h) continue;
+        if (!h) return false;
         const void* data = LockResource(h);
         DWORD size = SizeofResource(g_hInstance, res);
-        if (!data || size == 0) continue;
+        if (!data || size == 0) return false;
         std::filesystem::path out = baseDir / std::filesystem::path(rel);
         std::error_code ec;
         std::filesystem::create_directories(out.parent_path(), ec);
         std::ofstream f(out, std::ios::binary | std::ios::trunc);
-        if (f) {
-            f.write(static_cast<const char*>(data), size);
-            if (f) any = true;
-        }
+        if (!f) return false;
+        f.write(static_cast<const char*>(data), size);
+        f.close();
+        if (!f) return false;
+        any = true;
     }
     return any;
+}
+
+static bool WriteWorkspaceCMakeLists(const std::filesystem::path& ws);
+
+static bool PrepareStudioWorkspace(const std::filesystem::path& ws) {
+    std::error_code ec;
+    const auto ready = ws / ".studio-ready";
+    if (std::filesystem::exists(ready, ec) && std::filesystem::exists(ws / "CMakeLists.txt", ec))
+        return true;
+    if (!ExtractEmbeddedRuntime(ws) || !WriteWorkspaceCMakeLists(ws)) return false;
+    std::ofstream marker(ready, std::ios::binary);
+    marker << WiiPort::BuildCommit();
+    marker.close();
+    return static_cast<bool>(marker);
 }
 
 static bool WriteWorkspaceCMakeLists(const std::filesystem::path& ws) {
@@ -224,6 +479,16 @@ static bool WriteWorkspaceCMakeLists(const std::filesystem::path& ws) {
 project(WiiRecompWorkspace CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+option(WII_VERBOSE_BUILD_LOG "Show compiler and linker diagnostics" OFF)
+if(WII_VERBOSE_BUILD_LOG)
+    if(MSVC)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/showIncludes>)
+        add_link_options($<$<LINK_LANGUAGE:CXX>:/VERBOSE>)
+    else()
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-v> $<$<COMPILE_LANGUAGE:CXX>:-ftime-report>)
+        add_link_options($<$<LINK_LANGUAGE:CXX>:LINKER:--verbose>)
+    endif()
+endif()
 if(NOT MSVC)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Release")
 endif()
@@ -242,7 +507,8 @@ if(NOT MSVC)
     target_compile_options(Game_Native PRIVATE -O2)
 endif()
 target_compile_definitions(Game_Native PRIVATE NOMINMAX)
-target_precompile_headers(Game_Native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/wii_runtime.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/ppc_bitops.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/mod_engine.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/rel_runtime.hpp)
+file(GLOB WII_GAME_SHARED_HEADER CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/recompiled_game_shared.hpp")
+target_precompile_headers(Game_Native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/wii_runtime.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/ppc_bitops.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/mod_engine.hpp ${CMAKE_CURRENT_SOURCE_DIR}/include/rel_runtime.hpp ${WII_GAME_SHARED_HEADER})
 if(MSVC)
     target_compile_options(Game_Native PRIVATE /bigobj /MP)
 endif()
@@ -356,7 +622,10 @@ static void ApplyUiFonts() {
     if (g_hBtnBrowse) SendMessageW(g_hBtnBrowse, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
     if (g_hBtnCompile) SendMessageW(g_hBtnCompile, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
     if (g_hBtnRun) SendMessageW(g_hBtnRun, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
-    if (g_hEditConsole) SendMessageW(g_hEditConsole, WM_SETFONT, (WPARAM)g_hFontConsole, TRUE);
+    if (g_hBtnUpdate) SendMessageW(g_hBtnUpdate, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
+    for (HWND button : g_hLogButtons)
+        if (button) SendMessageW(button, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
+    g_StudioLog.SetFont(g_hFontConsole, g_Dpi);
 }
 
 static void DestroyUiResources() {
@@ -375,6 +644,7 @@ static void DestroyUiResources() {
 
 static bool HasSelectedFile() {
     if (g_SelectedDolPath.empty()) return false;
+    if (WiiPort::DiscImageReader::IsDevicePath(std::filesystem::path(g_SelectedDolPath).string())) return true;
     std::error_code ec;
     return std::filesystem::exists(g_SelectedDolPath, ec);
 }
@@ -385,7 +655,23 @@ static std::wstring FormatLabel(const std::wstring& path) {
     if (ext == L".dol") return L"DOL";
     if (ext == L".wbfs") return L"WBFS";
     if (ext == L".iso") return L"ISO";
+    if (WiiPort::DiscImageReader::IsDevicePath(std::filesystem::path(path).string())) return L"DISC";
     return L"\u2014";
+}
+
+static std::wstring SelectedFileDisplayName() {
+    if (!g_SelectedDiscLabel.empty()) return g_SelectedDiscLabel;
+    return std::filesystem::path(g_SelectedDolPath).filename().wstring();
+}
+
+static void RefreshSelectedDiscLabel() {
+    g_SelectedDiscLabel.clear();
+    const std::string raw = std::filesystem::path(g_SelectedDolPath).string();
+    if (!WiiPort::DiscImageReader::IsDevicePath(raw)) return;
+    WiiPort::DiscImageReader::DiscHeaderInfo info;
+    if (!WiiPort::DiscImageReader::ReadRawDiscHeader(raw, info)) return;
+    if (!info.gameTitle.empty()) g_SelectedDiscLabel = AsciiToWide(info.gameTitle);
+    AppendConsoleLog(L"[DISC] Disco Wii/GameCube: " + AsciiToWide(info.gameId) + L" - " + AsciiToWide(info.gameTitle));
 }
 
 static bool RunButtonAvailable() {
@@ -412,6 +698,9 @@ struct UiLayout {
     RECT progress;
     RECT logBand;
     RECT logEdit;
+    RECT updateButton;
+    RECT filterLabel;
+    std::array<RECT, kLogButtons.size()> logButtons;
     int labelWidth;
 };
 
@@ -428,7 +717,7 @@ static UiLayout ComputeLayout(HWND hwnd) {
     if (card < Dp(240)) card = std::max(1, w - 2 * m);
 
     // Spazio verticale: il log deve restare visibile.
-    const int minBand = Dp(120);
+    const int minBand = Dp(190);
     const int maxCardH = h - 2 * m - Dp(20) - minBand;
     if (card > maxCardH) card = std::max(Dp(200), maxCardH);
 
@@ -453,7 +742,15 @@ static UiLayout ComputeLayout(HWND hwnd) {
     if (bandTop < 0) bandTop = 0;
     if (bandTop > h) bandTop = h;
     L.logBand = {0, bandTop, w, h};
-    const int logTop = bandTop + Dp(18);
+    L.updateButton = {w - m - Dp(184), bandTop + Dp(5), w - m, bandTop + Dp(35)};
+    L.filterLabel = {m, bandTop + Dp(40), m + Dp(52), bandTop + Dp(70)};
+    int x = m + Dp(56);
+    for (size_t i = 0; i < kLogButtons.size(); ++i) {
+        const int right = x + Dp(kLogButtons[i].width);
+        L.logButtons[i] = {x, bandTop + Dp(40), right, bandTop + Dp(70)};
+        x = right + Dp(8);
+    }
+    const int logTop = bandTop + Dp(80);
     L.logEdit = {m, logTop, w - m, std::max(logTop + Dp(10), h - Dp(16))};
     L.labelWidth = (w - m - rightX >= Dp(520)) ? Dp(136) : Dp(92);
     return L;
@@ -482,6 +779,14 @@ static void LayoutUi(HWND hwnd) {
         MoveWindow(g_hBtnBrowse, b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE);
     }
     const int bh = Dp(kButtonHeight);
+    if (g_hBtnUpdate) {
+        const RECT b = L.updateButton;
+        MoveWindow(g_hBtnUpdate, b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE);
+    }
+    for (size_t i = 0; i < g_hLogButtons.size(); ++i) {
+        const RECT b = L.logButtons[i];
+        if (g_hLogButtons[i]) MoveWindow(g_hLogButtons[i], b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE);
+    }
     int bw = (int)(L.buttons.right - L.buttons.left - Dp(kButtonGap)) / 2;
     if (bw < Dp(80)) bw = Dp(80);
     if (g_hBtnCompile) {
@@ -497,6 +802,14 @@ static void LayoutUi(HWND hwnd) {
     }
 }
 
+static BuildLogLevel LogFilterLevel(int id) {
+    if (id == IDC_LOG_WARNING) return BuildLogLevel::Warning;
+    if (id == IDC_LOG_ERROR) return BuildLogLevel::Error;
+    return BuildLogLevel::Info;
+}
+
+static bool IsLogFilter(int id) { return id >= IDC_LOG_INFO && id <= IDC_LOG_ERROR; }
+
 static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     if (!dis) return;
     HDC dc = dis->hDC;
@@ -504,7 +817,8 @@ static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
     const bool focused = (dis->itemState & ODS_FOCUS) != 0 && !disabled;
-    const bool filled = dis->CtlID == FilledButtonId();
+    const bool filled = dis->CtlID == FilledButtonId() ||
+                        (IsLogFilter((int)dis->CtlID) && g_StudioLog.Enabled(LogFilterLevel((int)dis->CtlID)));
     const int rad = Dp(8);
 
     HGDIOBJ oldPen = nullptr;
@@ -570,7 +884,7 @@ static void PaintUi(HWND hwnd, HDC dc) {
                   DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         SelectObject(dc, f);
     } else {
-        std::wstring name = std::filesystem::path(g_SelectedDolPath).filename().wstring();
+        std::wstring name = SelectedFileDisplayName();
         RECT n = {L.card.left + Dp(32), L.card.top + cardH * 28 / 100,
                   L.card.right - Dp(32), L.card.top + cardH * 48 / 100};
         HGDIOBJ f = SelectObject(dc, g_hFontCardTitle);
@@ -588,8 +902,7 @@ static void PaintUi(HWND hwnd, HDC dc) {
     }
 
     // Titolo: nome del file oppure stato iniziale.
-    const std::wstring title = hasFile
-        ? std::filesystem::path(g_SelectedDolPath).filename().wstring()
+    const std::wstring title = hasFile ? SelectedFileDisplayName()
         : std::wstring(L"Nessun gioco selezionato");
     HGDIOBJ oldFont = SelectObject(dc, g_hFontTitle);
     SetTextColor(dc, kColorText);
@@ -653,6 +966,14 @@ static void PaintUi(HWND hwnd, HDC dc) {
 
     // Fascia del log a tutta larghezza.
     FillRect(dc, &L.logBand, g_hLogBrush);
+    RECT logTitle = {L.logBand.left + Dp(kMargin), L.logBand.top + Dp(5),
+                     L.updateButton.left - Dp(12), L.logBand.top + Dp(35)};
+    SelectObject(dc, g_hFontUI);
+    SetTextColor(dc, kColorSecondary);
+    DrawTextW(dc, L"Output di compilazione", -1, &logTitle,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    RECT filterLabel = L.filterLabel;
+    DrawTextW(dc, L"Mostra", -1, &filterLabel, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     HGDIOBJ lp = SelectObject(dc, g_hBorderPen);
     MoveToEx(dc, L.logBand.left, L.logBand.top, nullptr);
     LineTo(dc, L.logBand.right, L.logBand.top);
@@ -661,16 +982,20 @@ static void PaintUi(HWND hwnd, HDC dc) {
 
 static void UpdateUiState() {
     const bool fileOk = HasSelectedFile();
+    if (g_hBtnUpdate) {
+        EnableWindow(g_hBtnUpdate, (!g_Compiling && !g_UpdateBusy) ? TRUE : FALSE);
+        InvalidateRect(g_hBtnUpdate, nullptr, FALSE);
+    }
     if (g_hBtnBrowse) {
-        EnableWindow(g_hBtnBrowse, g_Compiling ? FALSE : TRUE);
+        EnableWindow(g_hBtnBrowse, (g_Compiling || g_UpdateBusy) ? FALSE : TRUE);
         InvalidateRect(g_hBtnBrowse, nullptr, FALSE);
     }
     if (g_hBtnCompile) {
-        EnableWindow(g_hBtnCompile, (!g_Compiling && g_HasRepoSources && fileOk) ? TRUE : FALSE);
+        EnableWindow(g_hBtnCompile, (!g_Compiling && !g_UpdateBusy && g_HasRepoSources && fileOk) ? TRUE : FALSE);
         InvalidateRect(g_hBtnCompile, nullptr, FALSE);
     }
     if (g_hBtnRun) {
-        EnableWindow(g_hBtnRun, RunButtonAvailable() ? TRUE : FALSE);
+        EnableWindow(g_hBtnRun, (!g_UpdateBusy && RunButtonAvailable()) ? TRUE : FALSE);
         InvalidateRect(g_hBtnRun, nullptr, FALSE);
     }
     LayoutUi(g_hWndMain);
@@ -679,8 +1004,10 @@ static void UpdateUiState() {
 
 static void SetSelectedFile(const std::wstring& path) {
     g_SelectedDolPath = path;
+    g_AutoSelectedFallback = false;
     g_RunReady = false;
     AppendConsoleLog(L"[GUI] File gioco selezionato: " + path);
+    RefreshSelectedDiscLabel();
     if (HasSelectedFile()) {
         g_StatusText = L"File pronto: avvia Ricompila in EXE.";
         g_StatusKind = StatusKind::Info;
@@ -691,21 +1018,57 @@ static void SetSelectedFile(const std::wstring& path) {
     UpdateUiState();
 }
 
+static ULONGLONG g_LastDiscScanTick = 0;
+static bool TrySelectDetectedDisc(bool force = false) {
+    if (g_Compiling || g_UpdateBusy) return false;
+    if (!g_SelectedDolPath.empty() && !g_AutoSelectedFallback) return false;
+    const ULONGLONG now = GetTickCount64();
+    if (!force && g_LastDiscScanTick && now - g_LastDiscScanTick < 1500) return false;
+    g_LastDiscScanTick = now;
+    const std::string disc = WiiPort::DiscImageReader::FindOpticalDiscDrive();
+    if (disc.empty()) return false;
+    SetSelectedFile(AsciiToWide(disc));
+    return true;
+}
+
 static void FlushConsoleQueueNow() {
-    std::wstring textToAppend;
+    std::queue<std::wstring> pending;
     {
         std::lock_guard<std::mutex> lock(g_LogMutex);
-        while (!g_LogQueue.empty()) {
-            textToAppend += g_LogQueue.front() + L"\r\n";
-            g_LogQueue.pop();
+        pending.swap(g_LogQueue);
+        g_LogMessagePending = false;
+    }
+    g_StudioLog.Append(pending);
+}
+
+static void ClearConsoleNow() {
+    {
+        std::lock_guard<std::mutex> lock(g_LogMutex);
+        std::queue<std::wstring> empty;
+        g_LogQueue.swap(empty);
+        g_LogMessagePending = false;
+    }
+    g_StudioLog.Clear();
+}
+
+static void CopyConsole() {
+    FlushConsoleQueueNow();
+    const std::wstring text = g_StudioLog.VisibleText();
+    if (text.empty()) return;
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+    bool copied = false;
+    if (data) {
+        if (void* dest = GlobalLock(data)) {
+            std::memcpy(dest, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(data);
+            if (OpenClipboard(g_hWndMain)) {
+                if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data)) copied = true;
+                CloseClipboard();
+            }
         }
+        if (!copied) GlobalFree(data);
     }
-    if (!textToAppend.empty() && g_hEditConsole) {
-        int len = GetWindowTextLengthW(g_hEditConsole);
-        SendMessageW(g_hEditConsole, EM_SETSEL, (WPARAM)len, (LPARAM)len);
-        SendMessageW(g_hEditConsole, EM_REPLACESEL, FALSE, (LPARAM)textToAppend.c_str());
-        SendMessageW(g_hEditConsole, EM_SCROLLCARET, 0, 0);
-    }
+    if (!copied) MessageBoxW(g_hWndMain, L"Impossibile copiare il log negli appunti.", L"Console", MB_OK | MB_ICONWARNING);
 }
 
 // Esegue un comando da riga di comando e cattura stdout/stderr in streaming
@@ -761,22 +1124,16 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
     AppendConsoleLog(L"[PROC] Avviato PID=" + std::to_wstring(pi.dwProcessId) + L": " + cmdLine);
 
     // Lettura dello stream in tempo reale
-    CHAR chBuf[512];
+    CHAR chBuf[16384];
     DWORD dwRead;
     std::string lineAccumulator;
 
     while (ReadFile(hChildStd_OUT_Rd, chBuf, sizeof(chBuf) - 1, &dwRead, nullptr) && dwRead > 0) {
-        chBuf[dwRead] = '\0';
         for (DWORD i = 0; i < dwRead; ++i) {
             char c = chBuf[i];
             if (c == '\r') continue;
             if (c == '\n') {
-                int wlen = MultiByteToWideChar(CP_UTF8, 0, lineAccumulator.c_str(), -1, nullptr, 0);
-                if (wlen > 0) {
-                    std::wstring wline(wlen - 1, L'\0');
-                    MultiByteToWideChar(CP_UTF8, 0, lineAccumulator.c_str(), -1, &wline[0], wlen);
-                    AppendConsoleLog(wline);
-                }
+                AppendConsoleLog(DecodeOutputLine(lineAccumulator));
                 lineAccumulator.clear();
             } else {
                 lineAccumulator.push_back(c);
@@ -785,12 +1142,7 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
     }
 
     if (!lineAccumulator.empty()) {
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, lineAccumulator.c_str(), -1, nullptr, 0);
-        if (wlen > 0) {
-            std::wstring wline(wlen - 1, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, lineAccumulator.c_str(), -1, &wline[0], wlen);
-            AppendConsoleLog(wline);
-        }
+        AppendConsoleLog(DecodeOutputLine(lineAccumulator));
     }
 
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -809,7 +1161,9 @@ bool RunProcessCapture(const std::wstring& cmdLine, const std::filesystem::path&
 static bool IsSupportedWiiInput(const std::filesystem::path& p) {
     std::wstring ext = p.extension().wstring();
     for (wchar_t& ch : ext) ch = (wchar_t)towlower(ch);
-    return ext == L".dol" || ext == L".wbfs" || ext == L".iso";
+    if (ext == L".dol" || ext == L".wbfs" || ext == L".iso") return true;
+    const std::string raw = p.string();
+    return WiiPort::DiscImageReader::IsDevicePath(raw) && WiiPort::DiscImageReader::IsDiscImage(raw);
 }
 
 // Esegue il ricompilatore statico dentro la GUI (nessun wiirecomp.exe esterno da avviare)
@@ -835,14 +1189,7 @@ protected:
     }
 private:
     void FlushLine() {
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, line_.c_str(), -1, nullptr, 0);
-        if (wlen > 1) {
-            std::wstring wline(wlen - 1, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, line_.c_str(), -1, wline.data(), wlen);
-            AppendConsoleLog(wline);
-        } else {
-            AppendConsoleLog(L"");
-        }
+        AppendConsoleLog(DecodeOutputLine(line_));
         line_.clear();
     }
     std::string line_;
@@ -860,6 +1207,8 @@ static bool RunRecompilerInline(const std::filesystem::path& dolPath, const std:
     std::streambuf* oldOut = std::cout.rdbuf(&capture);
     std::streambuf* oldErr = std::cerr.rdbuf(&capture);
     int rc = RunWiiRecompiler(4, argv);
+    std::cout.flush();
+    std::cerr.flush();
     std::cout.rdbuf(oldOut);
     std::cerr.rdbuf(oldErr);
     std::cout.flush();
@@ -872,6 +1221,7 @@ static bool RunRecompilerInline(const std::filesystem::path& dolPath, const std:
 void CompilationTask(std::wstring dolPathStr) {
     std::filesystem::path dolPath(dolPathStr);
     std::filesystem::path root = g_ProjectRoot;
+    BuildLog log(root);
 
     AppendConsoleLog(L"============================================================");
     AppendConsoleLog(L"  AVVIO PIPELINE DI RICOMPILAZIONE WIIRECOMP");
@@ -942,7 +1292,7 @@ void CompilationTask(std::wstring dolPathStr) {
             std::error_code ec;
             std::filesystem::remove(root / "build" / "CMakeCache.txt", ec);
             std::filesystem::remove_all(root / "build" / "CMakeFiles", ec);
-            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build -G \"" + generators[gi] + L"\" -DCMAKE_BUILD_TYPE=Release";
+            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build --trace-expand -G \"" + generators[gi] + L"\" -DCMAKE_BUILD_TYPE=Release -DWII_VERBOSE_BUILD_LOG=ON";
             AppendConsoleLog(L"[CMAKE-CFG] Tentativo generatore: " + std::wstring(generators[gi]));
             AppendConsoleLog(L"[CMAKE-CFG] " + cmdCfg);
             configured = RunProcessCapture(cmdCfg, root);
@@ -952,7 +1302,7 @@ void CompilationTask(std::wstring dolPathStr) {
             std::error_code ec;
             std::filesystem::remove(root / "build" / "CMakeCache.txt", ec);
             std::filesystem::remove_all(root / "build" / "CMakeFiles", ec);
-            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build -DCMAKE_BUILD_TYPE=Release";
+            std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build --trace-expand -DCMAKE_BUILD_TYPE=Release -DWII_VERBOSE_BUILD_LOG=ON";
             AppendConsoleLog(L"[CMAKE-CFG] Fallback generatore default");
             AppendConsoleLog(L"[CMAKE-CFG] " + cmdCfg);
             configured = RunProcessCapture(cmdCfg, root);
@@ -963,12 +1313,13 @@ void CompilationTask(std::wstring dolPathStr) {
             PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
             return;
         }
-    }
-
-    // Se il generatore Ninja e' usato, abilita il log completo dei comandi in caso di fallimento:
-    // si puo' rieseguire con --verbose per vedere ogni comando per-core.
-    if (std::filesystem::exists(root / "build" / "build.ninja")) {
-        AppendConsoleLog(L"[INFO] Generatore Ninja attivo: in caso di errore, riesegui con -v per il log completo dei comandi.");
+    } else {
+        std::wstring cmdCfg = L"\"" + cmakeExe + L"\" -S . -B build --trace-expand -DWII_VERBOSE_BUILD_LOG=ON";
+        if (!LogAndRun(L"[CMAKE-CFG]", cmdCfg, root)) {
+            AppendConsoleLog(L"[FATALE] Configurazione CMake fallita!");
+            PostMessageW(g_hWndMain, WM_APP_BUILD_DONE, FALSE, 0);
+            return;
+        }
     }
 
     // 5. Compilazione C++ con CMake / MSBuild in Release
@@ -976,7 +1327,15 @@ void CompilationTask(std::wstring dolPathStr) {
     AppendConsoleLog(L"[STEP 3/3] Compilazione eseguibile nativo Game_Native.exe con CMake / DirectX 12 (parallela su " + std::to_wstring(LogicalCoreCount()) + L" core)...");
     AppendConsoleLog(L"[INFO] Processi paralleli attivi: " + std::to_wstring(LogicalCoreCount()) + L" core logici;");
     AppendConsoleLog(L"[INFO] Uscita di compilazione in tempo reale in basso (ogni comando per-core e' tracciato).");
-    std::wstring cmdBuildGame = L"\"" + cmakeExe + L"\" --build build --config Release -v --parallel " + std::to_wstring(LogicalCoreCount()) + L" --target Game_Native";
+    std::wstring cmdBuildGame = L"\"" + cmakeExe + L"\" --build build --config Release --verbose --parallel " + std::to_wstring(LogicalCoreCount()) + L" --target Game_Native";
+    std::error_code ec;
+    for (const wchar_t* solution : {L"WiiUniversalRecompiler.sln", L"WiiUniversalRecompiler.slnx",
+                                    L"WiiRecompWorkspace.sln", L"WiiRecompWorkspace.slnx"}) {
+        if (std::filesystem::exists(root / "build" / solution, ec)) {
+            cmdBuildGame += L" -- /verbosity:diagnostic";
+            break;
+        }
+    }
 
     if (!LogAndRun(L"[BUILD]", cmdBuildGame, root)) {
         AppendConsoleLog(L"[FATALE] Compilazione C++ di Game_Native.exe fallita!");
@@ -1008,13 +1367,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CREATE: {
             g_hWndMain = hwnd;
             g_Dpi = QueryWindowDpi(hwnd);
+            if (!LoadLibraryW(L"Msftedit.dll")) {
+                MessageBoxW(hwnd, L"Impossibile inizializzare la console di Studio.", L"Studio", MB_OK | MB_ICONERROR);
+                return -1;
+            }
 
             // Barra del titolo nativa di Windows, tema scuro.
             BOOL darkMode = TRUE;
             DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
 
             CreateUiResources();
-
             g_hBtnBrowse = CreateWindowW(L"BUTTON", L"Sfoglia...",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
                 hwnd, (HMENU)IDC_BTN_BROWSE, g_hInstance, nullptr);
@@ -1024,11 +1386,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hBtnRun = CreateWindowW(L"BUTTON", L"Avvia gioco",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
                 hwnd, (HMENU)IDC_BTN_RUN, g_hInstance, nullptr);
+            g_hBtnUpdate = CreateWindowW(L"BUTTON", L"Controlla aggiornamenti",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
+                hwnd, (HMENU)IDC_CHECK_UPDATES, g_hInstance, nullptr);
+            for (size_t i = 0; i < kLogButtons.size(); ++i) {
+                g_hLogButtons[i] = CreateWindowW(L"BUTTON", kLogButtons[i].label,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
+                    hwnd, (HMENU)(INT_PTR)kLogButtons[i].id, g_hInstance, nullptr);
+            }
 
-            g_hEditConsole = CreateWindowExW(0, L"EDIT", L"",
-                WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+            g_hEditConsole = CreateWindowExW(WS_EX_CLIENTEDGE, L"RICHEDIT50W", L"",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
+                ES_AUTOVSCROLL | ES_READONLY | ES_NOHIDESEL | ES_DISABLENOSCROLL,
                 0, 0, 0, 0, hwnd, (HMENU)IDC_EDIT_CONSOLE, g_hInstance, nullptr);
-            SendMessageW(g_hEditConsole, EM_SETLIMITTEXT, (WPARAM)0x7FFFFFFE, 0);
+            if (!g_hEditConsole) {
+                MessageBoxW(hwnd, L"Impossibile creare la console di Studio.", L"Studio", MB_OK | MB_ICONERROR);
+                return -1;
+            }
+            g_StudioLog.Attach(g_hEditConsole);
             ApplyUiFonts();
 
             // Abilita Drag and Drop
@@ -1038,7 +1413,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g_HasRepoSources) {
                 AppendConsoleLog(L"[INFO] Cartella sorgenti del progetto non trovata: uso il runtime integrato nell'exe.");
                 std::filesystem::path ws = WorkspacePath();
-                if (ExtractEmbeddedRuntime(ws) && WriteWorkspaceCMakeLists(ws)) {
+                if (PrepareStudioWorkspace(ws)) {
                     g_ProjectRoot = ws;
                     g_HasRepoSources = true;
                     AppendConsoleLog(L"[INFO] Runtime estratto in: " + ws.wstring());
@@ -1055,11 +1430,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
             if (argv && argc >= 2) {
                 std::filesystem::path cliPath(argv[1]);
-                if (std::filesystem::exists(cliPath) && IsSupportedWiiInput(cliPath)) {
-                    g_SelectedDolPath = cliPath.wstring();
+                const std::string cliRaw = cliPath.string();
+                if ((std::filesystem::exists(cliPath) || WiiPort::DiscImageReader::IsDevicePath(cliRaw)) &&
+                    IsSupportedWiiInput(cliPath)) {
+                    g_SelectedDolPath = WiiPort::DiscImageReader::IsDevicePath(cliRaw)
+                        ? AsciiToWide(WiiPort::DiscImageReader::NormalizePath(cliRaw))
+                        : cliPath.wstring();
+                    RefreshSelectedDiscLabel();
                 }
             }
             if (argv) LocalFree(argv);
+
+            if (g_SelectedDolPath.empty()) {
+                TrySelectDetectedDisc(true);
+            }
 
             if (g_SelectedDolPath.empty() && g_HasRepoSources) {
                 std::filesystem::path defaultDol = g_ProjectRoot / "channel-test" / "betterpii" / "apps" / "betterpii" / "boot.dol";
@@ -1071,6 +1455,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 if (std::filesystem::exists(defaultDol)) {
                     g_SelectedDolPath = defaultDol.wstring();
+                    g_AutoSelectedFallback = true;
                 }
             }
 
@@ -1095,6 +1480,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             FlushConsoleQueueNow();
             return 0;
         }
+
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                TrySelectDetectedDisc();
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        case WM_DEVICECHANGE:
+            if (wParam == DBT_DEVICEARRIVAL) {
+                TrySelectDetectedDisc();
+            }
+            return TRUE;
 
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
@@ -1151,7 +1548,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DRAWITEM: {
             const int id = (int)wParam;
-            if (id == IDC_BTN_BROWSE || id == IDC_BTN_COMPILE || id == IDC_BTN_RUN) {
+            if (id == IDC_BTN_BROWSE || id == IDC_BTN_COMPILE || id == IDC_BTN_RUN ||
+                id == IDC_CHECK_UPDATES || (id >= IDC_LOG_INFO && id <= IDC_LOG_CLEAR)) {
                 DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
                 return TRUE;
             }
@@ -1160,6 +1558,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DROPFILES: {
             HDROP hDrop = (HDROP)wParam;
+            if (g_Compiling || g_UpdateBusy) {
+                DragFinish(hDrop);
+                return 0;
+            }
             wchar_t filePath[MAX_PATH] = L"";
             if (DragQueryFileW(hDrop, 0, filePath, MAX_PATH)) {
                 std::filesystem::path dropPath(filePath);
@@ -1173,22 +1575,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
-        case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLOREDIT: {
-            HDC hdcCtl = (HDC)wParam;
-            HWND hCtl = (HWND)lParam;
-            if (hCtl == g_hEditConsole) {
-                SetTextColor(hdcCtl, kColorText);
-                SetBkColor(hdcCtl, kColorLogBg);
-                return (LRESULT)g_hLogBrush;
-            }
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-
         case WM_COMMAND: {
             int id = LOWORD(wParam);
+            if (IsLogFilter(id)) {
+                g_StudioLog.Toggle(LogFilterLevel(id));
+                InvalidateRect((HWND)lParam, nullptr, FALSE);
+                return 0;
+            }
+            if (id == IDC_LOG_COPY) { CopyConsole(); return 0; }
+            if (id == IDC_LOG_CLEAR) { ClearConsoleNow(); return 0; }
+            if (id == IDC_CHECK_UPDATES) {
+                if (!g_Compiling && !g_UpdateBusy && !g_UpdateThread.joinable()) {
+                    g_UpdateBusy = true;
+                    g_UpdateCancel.store(false);
+                    SetWindowTextW(g_hBtnUpdate, L"Controllo...");
+                    UpdateUiState();
+                    g_UpdateThread = std::thread(CheckStudioUpdates, hwnd);
+                }
+                return 0;
+            }
             if (id == IDC_BTN_BROWSE) {
-                if (g_Compiling) return 0;
+                if (g_Compiling || g_UpdateBusy) return 0;
                 wchar_t szFile[MAX_PATH] = L"";
                 OPENFILENAMEW ofn = {};
                 ofn.lStructSize = sizeof(OPENFILENAMEW);
@@ -1207,7 +1614,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             } else if (id == IDC_BTN_COMPILE) {
-                if (g_Compiling) return 0;
+                if (g_Compiling || g_UpdateBusy) return 0;
                 if (!g_HasRepoSources) {
                     MessageBoxW(hwnd, L"Runtime non disponibile: la cartella sorgenti non e' stata trovata e il runtime integrato non puo' essere estratto.", L"Build non disponibile", MB_OK | MB_ICONINFORMATION);
                     return 0;
@@ -1224,11 +1631,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
                 // Avvio pipeline: barra indeterminata e scelta file bloccata.
                 g_Compiling = true;
+                g_AutoSelectedFallback = false;
                 g_RunReady = false;
                 g_StatusText = L"Compilazione in corso...";
                 g_StatusKind = StatusKind::Info;
                 g_MarqueePos = 0;
-                SetWindowTextW(g_hEditConsole, L"");
+                ClearConsoleNow();
                 if (!g_MarqueeTimer) g_MarqueeTimer = SetTimer(hwnd, IDT_MARQUEE, 30, nullptr);
                 UpdateUiState();
 
@@ -1237,6 +1645,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 g_WorkerThread = std::thread(CompilationTask, g_SelectedDolPath);
             } else if (id == IDC_BTN_RUN) {
+                if (g_UpdateBusy) return 0;
                 std::filesystem::path gameExe = g_LastBuiltExe;
                 if (gameExe.empty() || !std::filesystem::exists(gameExe)) {
                     gameExe = g_ProjectRoot / "build" / "Release" / "Game_Native.exe";
@@ -1283,6 +1692,48 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_APP_UPDATE_DONE: {
+            if (g_UpdateThread.joinable()) g_UpdateThread.join();
+            int choice = IDCANCEL;
+            if (g_UpdateAvailable) choice = ChooseStudioUpdate(hwnd);
+            else MessageBoxW(hwnd, g_UpdateResult.c_str(), L"Aggiornamenti Studio", MB_ICONINFORMATION | MB_OK);
+            if (choice == 201) {
+                SetWindowTextW(g_hBtnUpdate, L"Download...");
+                UpdateUiState();
+                g_UpdateThread = std::thread(DownloadStudioUpdate, hwnd, g_UpdateTag);
+                return 0;
+            }
+            if (choice == 202 && (INT_PTR)ShellExecuteW(hwnd, L"open",
+                L"https://github.com/ValerioMassimoDeCecco/wiirecomp/releases/latest",
+                nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+                MessageBoxW(hwnd, L"Impossibile aprire la pagina della release.", L"Aggiornamenti Studio", MB_ICONERROR | MB_OK);
+            g_UpdateBusy = false;
+            SetWindowTextW(g_hBtnUpdate, L"Controlla aggiornamenti");
+            UpdateUiState();
+            return 0;
+        }
+
+        case WM_APP_UPDATE_PROGRESS: {
+            const std::wstring text = L"Download " + std::to_wstring((unsigned)wParam) + L"%";
+            SetWindowTextW(g_hBtnUpdate, text.c_str());
+            return 0;
+        }
+
+        case WM_APP_UPDATE_DOWNLOADED: {
+            if (g_UpdateThread.joinable()) g_UpdateThread.join();
+            if (wParam && (INT_PTR)ShellExecuteW(hwnd, L"open", g_UpdateInstaller.c_str(),
+                L"/SILENT /NORESTART /RESTARTSTUDIO=1", nullptr, SW_SHOWNORMAL) > 32) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            MessageBoxW(hwnd, wParam ? L"Impossibile avviare l'installer scaricato." : g_UpdateResult.c_str(),
+                L"Aggiornamenti Studio", MB_ICONERROR | MB_OK);
+            g_UpdateBusy = false;
+            SetWindowTextW(g_hBtnUpdate, L"Controlla aggiornamenti");
+            UpdateUiState();
+            return 0;
+        }
+
         case WM_APP_BUILD_DONE: {
             BOOL ok = (BOOL)wParam;
             g_Compiling = false;
@@ -1305,6 +1756,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY: {
+            g_UpdateCancel.store(true);
+            if (g_UpdateThread.joinable()) g_UpdateThread.join();
             if (g_MarqueeTimer) {
                 KillTimer(hwnd, IDT_MARQUEE);
                 g_MarqueeTimer = 0;
@@ -1400,10 +1853,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     RegisterClassW(&wc);
 
+    const std::wstring windowTitle = L"WiiRecomp Studio " + AsciiToWide(kStudioVersion);
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         CLASS_NAME,
-        L"WiiRecomp Studio - Recompilazione Statica Wii → Windows (AOT)",
+        windowTitle.c_str(),
         WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
         winX, winY, winW, winH,
         nullptr, nullptr, hInstance, nullptr

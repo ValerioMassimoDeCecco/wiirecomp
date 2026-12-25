@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <iterator>
 #include "dol_loader.hpp"
 #include "libogc_cluster.hpp"
 #include "libogc_signatures.hpp"
@@ -59,6 +60,27 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
         res.missing.erase(std::remove(res.missing.begin(), res.missing.end(), key), res.missing.end());
         res.ambiguous.erase(std::remove(res.ambiguous.begin(), res.ambiguous.end(), key), res.ambiguous.end());
     };
+
+    // Some devkitPPC builds contain a memset wrapper whose call targets the
+    // wrapper itself. Recognize its complete prologue/epilogue before replacing it.
+    if (!res.Has("memset")) {
+        static constexpr uint32_t wrapper[] = {
+            0x2C050000, 0x9421FFF0, 0x93E1000C, 0x7C7F1B78, 0x4182001C,
+            0x7C0802A6, 0x5484063E, 0x90010014, 0x4BFFFFE1, 0x80010014,
+            0x7C0803A6, 0x7FE3FB78, 0x83E1000C, 0x38210010, 0x4E800020
+        };
+        uint32_t match = 0;
+        size_t count = 0;
+        for (const auto& sc : secs) {
+            for (size_t i = 0; i + std::size(wrapper) <= sc.w.size(); ++i) {
+                if (std::equal(std::begin(wrapper), std::end(wrapper), sc.w.begin() + i)) {
+                    match = sc.base + (uint32_t)(i * 4);
+                    ++count;
+                }
+            }
+        }
+        if (count == 1) MarkResolved("memset", match);
+    }
 
     // 1. Fallback euristico universale per VIDEO_SetNextFramebuffer
     if (!res.Has("video_setnextfb")) {
@@ -259,6 +281,30 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
                 }
                 break;
             }
+        }
+    }
+
+    // ButtonsHeld commonly follows ButtonsDown as a second getter with the same
+    // channel indexing. Prefer that neighbor to an unrelated masked signature.
+    if (res.Has("wpad_b")) {
+        const uint32_t down = res.Get("wpad_b");
+        for (const auto& sc : secs) {
+            if (down < sc.base || down >= sc.base + sc.w.size() * 4) continue;
+            const size_t i = (down - sc.base) / 4;
+            const size_t held = i + 10;
+            auto isButtonGetter = [&](size_t at) {
+                if (at + 8 >= sc.w.size() ||
+                    ((sc.w[at] & 0xFC7FFFFF) != 0x28030004 &&
+                     (sc.w[at] & 0xFC7FFFFF) != 0x28030005) ||
+                    sc.w[at + 2] != 0x1C630154) return false;
+                for (size_t j = at + 3; j < at + 9; ++j)
+                    if (sc.w[j] == 0x4E800020) return true;
+                return false;
+            };
+            if (isButtonGetter(i) && isButtonGetter(held)) {
+                MarkResolved("wpad_c", sc.base + (uint32_t)(held * 4));
+            }
+            break;
         }
     }
 

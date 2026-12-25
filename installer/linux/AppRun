@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+
+HERE="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+exec "$HERE/usr/bin/WiiRecomp_Studio" "$@"

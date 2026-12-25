@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=WiiRecomp Studio
+Comment=Static recompilation for Wii games
+Exec=WiiRecomp_Studio
+Icon=wii-recomp-studio
+Categories=Development;
+Terminal=false

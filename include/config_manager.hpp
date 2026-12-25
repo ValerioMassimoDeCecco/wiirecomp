@@ -33,7 +33,10 @@ struct GameConfig {
     std::string dataDirectory = "./game_data/";
 
     bool LoadFromFile(const std::string& path = "config.ini") {
-        std::vector<std::string> searchPaths = { path, "config.ini", "../config.ini", "../../config.ini", "C:/Users/Valerio/Desktop/wiirecomp/config.ini" };
+        std::vector<std::string> searchPaths = { path, "config.ini", "../config.ini", "../../config.ini" };
+#ifdef _WIN32
+        searchPaths.push_back("C:/Users/Valerio/Desktop/wiirecomp/config.ini");
+#endif
         std::ifstream file;
         std::string loadedPath;
         for (const auto& p : searchPaths) {
@@ -104,7 +107,11 @@ struct GameConfig {
         }
         Log("[CONFIG] Salvataggio configurazione su " + path);
 
+#ifdef _WIN32
         file << "# Wii Native Windows Port - Configurazione\n";
+#else
+        file << "# Wii Native Linux Port - Configurazione\n";
+#endif
         file << "width=" << windowWidth << "\n";
         file << "height=" << windowHeight << "\n";
         file << "fullscreen=" << (fullscreen ? "1" : "0") << "\n";

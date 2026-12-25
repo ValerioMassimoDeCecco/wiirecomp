@@ -6,8 +6,12 @@
 #include <atomic>
 #include <cstdio>
 #include <iostream>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <chrono>
-#include "wii_platform.hpp"
+#include "platform_compat.hpp"
+#endif
 
 #if defined(_MSC_VER)
     #include <intrin.h>
@@ -58,20 +62,25 @@ inline std::string HexStr(uint32_t val) {
 #endif
 #define WII_STR_IMPL(x) #x
 #define WII_STR(x) WII_STR_IMPL(x)
-inline std::string BuildCommit() { return WII_STR(WII_BUILD_COMMIT); }
+#if defined(__GNUC__) || defined(__clang__)
+inline const char kWiiBuildCommit[] __attribute__((used)) = WII_STR(WII_BUILD_COMMIT);
+#else
+inline const char kWiiBuildCommit[] = WII_STR(WII_BUILD_COMMIT);
+#endif
+inline std::string BuildCommit() { return kWiiBuildCommit; }
 
 
 inline uint64_t GetTimeBaseTicks() {
-#if defined(_WIN32)
+#ifdef _WIN32
     static LARGE_INTEGER freq;
     static bool init = (QueryPerformanceFrequency(&freq), true);
     LARGE_INTEGER counter;
     QueryPerformanceCounter(&counter);
     return (uint64_t)((double)counter.QuadPart * (60750000.0 / (double)freq.QuadPart));
 #else
-    // Stessa unita' del timebase Wii (60.75 MHz) da orologio monotono host.
-    const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    using namespace std::chrono;
+    static const auto start = steady_clock::now();
+    const auto ns = duration_cast<nanoseconds>(steady_clock::now() - start).count();
     return (uint64_t)((double)ns * 0.06075);
 #endif
 }
@@ -232,27 +241,21 @@ inline uint64_t ProfCyc() {
     return __rdtsc();
 #elif defined(__x86_64__) || defined(__i386__)
     return __builtin_ia32_rdtsc();
-#elif defined(__aarch64__)
-    uint64_t v = 0;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
-    return v;
-#elif defined(_WIN32)
-    return __builtin_ia32_rdtsc();
 #else
-    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return GetTimeBaseTicks();
 #endif
 }
 
 inline uint64_t ProfUs() {
-#if defined(_WIN32)
+#ifdef _WIN32
     static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
     return (uint64_t)((double)c.QuadPart * 1000000.0 / (double)f.QuadPart);
 #else
-    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    using namespace std::chrono;
+    static const auto start = steady_clock::now();
+    return (uint64_t)duration_cast<microseconds>(steady_clock::now() - start).count();
 #endif
 }
 
@@ -309,6 +312,11 @@ inline uint32_t ViFrameSourceLine(uint32_t outRow, uint32_t fbHeight, XfbDeinter
     uint32_t src = outRow;
     if (mode == XfbDeinterlace::Bob) src = ViFieldSourceLine(outRow >> 1, topField);
     return (src < fbHeight) ? src : (fbHeight - 1u);
+}
+
+// Direct XFB writes need a periodic refresh even when the VI sequence is unchanged.
+inline constexpr bool XfbRefreshDue(uint64_t now, uint64_t lastPresent) {
+    return now - lastPresent >= 16u;
 }
 
 // Converte un XFB YUYV 4:2:2 in RGBA8 con R nel byte basso (layout dell'upload D3D12).

@@ -15,14 +15,15 @@ posizione, propone un ordine di lavoro con stime.
 | :--- | :--- | :--- |
 | **F0 — harness** | **parziale** | `tools/frame_diff.py` (BMP/PNG, allineamento ±N px, MAE/RMSE/P99, quote entro 1/2/4/8 LSB, errore strutturale, SSIM, errore pesato Y'CbCr) con `--selftest` in CI; cattura deterministica nel runtime: `WII_DUMP_FRAME=<N>`, `WII_XFB_DUMP=<path>`, `WII_QUIT_AFTER=<N>`. **Manca** la baseline CSV: richiede la build Windows, un DOL sintetico (S1–S5) e le catture Dolphin pinnate |
 | **F1 — filtro + dither** | **fatto** | filtro bilineare a 4 tap su `TX_SETMODE0` (`mag_filter` bit 4, `min_filter` bit 7) e dithering 2x2 Bayer con quantizzazione RGBA6 su `CMODE0` bit 2; test in `tests/test_gx_visual.cpp` |
-| **F2 — mip/LOD** | da fare | nessuna selezione di livello: `TX_SETMODE1` non è decodificato, `lod_bias` non è letto |
-| **F3 — formato EFB + copy filter** | da fare | `efbPixelFormat` serve solo alla copia con alpha; la quantizzazione avviene solo insieme al dithering |
+| **F2 — mip/LOD** | **fatto** | decodifica `TX_SETMODE0` (filtri mag/min/mip, `diag_lod`, `lod_bias` s2.5, `max_aniso`, `lod_clamp`) e `TX_SETMODE1` (min/max LOD) per tutte le 8 texture; catena mip decodificata e cache per livello; `CalculateLod`/`SampleMipFp` in `EvaluateTEV` (6/10 arg) e nel rasterizer, inclusi i percorsi indiretti; test in `tests/test_gx_visual.cpp` e `tests/test_gx_runtime.cpp`. **Limiti**: TCG scale (`BP 0x30-0x3F`) non decodificato (scala auto = dimensioni texture), filtro isotropico (`max_aniso` letto ma non applicato), `indUtcLod` non risolto; baseline S3 non ancora misurata |
+| **F3 — formato EFB + copy filter** | **parziale** | le scritture EFB quantizzano RGB8, RGBA6 e RGB565; la copia XFB applica il filtro verticale. Restano la reinterpretazione al cambio formato, il filtro per le texture e la scala verticale |
 | **F4 — fill rule e split dei quad** | da fare | — |
 | **F5 — gamma e catena colore** | da fare | — |
 | **F6 — presenter (rescale, deinterlace, formati)** | da fare | — |
 
-F1 chiude solo **G1** e **G2**: non è una dichiarazione di parità, e i livelli L1/L2 restano non
-misurati finché F0 non produce la baseline.
+F1 e F2 chiudono **G1**, **G2** e **G3** con i limiti annotati per F2: non sono una dichiarazione
+di parità, e i livelli L1/L2 restano non misurati finché F0 non produce la baseline. In
+particolare S3 (mip/LOD) non è ancora confrontata con Dolphin o hardware.
 
 ---
 
@@ -141,11 +142,11 @@ in misura. Stime in giorni-uomo, indicative.
 | ID | Sintomo visibile | Causa nel codice | Impatto | Stima | Test che lo prova |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **G1** ~~banding~~ **chiuso (F1)** | Banding su cieli, nebbia, gradienti dei menu: il dithering hardware non c'era | il bit `dither` sta in `CMODE0` (BP 0x41, **bit 2**), non in `GENMODE`, e non era letto. Ora `include/gx_fifo.hpp` lo decodifica e applica la matrice 2x2 Bayer con quantizzazione RGBA6 su `WriteColorEFB` (`ApplyEfbDither`, test in `tests/test_gx_visual.cpp`) | A | 1–2 g | S4 |
-| **G2** ~~filtro texture~~ **chiuso (F1)** | Testo e HUD sfocati o "a blocchi" rispetto alla console; glifi 1 px che si spezzano | `TX_SETMODE0` (BP 0x80-0x83) era letto solo per `wrapS`/`wrapT` e il campionamento era `floor(u·W)`. Ora `mag_filter` (bit 4) e `min_filter` (bit 7) sono letti e il campionamento usa 4 tap bilineari con mezzo texel di offset (`SampleBilinearFp`); **resta** l'assenza di mip (G3) e `TX_SETMODE1` continua a non essere decodificato. Il percorso bilineare copre il caso a texture singola: due texture diverse nello stesso draw restano point-sampled | A | 5–8 g | S2, S6 |
-| **G3** | Aliasing e shimmering su pavimenti/terreni in movimento: nessun mip | nessuna selezione di livello LOD, `lodBias` mai letto (stessa sede di G2) | A | 3–5 g | S3 |
-| **G4** | Nitidezza/sfarfallio diversi in interlacciato; il testo "vibra" come non dovrebbe | filtro di copia GX (deflicker, `GX_SetCopyFilter`) assente: nessuna occorrenza di `deflicker`/`CopyFilter` in `include/` e `src/` | B | 3–5 g | S6 |
+| **G2** ~~filtro texture~~ **chiuso (F1/F2)** | Testo e HUD sfocati o "a blocchi" rispetto alla console; glifi 1 px che si spezzano | `TX_SETMODE0` era letto solo per `wrapS`/`wrapT` e il campionamento era `floor(u·W)`. Ora decodifica anche `mag_filter` (bit 4), `min_filter` (bit 7) e il filtro mip; il campionamento usa 4 tap bilineari con mezzo texel di offset (`SampleBilinearFp`) e, con mip attive, seleziona il livello con LOD da derivate (`SampleTextureDeriv`/`SampleMipFp`). Il percorso bilineare copre il fast path a texture singola e il percorso mip-aware (anche multi-textura/indiretto); i draw multi-textura senza mip restano point-sampled. Limiti F2: scala TCG non decodificata, filtro isotropico, `indUtcLod` non risolto | A | 5–8 g | S2, S6 |
+| **G3** ~~aliasing/shimmering mip~~ **chiuso (F2)** | Aliasing e shimmering su pavimenti/terreni in movimento: nessun mip | `TX_SETMODE0` decodifica `mipmap_filter`, `diag_lod`, `lod_bias` (s2.5), `max_aniso` e `lod_clamp`; `TX_SETMODE1` decodifica `min_lod`/`max_lod`. La catena mip è decodificata/cachata per livello e `CalculateLod`/`SampleMipFp` selezionano il livello (point o linear) in `EvaluateTEV` e nel rasterizer, inclusi i percorsi indiretti. Restano anisotropia, scala TCG e `indUtcLod`; baseline S3 non misurata | A | 3–5 g | S3 |
+| **G4** **parziale** | Nitidezza/sfarfallio diversi in interlacciato; il testo "vibra" come non dovrebbe | La copia XFB usa i coefficienti verticali BP 0x53/0x54 con clamp ai bordi. Restano filtro delle copie texture, scala verticale e confronto con hardware | B | 3–5 g | S6, test FIFO in `tests/test_gx_visual.cpp` |
 | **G5** | Colori globalmente più chiari/scuri o contrastati se il gioco imposta gamma ≠ 1 | nessuna gestione gamma in tutta la catena (nessuna occorrenza di `gamma`); i campi gamma/deflicker di `VI_DISPLAY_CONFIG` non sono applicati dal presenter | B | 2–3 g | S1 |
-| **G6** | Sfumature troppo fini (nessuna quantizzazione) e assenza di dithering conseguente | `efbPixelFormat` (BP 0x43, `include/gx_fifo.hpp:135,878`) è usato **solo** per decidere se la copia ha alpha (`:3605`): RGBA6/RGB565 non quantizzano le scritture EFB | B | 3–4 g | S1, S5 |
+| **G6** **parziale** | Sfumature troppo fini e assenza di dithering conseguente | `efbPixelFormat` quantizza ora le scritture RGB8, RGBA6 e RGB565 nei percorsi generici e ottimizzati. Il formato e il dither sono salvati per i triangoli accodati. Restano la reinterpretazione al cambio di formato e il confronto con l'hardware | B | 3–4 g | S1, S5 |
 | **G7** | Differenze di 1 LSB su superfici illuminate o sfumate | catena TEV/interpolazione in interi con arrotondamenti propri (`EvaluateTEV*`, `RunScanlinePE`); non è mai stata confrontata con l'hardware | C→B | 2–4 g (misura) | S1, S4 |
 | **G8** | Immagine più morbida di Dolphin quando la finestra non è alla risoluzione nativa | sampler `D3D12_FILTER_MIN_MAG_MIP_LINEAR` (`include/native_renderer_d3d12.hpp:137`) + letterbox (`:555`, `include/wii_types.hpp:233`) | B | 0,5–1 g | S2 a 2 risoluzioni |
 | **G9** | Righe orizzontali "a pettine" in movimento dove Dolphin mostra altro | deinterlacciamento `weave` per default (`include/wii_types.hpp:257-284`, `native_renderer_d3d12.hpp:463-476`) | B | 0,5 g (opzione) | S6 |
@@ -168,7 +169,7 @@ YUYV→RGBA è fatta **sulla CPU** (`ConvertXfbToRgba`, `include/wii_types.hpp:2
 | :--- | :--- | :--- | :--- |
 | **F0** | Misura: dump per-frame + XFB raw + `tools/frame_diff.py` + scene S1–S5 estese in `tools/generate_test_dol.py` | — | un report CSV riproducibile per S1–S5 con numeri di partenza (la "baseline" ufficiale) |
 | **F1** **fatto** | G2 + G1: filtro bilineare e dithering | F0 | S2 e S4 passano da "molto diversi" a ≥ 99% pixel entro 2 LSB — criterio **non ancora misurato**: la baseline è F0 |
-| **F2** | G3: selezione mip + LOD bias | F1 | S3: errore medio < 1 LSB, shimmering assente su 30 frame |
+| **F2** **fatto** | G3: selezione mip + LOD bias | F1 | Implementazione e test helper/runtime in `tests/test_gx_visual.cpp` e `tests/test_gx_runtime.cpp`. Criterio S3 (errore medio < 1 LSB, shimmering assente su 30 frame) **non ancora misurato**: la baseline è F0. Restano TCG scale non decodificato, filtro isotropico (`max_aniso` letto ma non applicato), `indUtcLod` non risolto |
 | **F3** | G6 + G4: quantizzazione EFB per formato, filtro di copia | F1 | S1/S5/S6: nessuna differenza > 2 LSB su superfici piatte |
 | **F4** | G10 + G11: regola di riempimento e triangolazione dei quad | F0 | S5: differenze confinate ai bordi, ≤ 1 px, e solo dove lo sono anche in Dolphin |
 | **F5** | G5 + G13: gamma VI e catena colore | F1 | S1: errore per canale ≤ 1 LSB su barre di colore |
@@ -229,9 +230,9 @@ rate sono un trade-off, non un assioma.
 
 | Riferimento | Cosa dimostra |
 | :--- | :--- |
-| `include/gx_fifo.hpp:805-810` | `GENMODE` decodificato senza il bit di dithering |
-| `include/gx_fifo.hpp:921-925` | `TX_SETMODE0`: solo wrap, nessun filtro/LOD |
-| `include/gx_fifo.hpp:1707-1711` | campionamento texture a coordinate floor (point sampling) |
+| `include/gx_fifo.hpp` (`ditherEnabled`, `ApplyEfbDither`) | `CMODE0` bit 2 decodificato e applicato con matrice 2x2 Bayer + quantizzazione RGBA6 (F1) |
+| `include/gx_fifo.hpp` (`TX_SETMODE0`/`TX_SETMODE1`) | wrap, `mag_filter`/`min_filter`/`mipmap_filter`, `diag_lod`, `lod_bias`, `max_aniso`, `lod_clamp`, `min_lod`/`max_lod` decodificati (F1/F2) |
+| `include/gx_fifo.hpp` (`SampleBilinearFp`, `SampleTextureDeriv`, `SampleMipFp`) | bilineare 4-tap e selezione mip con LOD da derivate; point sampling legacy per filtro disabilitato/non-mip |
 | `include/gx_fifo.hpp:135,878,3605` | `efbPixelFormat` usato solo per l'alpha in copia |
 | `include/gx_fifo.hpp:1382-1386` | suddivisione dei quad in due triangoli `(0,1,2)+(0,2,3)` |
 | `include/gx_fifo.hpp:3584-3596` | encoding EFB→XFB YUYV (BT.601 studio-swing, crominanza mediata) |
@@ -242,9 +243,11 @@ rate sono un trade-off, non un assioma.
 | `include/native_renderer_d3d12.hpp:183-187,216` | shader passthrough, nessun MSAA (`SampleDesc.Count = 1`) |
 | `include/wii_types.hpp:233,257-284` | letterbox e mappatura weave/bob |
 | `src/runtime/native_main.cpp:206-232` | `WII_SSAA`, `WII_PRESENT_DUMP` (throttle 500 ms) |
-| assenza di `deflicker`/`CopyFilter`/`gamma` in `include/` e `src/` | filtro di copia e gamma non implementati |
+| `include/gx_fifo.hpp` (`copyFilterLo`, `copyFilterHi`) | filtro verticale EFB→XFB; gamma e filtro delle copie texture ancora da implementare |
 | `include/gx_fifo.hpp` (`ApplyEfbDither`, `SampleBilinearFp`, `magFilter`/`minFilter`, `ditherEnabled`) | **F1**: dither RGBA6 e filtro bilineare applicati |
-| `tests/test_gx_visual.cpp` | test di dither (matrice, canali, quantizzazione) e bilineare (centri texel, punti medi, wrap) |
+| `include/gx_fifo.hpp` (`CalculateLod`, `SampleMipFp`, `SampleTextureDeriv`, `mipmapFilter`, `lodBias`, `minLod`/`maxLod`) | **F2**: selezione mip point/linear, LOD bias e clamp; restano TCG scale, anisotropia e `indUtcLod` |
+| `tests/test_gx_visual.cpp` | test di dither, quantizzazione e scritture EFB via FIFO (blend, alpha, texture e clear), bilineare e helper mip/LOD |
+| `tests/test_gx_runtime.cpp` | test runtime F2: decode BP, cache mip/truncation, invalidazione copie, `EvaluateTEV`, indiretto e raster mip |
 | `tools/frame_diff.py` | confronto frame con `--selftest` (round-trip BMP/PNG, allineamento, metriche) eseguito in CI |
 | `src/runtime/native_main.cpp` (`SaveXfbRaw`, `WII_DUMP_FRAME`, `WII_QUIT_AFTER`) | cattura deterministica dell'XFB grezzo |
 
@@ -253,7 +256,8 @@ Comandi per ricontrollare:
 ```bash
 grep -n "ditherEnabled\|ApplyEfbDither" include/gx_fifo.hpp   # dither: CMODE0 bit 2
 grep -n "magFilter\|SampleBilinearFp" include/gx_fifo.hpp      # filtro: TX_SETMODE0 bit 4/7
-grep -n "lodBias\|TX_SETMODE1" include/gx_fifo.hpp             # ancora assenti (F2)
-grep -rn -i "deflicker\|copyfilter\|gamma" include/ src/   # nessun risultato
+grep -n "CalculateLod\|SampleMipFp\|mipmapFilter" include/gx_fifo.hpp  # F2: mip/LOD (TCG scale e indUtcLod fuori)
+grep -n "copyFilterLo\|copyFilterHi" include/gx_fifo.hpp     # filtro di copia XFB
+grep -rn -i "gamma" include/ src/                           # gamma da verificare
 grep -n "MIN_MAG_MIP_LINEAR\|SampleDesc.Count" include/native_renderer_d3d12.hpp
 ```

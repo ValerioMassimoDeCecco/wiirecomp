@@ -153,46 +153,14 @@ static bool SaveXfbBmp(const uint8_t* xfb, const std::string& filename, uint32_t
 
     out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
 
-    std::vector<uint32_t> bgra(width * height);
-    const uint8_t* pSrc = xfb;
-    uint32_t* pDst = bgra.data();
-
-    for (uint32_t y = 0; y < height; ++y) {
-        for (uint32_t x = 0; x < width; x += 2) {
-            uint8_t y0 = pSrc[0];
-            uint8_t u  = pSrc[1];
-            uint8_t y1 = pSrc[2];
-            uint8_t v  = pSrc[3];
-            pSrc += 4;
-
-            if ((y0 | u | y1 | v) == 0) {
-                pDst[y * width + x]     = 0xFF000000u;
-                pDst[y * width + x + 1] = 0xFF000000u;
-                continue;
-            }
-
-            int c0 = (int)y0 - 16; if (c0 < 0) c0 = 0;
-            int c1 = (int)y1 - 16; if (c1 < 0) c1 = 0;
-            int d = (int)u - 128;
-            int e = (int)v - 128;
-
-            auto ToBgra = [](int c, int d, int e) -> uint32_t {
-                int r = (298 * c + 409 * e + 128) >> 8;
-                int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-                int b = (298 * c + 516 * d + 128) >> 8;
-                if (r < 0) r = 0; else if (r > 255) r = 255;
-                if (g < 0) g = 0; else if (g > 255) g = 255;
-                if (b < 0) b = 0; else if (b > 255) b = 255;
-                return (0xFF000000u) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-            };
-
-            pDst[y * width + x]     = ToBgra(c0, d, e);
-            pDst[y * width + x + 1] = ToBgra(c1, d, e);
-        }
-    }
-
-    out.write(reinterpret_cast<const char*>(bgra.data()), imageSize);
-    return true;
+    std::vector<uint32_t> pixels((size_t)width * height);
+    ConvertXfbToRgba(xfb, width, height, pixels.data(), width, false, true,
+                     XfbDeinterlace::Weave, true);
+    // BMP stores BGRA, while the presenter uses RGBA.
+    for (uint32_t& p : pixels)
+        p = (p & 0xFF00FF00u) | ((p & 0xFFu) << 16) | ((p >> 16) & 0xFFu);
+    out.write(reinterpret_cast<const char*>(pixels.data()), imageSize);
+    return out.good();
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
@@ -537,6 +505,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             if (st.btnA)      b |= 0x0800u;
             if (st.btnMinus)  b |= 0x1000u;
             if (st.btnHome)   b |= 0x8000u;
+            g_Memory.wpadButtons.store(b | st.mouseDpad, std::memory_order_relaxed);
             static uint16_t s_lastLoggedButtons = 0;
             if (b != s_lastLoggedButtons) {
                 char ibuf[64];
@@ -635,12 +604,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             }
         }
 
-        // Presentazione lockstep col guest: un upload+Present(1) per ogni nuovo frame
-        // (seq TFBL cambiata), flip allo vsync del display. Niente re-present periodici:
-        // ri-uploadavano lo stesso buffer (con fence stall sul thread UI) e, sui titoli
-        // a buffer singolo, potevano ricopiare un frame a meta' disegno = tearing.
+        // Il guest puo' scrivere direttamente nell'XFB senza cambiare la seq VI.
+        // In quel caso ripresenta al ritmo del display per rendere visibili le modifiche.
         static uint64_t s_LastRenderedXfbSeq = ~0ULL;
         static uint64_t s_LastFieldSeq = 0;
+        static ULONGLONG s_LastPresentTick = 0;
         const uint64_t curXfbSeq = g_Memory.xfbSeq.load(std::memory_order_acquire);
         const ULONGLONG nowTick = GetTickCount64();
         const bool xfbChanged = (curXfbSeq != s_LastRenderedXfbSeq);
@@ -668,7 +636,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         const bool fieldMode = fieldSeparated && s_FieldsSeparate;
         const uint64_t curFieldSeq = fieldMode ? g_Memory.viFieldSeq.load(std::memory_order_acquire) : 0;
         const bool fieldChanged = fieldMode && curFieldSeq != s_LastFieldSeq;
-        if (g_Renderer.device && (xfbChanged || fieldChanged || g_Renderer.resizeDirty)) {
+        const bool refreshDue = WiiPort::XfbRefreshDue(nowTick, s_LastPresentTick);
+        if (g_Renderer.device && (xfbChanged || fieldChanged || g_Renderer.resizeDirty || refreshDue)) {
             float dispAspect = g_Config.aspectRatio;
             if (dispAspect == 0.0f || (dispAspect < 0.0f && dispAspect > -1.5f)) {
                 // Presenter stile Dolphin (CalculateDrawAspectRatio):
@@ -715,6 +684,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                                    xfbHostPtr,
                                    g_Memory.xfbWidth, g_Memory.xfbHeight, presentedSeq,
                                    fieldMode, g_Memory.viCurrentFieldTop);
+            s_LastPresentTick = nowTick;
             if (!firstFramePresentedLogged) {
                 firstFramePresentedLogged = true;
                 Log("[LOOP] Primo frame guest presentato: XFB " + std::to_string(g_Memory.xfbWidth) + "x" +

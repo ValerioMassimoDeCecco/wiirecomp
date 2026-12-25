@@ -1,0 +1,857 @@
+capstone 5.0.7
+80004000: li         r3, 0
+80004004: mtmsr      r3
+80004008: isync      
+8000400c: lis        r3, -0x8000
+80004010: ori        r3, r3, 0x4028
+80004014: clrlwi     r3, r3, 2
+80004018: mtspr      0x1a, r3
+8000401c: li         r4, 0
+80004020: mtspr      0x1b, r4
+80004024: rfi        
+80004028: li         r0, 0
+8000402c: mtibatu    0, r0
+80004030: mtdbatu    0, r0
+80004034: mtibatu    1, r0
+80004038: mtdbatu    1, r0
+8000403c: mtibatu    2, r0
+80004040: mtdbatu    2, r0
+80004044: mtibatu    3, r0
+80004048: mtdbatu    3, r0
+8000404c: isync      
+80004050: li         r4, 2
+80004054: lis        r3, -0x8000
+80004058: ori        r3, r3, 0x1fff
+8000405c: mtibatl    0, r4
+80004060: mtibatu    0, r3
+80004064: mtdbatl    0, r4
+80004068: mtdbatu    0, r3
+8000406c: li         r4, 0x2a
+80004070: lis        r3, -0x4000
+80004074: ori        r3, r3, 0x1fff
+80004078: mtdbatl    1, r4
+8000407c: mtdbatu    1, r3
+80004080: isync      
+80004084: lis        r3, -0x8000
+80004088: ori        r3, r3, 0x409c
+8000408c: mtspr      0x1a, r3
+80004090: li         r4, 0x2030
+80004094: mtspr      0x1b, r4
+80004098: rfi        
+8000409c: lis        r1, -0x7fe9
+800040a0: ori        r1, r1, 0xce20
+800040a4: li         r0, 0
+800040a8: stwu       r0, -0x10(r1)
+800040ac: mtfsfi     cr7, 0
+800040b0: lis        r3, -0x8000
+800040b4: ori        r3, r3, 0x4e20
+800040b8: lis        r4, -0x7fea
+800040bc: ori        r4, r4, 0xce20
+800040c0: cmplw      r3, r4
+800040c4: bge        0x800040d4
+800040c8: stw        r0, 0(r3)
+800040cc: addi       r3, r3, 4
+800040d0: b          0x800040c0
+800040d4: bl         0x800042ac
+800040d8: b          0x800040d8
+800040dc: lis        r9, -0x8000
+800040e0: lis        r10, -0x8000
+800040e4: lfs        f0, 0x4db8(r9)
+800040e8: lfs        f12, 0x4dbc(r10)
+800040ec: fcmpu      cr0, f1, f0
+800040f0: ble        0x80004164
+800040f4: fsubs      f1, f1, f12
+800040f8: fcmpu      cr0, f1, f0
+800040fc: bgt        0x800040f4
+80004100: lis        r10, -0x8000
+80004104: lfs        f0, 0x4dc4(r10)
+80004108: fcmpu      cr0, f1, f0
+8000410c: ble        0x80004198
+80004110: lfs        f0, 0x4db8(r9)
+80004114: fsubs      f1, f0, f1
+80004118: fmuls      f12, f1, f1
+8000411c: lis        r10, -0x8000
+80004120: lis        r9, -0x8000
+80004124: lfs        f0, 0x4dd0(r10)
+80004128: lfs        f11, 0x4dd8(r9)
+8000412c: lis        r9, -0x8000
+80004130: lfs        f9, 0x4dcc(r9)
+80004134: lis        r9, -0x8000
+80004138: fdivs      f0, f12, f0
+8000413c: lfs        f10, 0x4dd4(r9)
+80004140: fdivs      f11, f12, f11
+80004144: fdivs      f12, f12, f9
+80004148: fsubs      f0, f10, f0
+8000414c: fneg       f11, f11
+80004150: fneg       f12, f12
+80004154: fmadds     f0, f0, f11, f10
+80004158: fmadds     f0, f0, f12, f10
+8000415c: fmuls      f1, f0, f1
+80004160: blr        
+80004164: lis        r8, -0x8000
+80004168: lis        r10, -0x8000
+8000416c: lfs        f0, 0x4dc0(r8)
+80004170: lfs        f12, 0x4dbc(r10)
+80004174: fcmpu      cr0, f1, f0
+80004178: bge        0x80004100
+8000417c: fadds      f1, f1, f12
+80004180: fcmpu      cr0, f1, f0
+80004184: blt        0x8000417c
+80004188: lis        r10, -0x8000
+8000418c: lfs        f0, 0x4dc4(r10)
+80004190: fcmpu      cr0, f1, f0
+80004194: bgt        0x80004110
+80004198: lis        r9, -0x8000
+8000419c: lfs        f0, 0x4dc8(r9)
+800041a0: fcmpu      cr0, f1, f0
+800041a4: bge        0x80004118
+800041a8: lis        r9, -0x8000
+800041ac: lfs        f0, 0x4dc0(r9)
+800041b0: fsubs      f1, f0, f1
+800041b4: b          0x80004118
+800041b8: stwu       r1, -0x40(r1)
+800041bc: mflr       r0
+800041c0: stw        r0, 0x44(r1)
+800041c4: stfd       f26, 0x10(r1)
+800041c8: stfd       f27, 0x18(r1)
+800041cc: fmr        f27, f3
+800041d0: stfd       f28, 0x20(r1)
+800041d4: stfd       f29, 0x28(r1)
+800041d8: stfd       f30, 0x30(r1)
+800041dc: fmr        f30, f1
+800041e0: stfd       f31, 0x38(r1)
+800041e4: fmr        f31, f2
+800041e8: stw        r31, 0xc(r1)
+800041ec: mr         r31, r3
+800041f0: bl         0x800040dc
+800041f4: lis        r9, -0x8000
+800041f8: lfs        f26, 0x4dc4(r9)
+800041fc: fmr        f29, f1
+80004200: fadds      f1, f30, f26
+80004204: bl         0x800040dc
+80004208: lfs        f0, 8(r31)
+8000420c: fmr        f30, f1
+80004210: lfs        f12, 4(r31)
+80004214: fmuls      f11, f29, f0
+80004218: fmuls      f0, f30, f0
+8000421c: fmr        f1, f31
+80004220: fmsubs     f30, f30, f12, f11
+80004224: fmadds     f29, f29, f12, f0
+80004228: bl         0x800040dc
+8000422c: fmr        f28, f1
+80004230: fadds      f1, f31, f26
+80004234: bl         0x800040dc
+80004238: lfs        f0, 0(r31)
+8000423c: fmuls      f12, f29, f28
+80004240: fmuls      f28, f28, f0
+80004244: fmr        f31, f1
+80004248: fmr        f1, f27
+8000424c: fmsubs     f29, f29, f31, f28
+80004250: fmadds     f31, f31, f0, f12
+80004254: stfs       f29, 8(r31)
+80004258: bl         0x800040dc
+8000425c: fmr        f29, f1
+80004260: fadds      f1, f27, f26
+80004264: bl         0x800040dc
+80004268: fmuls      f0, f30, f29
+8000426c: lwz        r0, 0x44(r1)
+80004270: fmuls      f30, f30, f1
+80004274: lfd        f26, 0x10(r1)
+80004278: lfd        f27, 0x18(r1)
+8000427c: mtlr       r0
+80004280: fmsubs     f0, f31, f1, f0
+80004284: lfd        f28, 0x20(r1)
+80004288: fmadds     f31, f31, f29, f30
+8000428c: lfd        f29, 0x28(r1)
+80004290: stfs       f0, 0(r31)
+80004294: lfd        f30, 0x30(r1)
+80004298: stfs       f31, 4(r31)
+8000429c: lwz        r31, 0xc(r1)
+800042a0: lfd        f31, 0x38(r1)
+800042a4: addi       r1, r1, 0x40
+800042a8: blr        
+800042ac: lis        r9, -0x3400
+800042b0: lis        r10, -0x3400
+800042b4: ori        r9, r9, 0x2000
+800042b8: ori        r10, r10, 0x206c
+800042bc: lhz        r9, 0(r9)
+800042c0: mflr       r0
+800042c4: lhz        r10, 0(r10)
+800042c8: stwu       r1, -0x1e0(r1)
+800042cc: rlwinm     r9, r9, 0x1c, 0x16, 0x1f
+800042d0: andi.      r10, r10, 1
+800042d4: stw        r0, 0x1e4(r1)
+800042d8: stfd       f28, 0x1c0(r1)
+800042dc: stfd       f29, 0x1c8(r1)
+800042e0: stfd       f30, 0x1d0(r1)
+800042e4: stfd       f31, 0x1d8(r1)
+800042e8: stw        r14, 0x178(r1)
+800042ec: stw        r15, 0x17c(r1)
+800042f0: stw        r16, 0x180(r1)
+800042f4: stw        r17, 0x184(r1)
+800042f8: stw        r18, 0x188(r1)
+800042fc: stw        r19, 0x18c(r1)
+80004300: stw        r20, 0x190(r1)
+80004304: stw        r21, 0x194(r1)
+80004308: stw        r22, 0x198(r1)
+8000430c: stw        r23, 0x19c(r1)
+80004310: stw        r24, 0x1a0(r1)
+80004314: stw        r25, 0x1a4(r1)
+80004318: stw        r26, 0x1a8(r1)
+8000431c: stw        r27, 0x1ac(r1)
+80004320: stw        r28, 0x1b0(r1)
+80004324: stw        r29, 0x1b4(r1)
+80004328: stw        r30, 0x1b8(r1)
+8000432c: stw        r31, 0x1bc(r1)
+80004330: bne        0x80004338
+80004334: slwi       r9, r9, 1
+80004338: addi       r10, r9, -0xf0
+8000433c: cmplwi     r10, 0x150
+80004340: bgt        0x8000434c
+80004344: lis        r10, -0x8000
+80004348: stw        r9, 0x4e1c(r10)
+8000434c: lis        r10, -0x3400
+80004350: lis        r9, -0x3400
+80004354: ori        r10, r10, 0x201c
+80004358: ori        r9, r9, 0x2024
+8000435c: lwz        r12, 0(r10)
+80004360: lwz        r9, 0(r9)
+80004364: andis.     r10, r9, 0x1000
+80004368: clrlwi     r9, r9, 8
+8000436c: beq        0x80004374
+80004370: slwi       r9, r9, 5
+80004374: andis.     r10, r12, 0x1000
+80004378: clrlwi     r10, r12, 8
+8000437c: beq        0x80004384
+80004380: slwi       r10, r10, 5
+80004384: subf.      r9, r10, r9
+80004388: stw        r9, 0x13c(r1)
+8000438c: beq        0x800043a0
+80004390: cmpwi      r9, -0x500
+80004394: beq        0x800043a0
+80004398: li         r9, 0x500
+8000439c: stw        r9, 0x13c(r1)
+800043a0: lis        r9, -0x8000
+800043a4: lis        r14, -0x8000
+800043a8: addi       r9, r9, 0x4d74
+800043ac: lis        r15, -0x8000
+800043b0: stw        r9, 0x138(r1)
+800043b4: lis        r9, -0x8000
+800043b8: mtlr       r9
+800043bc: rlwinm     r9, r12, 0, 4, 7
+800043c0: stw        r9, 0x140(r1)
+800043c4: addi       r9, r14, 0x4e20
+800043c8: stw        r9, 0x154(r1)
+800043cc: lis        r22, -0x8000
+800043d0: addi       r9, r15, 0x4e1c
+800043d4: lis        r16, -0x8000
+800043d8: stw        r9, 0x150(r1)
+800043dc: addi       r9, r22, 0x4dfc
+800043e0: lis        r17, -0x8000
+800043e4: stw        r9, 0x10c(r1)
+800043e8: addi       r9, r16, 0x4e00
+800043ec: lis        r18, -0x8000
+800043f0: stw        r9, 0x110(r1)
+800043f4: addi       r9, r17, 0x4e04
+800043f8: lis        r23, -0x8000
+800043fc: stw        r9, 0x114(r1)
+80004400: addi       r9, r18, 0x4d60
+80004404: lis        r28, -0x8000
+80004408: stw        r9, 0x12c(r1)
+8000440c: addi       r9, r23, 0x4de0
+80004410: stw        r9, 0x130(r1)
+80004414: lis        r30, -0x8000
+80004418: addi       r9, r28, 0x4e08
+8000441c: lis        r31, -0x8000
+80004420: stw        r9, 0x164(r1)
+80004424: addi       r9, r30, 0x4de4
+80004428: stw        r9, 0x134(r1)
+8000442c: lis        r11, -0x8000
+80004430: addi       r9, r31, 0x4de8
+80004434: lis        r3, -0x8000
+80004438: stw        r9, 0x118(r1)
+8000443c: addi       r9, r11, 0x4e10
+80004440: stw        r9, 0x144(r1)
+80004444: lis        r4, -0x8000
+80004448: addi       r9, r3, 0x4e14
+8000444c: lis        r5, -0x8000
+80004450: stw        r9, 0x148(r1)
+80004454: addi       r9, r4, 0x4e18
+80004458: stw        r9, 0x14c(r1)
+8000445c: lis        r6, 0x2aaa
+80004460: addi       r9, r5, 0x4dbc
+80004464: lis        r7, -0x3400
+80004468: stw        r9, 0x124(r1)
+8000446c: ori        r9, r6, 0xaaab
+80004470: stw        r9, 0x11c(r1)
+80004474: lis        r8, -0x3400
+80004478: ori        r9, r7, 0x201c
+8000447c: lis        r10, -0x3400
+80004480: stw        r9, 0x158(r1)
+80004484: ori        r9, r8, 0x2024
+80004488: stw        r9, 0x15c(r1)
+8000448c: ori        r9, r10, 0x3000
+80004490: stw        r9, 0x160(r1)
+80004494: mflr       r9
+80004498: ori        r9, r9, 0x1804
+8000449c: lis        r0, -0x8000
+800044a0: lis        r29, -0x8000
+800044a4: stw        r9, 0x168(r1)
+800044a8: ori        r9, r0, 0x1808
+800044ac: lfs        f31, 0x4ddc(r29)
+800044b0: stw        r9, 0x16c(r1)
+800044b4: mflr       r9
+800044b8: ori        r9, r9, 0x1800
+800044bc: fmr        f29, f31
+800044c0: stw        r9, 0x170(r1)
+800044c4: fmr        f30, f31
+800044c8: li         r9, 0
+800044cc: lis        r25, -0x8000
+800044d0: lis        r19, -0x8000
+800044d4: lis        r20, -0x8000
+800044d8: lis        r21, -0x8000
+800044dc: lis        r27, -0x8000
+800044e0: lis        r26, -0x3400
+800044e4: lis        r24, 0x1e
+800044e8: stw        r9, 0x120(r1)
+800044ec: addi       r29, r29, 0x4ddc
+800044f0: stw        r9, 0x128(r1)
+800044f4: addi       r25, r25, 0x4dec
+800044f8: addi       r19, r19, 0x4df0
+800044fc: addi       r20, r20, 0x4df4
+80004500: addi       r21, r21, 0x4df8
+80004504: addi       r27, r27, 0x4e0c
+80004508: ori        r26, r26, 0x202c
+8000450c: ori        r24, r24, 0x8480
+80004510: addi       r23, r1, 0x54
+80004514: addi       r17, r1, 8
+80004518: lis        r31, 0x4330
+8000451c: lwz        r9, 0x150(r1)
+80004520: lwz        r10, 0x120(r1)
+80004524: lwz        r30, 0(r9)
+80004528: lis        r9, 0xb
+8000452c: ori        r9, r9, 0x4000
+80004530: neg        r14, r10
+80004534: cmpwi      r30, 0
+80004538: and        r14, r14, r9
+8000453c: lwz        r9, 0x154(r1)
+80004540: add        r14, r9, r14
+80004544: mulli      r9, r30, 0x140
+80004548: addi       r10, r14, -4
+8000454c: ble        0x80004574
+80004550: lis        r8, 0x1080
+80004554: srwi       r9, r9, 2
+80004558: mtctr      r9
+8000455c: ori        r8, r8, 0x1080
+80004560: stw        r8, 4(r10)
+80004564: stw        r8, 8(r10)
+80004568: stw        r8, 0xc(r10)
+8000456c: stwu       r8, 0x10(r10)
+80004570: bdnz       0x80004560
+80004574: lwz        r22, 0x138(r1)
+80004578: srawi      r15, r30, 1
+8000457c: addze      r15, r15
+80004580: lfs        f28, 0(r25)
+80004584: addi       r16, r1, 0x24
+80004588: addi       r18, r1, 4
+8000458c: li         r28, 8
+80004590: lbz        r8, 0(r22)
+80004594: fmr        f3, f31
+80004598: lbz        r10, 1(r22)
+8000459c: fmr        f2, f29
+800045a0: extsb      r8, r8
+800045a4: lbz        r9, 2(r22)
+800045a8: xoris      r8, r8, 0x8000
+800045ac: stw        r31, 0x78(r1)
+800045b0: stw        r8, 0x7c(r1)
+800045b4: extsb      r10, r10
+800045b8: xoris      r10, r10, 0x8000
+800045bc: stw        r31, 0x80(r1)
+800045c0: stw        r10, 0x84(r1)
+800045c4: extsb      r9, r9
+800045c8: lfd        f0, 0x78(r1)
+800045cc: xoris      r9, r9, 0x8000
+800045d0: stw        r9, 0x8c(r1)
+800045d4: fmr        f1, f30
+800045d8: fsub       f11, f0, f28
+800045dc: stw        r31, 0x88(r1)
+800045e0: lfd        f0, 0x80(r1)
+800045e4: addi       r3, r1, 0x48
+800045e8: addi       r22, r22, 3
+800045ec: fsub       f12, f0, f28
+800045f0: lfd        f0, 0x88(r1)
+800045f4: frsp       f11, f11
+800045f8: fsub       f0, f0, f28
+800045fc: frsp       f12, f12
+80004600: stfs       f11, 0x48(r1)
+80004604: frsp       f0, f0
+80004608: stfs       f12, 0x4c(r1)
+8000460c: stfs       f0, 0x50(r1)
+80004610: bl         0x800041b8
+80004614: lfs        f12, 0(r19)
+80004618: xoris      r10, r30, 0x8000
+8000461c: lfs        f11, 0x50(r1)
+80004620: xoris      r9, r15, 0x8000
+80004624: lfs        f0, 0(r20)
+80004628: addic.     r28, r28, -1
+8000462c: fadds      f11, f11, f12
+80004630: lfs        f8, 0(r21)
+80004634: lfs        f12, 0x48(r1)
+80004638: lfs        f9, 0x4c(r1)
+8000463c: fdivs      f0, f0, f11
+80004640: lwz        r8, 0x10c(r1)
+80004644: lfs        f10, 0(r8)
+80004648: fmadds     f12, f12, f0, f8
+8000464c: fmuls      f0, f0, f9
+80004650: stfsu      f12, 4(r16)
+80004654: stw        r31, 0x90(r1)
+80004658: stw        r10, 0x94(r1)
+8000465c: stw        r31, 0x98(r1)
+80004660: lfd        f12, 0x90(r1)
+80004664: stw        r9, 0x9c(r1)
+80004668: fsub       f11, f12, f28
+8000466c: lfd        f12, 0x98(r1)
+80004670: frsp       f11, f11
+80004674: fsub       f12, f12, f28
+80004678: fmuls      f0, f0, f11
+8000467c: frsp       f12, f12
+80004680: fdivs      f0, f0, f10
+80004684: fadds      f0, f0, f12
+80004688: stfsu      f0, 4(r18)
+8000468c: bne        0x80004590
+80004690: lis        r9, -0x8000
+80004694: lfs        f28, 0(r25)
+80004698: addi       r16, r9, 0x4d8c
+8000469c: lwz        r9, 0x138(r1)
+800046a0: addi       r28, r9, 0x2b
+800046a4: lwz        r9, 0x128(r1)
+800046a8: mr         r15, r9
+800046ac: addi       r18, r9, 0x240
+800046b0: b          0x800046c8
+800046b4: addi       r15, r15, 0x60
+800046b8: addi       r16, r16, 3
+800046bc: cmplw      r18, r15
+800046c0: addi       r28, r28, 4
+800046c4: beq        0x80004b50
+800046c8: lbz        r8, 0(r16)
+800046cc: fmr        f3, f31
+800046d0: lbz        r10, 1(r16)
+800046d4: fmr        f2, f29
+800046d8: extsb      r8, r8
+800046dc: lbz        r9, 2(r16)
+800046e0: xoris      r8, r8, 0x8000
+800046e4: stw        r31, 0xa0(r1)
+800046e8: stw        r8, 0xa4(r1)
+800046ec: extsb      r10, r10
+800046f0: xoris      r10, r10, 0x8000
+800046f4: stw        r31, 0xa8(r1)
+800046f8: lfd        f0, 0xa0(r1)
+800046fc: extsb      r9, r9
+80004700: stw        r10, 0xac(r1)
+80004704: xoris      r9, r9, 0x8000
+80004708: stw        r9, 0xb4(r1)
+8000470c: fsub       f11, f0, f28
+80004710: stw        r31, 0xb0(r1)
+80004714: fmr        f1, f30
+80004718: lfd        f0, 0xa8(r1)
+8000471c: addi       r3, r1, 0x68
+80004720: frsp       f11, f11
+80004724: fsub       f12, f0, f28
+80004728: lfd        f0, 0xb0(r1)
+8000472c: fsub       f0, f0, f28
+80004730: stfs       f11, 0x68(r1)
+80004734: frsp       f12, f12
+80004738: frsp       f0, f0
+8000473c: stfs       f12, 0x6c(r1)
+80004740: stfs       f0, 0x70(r1)
+80004744: bl         0x800041b8
+80004748: lwz        r9, 0x110(r1)
+8000474c: lfs        f12, 0x70(r1)
+80004750: lfs        f11, 0(r9)
+80004754: lwz        r9, 0x114(r1)
+80004758: lfs        f0, 0(r29)
+8000475c: lfs        f10, 0(r9)
+80004760: fmadds     f11, f12, f11, f10
+80004764: fcmpu      cr0, f11, f0
+80004768: cror       cr0eq, cr0gt, cr0un
+8000476c: bne        0x800046b4
+80004770: lwz        r9, 0x11c(r1)
+80004774: clrlwi     r8, r15, 0x18
+80004778: mulhw      r10, r15, r9
+8000477c: srawi      r9, r15, 0x1f
+80004780: srawi      r10, r10, 8
+80004784: subf       r9, r9, r10
+80004788: mulli      r9, r9, 0x600
+8000478c: subf       r9, r9, r15
+80004790: cmplwi     r9, 0x4ff
+80004794: srawi      r9, r9, 8
+80004798: bgt        0x80004d2c
+8000479c: lwz        r10, 0x12c(r1)
+800047a0: slwi       r9, r9, 2
+800047a4: lwzx       r9, r10, r9
+800047a8: add        r9, r10, r9
+800047ac: mtctr      r9
+800047b0: bctr       
+800047b4: subfic     r9, r8, 0xff
+800047b8: stw        r31, 0xd0(r1)
+800047bc: xoris      r9, r9, 0x8000
+800047c0: lfs        f0, 0(r25)
+800047c4: stw        r9, 0xd4(r1)
+800047c8: lwz        r9, 0x130(r1)
+800047cc: lfd        f9, 0xd0(r1)
+800047d0: lfs        f11, 0(r9)
+800047d4: fsub       f0, f9, f0
+800047d8: lfs        f10, 0(r29)
+800047dc: frsp       f0, f0
+800047e0: lfs        f9, 0(r29)
+800047e4: fcmpu      cr0, f12, f9
+800047e8: blt        0x80004aac
+800047ec: lwz        r9, 0x134(r1)
+800047f0: lfs        f12, 0(r9)
+800047f4: fmuls      f0, f0, f12
+800047f8: addi       r9, r1, 0x104
+800047fc: mr         r4, r23
+80004800: addi       r8, r1, 0x44
+80004804: fmuls      f10, f10, f12
+80004808: fmuls      f12, f11, f12
+8000480c: fctiwz     f0, f0
+80004810: fctiwz     f11, f10
+80004814: fctiwz     f12, f12
+80004818: stfiwx     f0, 0, r9
+8000481c: addi       r9, r1, 0x100
+80004820: stfiwx     f11, 0, r9
+80004824: addi       r9, r1, 0x108
+80004828: lwz        r10, 0x104(r1)
+8000482c: stfiwx     f12, 0, r9
+80004830: mulli      r3, r10, 0x81
+80004834: lwz        r5, 0x100(r1)
+80004838: lwz        r9, 0x108(r1)
+8000483c: mulli      r6, r5, 0x42
+80004840: mulli      r7, r5, -0x26
+80004844: add        r6, r6, r3
+80004848: mulli      r3, r10, -0x4a
+8000484c: mulli      r5, r5, 0x70
+80004850: mulli      r10, r10, -0x5e
+80004854: add        r7, r7, r3
+80004858: mulli      r11, r9, 0x19
+8000485c: mulli      r3, r9, 0x70
+80004860: add        r5, r5, r10
+80004864: mulli      r9, r9, -0x12
+80004868: add        r6, r6, r11
+8000486c: add        r7, r7, r3
+80004870: srawi      r6, r6, 8
+80004874: add        r5, r5, r9
+80004878: srawi      r7, r7, 8
+8000487c: srawi      r5, r5, 8
+80004880: li         r9, 4
+80004884: addi       r6, r6, 0x10
+80004888: addi       r7, r7, 0x80
+8000488c: addi       r5, r5, 0x80
+80004890: mr         r10, r28
+80004894: mtctr      r9
+80004898: lbzu       r9, 1(r10)
+8000489c: extsb      r9, r9
+800048a0: slwi       r9, r9, 2
+800048a4: add        r3, r17, r9
+800048a8: lfsx       f12, r17, r9
+800048ac: lfs        f0, 0x20(r3)
+800048b0: stfsu      f12, 4(r8)
+800048b4: stfsu      f0, 4(r4)
+800048b8: bdnz       0x80004898
+800048bc: lfs        f12, 0x48(r1)
+800048c0: addi       r9, r1, 0x48
+800048c4: fmr        f11, f12
+800048c8: lfsu       f0, 4(r9)
+800048cc: fcmpu      cr0, f0, f12
+800048d0: bge        0x800048d8
+800048d4: fmr        f12, f0
+800048d8: fcmpu      cr0, f0, f11
+800048dc: ble        0x800048e4
+800048e0: fmr        f11, f0
+800048e4: cmplw      r9, r23
+800048e8: bne        0x800048c8
+800048ec: fctiwz     f12, f12
+800048f0: addi       r9, r1, 0xf8
+800048f4: fctiwz     f11, f11
+800048f8: stfiwx     f12, 0, r9
+800048fc: addi       r9, r1, 0xfc
+80004900: stfiwx     f11, 0, r9
+80004904: lwz        r10, 0xf8(r1)
+80004908: lwz        r3, 0xfc(r1)
+8000490c: cmpw       r10, r3
+80004910: bgt        0x800046b4
+80004914: mulli      r4, r10, 0x280
+80004918: slwi       r6, r6, 8
+8000491c: addi       r3, r3, 1
+80004920: b          0x80004934
+80004924: addi       r10, r10, 1
+80004928: addi       r4, r4, 0x280
+8000492c: cmpw       r10, r3
+80004930: beq        0x800046b4
+80004934: cmpwi      r10, 0
+80004938: blt        0x80004924
+8000493c: cmpw       r10, r30
+80004940: bge        0x80004924
+80004944: xoris      r9, r10, 0x8000
+80004948: stw        r31, 0xe8(r1)
+8000494c: stw        r9, 0xec(r1)
+80004950: li         r9, 4
+80004954: lfs        f12, 0(r25)
+80004958: mtctr      r9
+8000495c: lfd        f11, 0xe8(r1)
+80004960: addi       r11, r1, 0x58
+80004964: lfs        f0, 0(r27)
+80004968: addi       r22, r1, 0x44
+8000496c: fsub       f12, f11, f12
+80004970: lwz        r9, 0x118(r1)
+80004974: lfs        f9, 0(r29)
+80004978: li         r8, 0
+8000497c: lfs        f8, 0(r9)
+80004980: frsp       f12, f12
+80004984: fadds      f12, f12, f0
+80004988: addi       r8, r8, 1
+8000498c: lfsu       f10, 4(r22)
+80004990: rlwinm     r9, r8, 2, 0x1c, 0x1d
+80004994: add        r9, r17, r9
+80004998: fcmpu      cr7, f12, f10
+8000499c: lfs        f11, 0x40(r9)
+800049a0: cror       cr7eq, cr7gt, cr7eq
+800049a4: fcmpu      cr0, f12, f11
+800049a8: cror       cr0eq, cr0gt, cr0eq
+800049ac: mfcr       r12
+800049b0: rlwinm     r12, r12, 0x1f, 0x1f, 0x1f
+800049b4: mfcr       r0
+800049b8: rlwinm     r0, r0, 3, 0x1f, 0x1f
+800049bc: cmpw       r12, r0
+800049c0: beq        0x800049fc
+800049c4: lfs        f7, 0(r11)
+800049c8: fsubs      f6, f12, f10
+800049cc: lfs        f0, 0x50(r9)
+800049d0: fsubs      f11, f11, f10
+800049d4: fsubs      f0, f0, f7
+800049d8: fmuls      f0, f0, f6
+800049dc: fdivs      f0, f0, f11
+800049e0: fadds      f0, f0, f7
+800049e4: fcmpu      cr0, f0, f8
+800049e8: bge        0x800049f0
+800049ec: fmr        f8, f0
+800049f0: fcmpu      cr0, f0, f9
+800049f4: ble        0x800049fc
+800049f8: fmr        f9, f0
+800049fc: addi       r11, r11, 4
+80004a00: bdnz       0x80004988
+80004a04: lfs        f0, 0(r27)
+80004a08: addi       r9, r1, 0xf0
+80004a0c: fadds      f8, f8, f0
+80004a10: fadds      f9, f9, f0
+80004a14: fctiwz     f8, f8
+80004a18: fctiwz     f9, f9
+80004a1c: stfiwx     f8, 0, r9
+80004a20: addi       r9, r1, 0xf4
+80004a24: stfiwx     f9, 0, r9
+80004a28: lwz        r9, 0xf0(r1)
+80004a2c: lwz        r8, 0xf4(r1)
+80004a30: cmpw       r9, r8
+80004a34: bge        0x80004924
+80004a38: slwi       r11, r4, 1
+80004a3c: subf       r8, r9, r8
+80004a40: mtctr      r8
+80004a44: add        r11, r14, r11
+80004a48: cmplwi     r9, 0x27f
+80004a4c: bgt        0x80004a6c
+80004a50: andi.      r8, r9, 1
+80004a54: mr         r8, r7
+80004a58: beq        0x80004a60
+80004a5c: mr         r8, r5
+80004a60: or         r8, r6, r8
+80004a64: slwi       r0, r9, 1
+80004a68: sthx       r8, r11, r0
+80004a6c: addi       r9, r9, 1
+80004a70: bdnz       0x80004a48
+80004a74: b          0x80004924
+80004a78: xoris      r8, r8, 0x8000
+80004a7c: stw        r31, 0xb8(r1)
+80004a80: stw        r8, 0xbc(r1)
+80004a84: lfs        f9, 0(r29)
+80004a88: lfd        f10, 0xb8(r1)
+80004a8c: lfs        f0, 0(r25)
+80004a90: fcmpu      cr0, f12, f9
+80004a94: lwz        r9, 0x130(r1)
+80004a98: fsub       f0, f10, f0
+80004a9c: lfs        f11, 0(r29)
+80004aa0: lfs        f10, 0(r9)
+80004aa4: frsp       f0, f0
+80004aa8: bge        0x800047ec
+80004aac: lwz        r9, 0x164(r1)
+80004ab0: fneg       f12, f12
+80004ab4: lfs        f8, 0(r9)
+80004ab8: lwz        r9, 0x134(r1)
+80004abc: lfs        f9, 0(r9)
+80004ac0: fmadds     f12, f12, f8, f9
+80004ac4: b          0x800047f4
+80004ac8: xoris      r8, r8, 0x8000
+80004acc: stw        r31, 0xd8(r1)
+80004ad0: stw        r8, 0xdc(r1)
+80004ad4: lfs        f0, 0(r25)
+80004ad8: lfd        f10, 0xd8(r1)
+80004adc: lwz        r9, 0x130(r1)
+80004ae0: fsub       f10, f10, f0
+80004ae4: lfs        f0, 0(r29)
+80004ae8: lfs        f11, 0(r9)
+80004aec: frsp       f10, f10
+80004af0: b          0x800047e0
+80004af4: xoris      r8, r8, 0x8000
+80004af8: stw        r31, 0xc8(r1)
+80004afc: stw        r8, 0xcc(r1)
+80004b00: lfs        f11, 0(r25)
+80004b04: lfd        f10, 0xc8(r1)
+80004b08: lwz        r9, 0x130(r1)
+80004b0c: fsub       f11, f10, f11
+80004b10: lfs        f10, 0(r29)
+80004b14: lfs        f0, 0(r9)
+80004b18: frsp       f11, f11
+80004b1c: b          0x800047e0
+80004b20: subfic     r9, r8, 0xff
+80004b24: stw        r31, 0xc0(r1)
+80004b28: xoris      r9, r9, 0x8000
+80004b2c: lfs        f10, 0(r25)
+80004b30: stw        r9, 0xc4(r1)
+80004b34: lwz        r9, 0x130(r1)
+80004b38: lfd        f9, 0xc0(r1)
+80004b3c: lfs        f11, 0(r29)
+80004b40: fsub       f10, f9, f10
+80004b44: lfs        f0, 0(r9)
+80004b48: frsp       f10, f10
+80004b4c: b          0x800047e0
+80004b50: mulli      r30, r30, 0x500
+80004b54: add        r30, r14, r30
+80004b58: cmplw      r14, r30
+80004b5c: bge        0x80004bdc
+80004b60: nor        r10, r14, r14
+80004b64: add        r10, r10, r30
+80004b68: rlwinm     r10, r10, 0x1b, 0x1e, 0x1f
+80004b6c: dcbf       0, r14
+80004b70: addi       r9, r14, 0x20
+80004b74: cmplw      r9, r30
+80004b78: bge        0x80004bdc
+80004b7c: cmpwi      r10, 0
+80004b80: beq        0x80004bb4
+80004b84: cmpwi      r10, 1
+80004b88: beq        0x80004ba4
+80004b8c: cmpwi      r10, 2
+80004b90: beq        0x80004b9c
+80004b94: dcbf       0, r9
+80004b98: addi       r9, r9, 0x20
+80004b9c: dcbf       0, r9
+80004ba0: addi       r9, r9, 0x20
+80004ba4: dcbf       0, r9
+80004ba8: addi       r9, r9, 0x20
+80004bac: cmplw      r9, r30
+80004bb0: bge        0x80004bdc
+80004bb4: dcbf       0, r9
+80004bb8: addi       r10, r9, 0x20
+80004bbc: dcbf       0, r10
+80004bc0: addi       r10, r10, 0x20
+80004bc4: dcbf       0, r10
+80004bc8: addi       r10, r9, 0x60
+80004bcc: dcbf       0, r10
+80004bd0: addi       r9, r9, 0x80
+80004bd4: cmplw      r9, r30
+80004bd8: blt        0x80004bb4
+80004bdc: sync       
+80004be0: lwz        r8, 0x13c(r1)
+80004be4: clrlwi     r9, r14, 2
+80004be8: rlwinm     r10, r14, 0x1b, 7, 0x1f
+80004bec: add        r9, r9, r8
+80004bf0: lwz        r8, 0x140(r1)
+80004bf4: srwi       r9, r9, 5
+80004bf8: or         r10, r10, r8
+80004bfc: lwz        r8, 0x158(r1)
+80004c00: oris       r10, r10, 0x1000
+80004c04: oris       r9, r9, 0x1000
+80004c08: stw        r10, 0(r8)
+80004c0c: lwz        r10, 0x15c(r1)
+80004c10: stw        r9, 0(r10)
+80004c14: mftb       r7, 0x10c
+80004c18: lhz        r10, 0(r26)
+80004c1c: b          0x80004c30
+80004c20: mftb       r9, 0x10c
+80004c24: subf       r9, r7, r9
+80004c28: cmplw      r9, r24
+80004c2c: bgt        0x80004c48
+80004c30: mr         r9, r10
+80004c34: lhz        r10, 0(r26)
+80004c38: clrlwi     r9, r9, 0x10
+80004c3c: clrlwi     r8, r10, 0x10
+80004c40: cmplw      r8, r9
+80004c44: bge        0x80004c20
+80004c48: lwz        r9, 0x128(r1)
+80004c4c: lwz        r8, 0x148(r1)
+80004c50: addi       r22, r9, 5
+80004c54: lwz        r9, 0x144(r1)
+80004c58: lfs        f11, 0(r8)
+80004c5c: lfs        f12, 0(r9)
+80004c60: lwz        r9, 0x11c(r1)
+80004c64: fadds      f29, f29, f11
+80004c68: fadds      f30, f30, f12
+80004c6c: lwz        r8, 0x120(r1)
+80004c70: mulhw      r10, r22, r9
+80004c74: lwz        r9, 0x124(r1)
+80004c78: xori       r8, r8, 1
+80004c7c: lfs        f0, 0(r9)
+80004c80: srawi      r9, r22, 0x1f
+80004c84: stw        r8, 0x120(r1)
+80004c88: srawi      r10, r10, 8
+80004c8c: lwz        r8, 0x14c(r1)
+80004c90: subf       r9, r9, r10
+80004c94: fcmpu      cr0, f30, f0
+80004c98: mulli      r9, r9, 0x600
+80004c9c: lfs        f12, 0(r8)
+80004ca0: fadds      f31, f31, f12
+80004ca4: subf       r9, r9, r22
+80004ca8: stw        r9, 0x128(r1)
+80004cac: ble        0x80004cb4
+80004cb0: fsubs      f30, f30, f0
+80004cb4: lwz        r9, 0x124(r1)
+80004cb8: lfs        f0, 0(r9)
+80004cbc: fcmpu      cr0, f29, f0
+80004cc0: ble        0x80004cc8
+80004cc4: fsubs      f29, f29, f0
+80004cc8: lwz        r9, 0x124(r1)
+80004ccc: lfs        f0, 0(r9)
+80004cd0: fcmpu      cr0, f31, f0
+80004cd4: ble        0x80004cdc
+80004cd8: fsubs      f31, f31, f0
+80004cdc: lwz        r9, 0x160(r1)
+80004ce0: lwz        r9, 0(r9)
+80004ce4: andis.     r9, r9, 1
+80004ce8: bne        0x8000451c
+80004cec: lwz        r10, 0x168(r1)
+80004cf0: lis        r9, 0x5354
+80004cf4: ori        r9, r9, 0x5542
+80004cf8: lwz        r10, 0(r10)
+80004cfc: cmpw       r10, r9
+80004d00: bne        0x8000451c
+80004d04: lwz        r10, 0x16c(r1)
+80004d08: lis        r9, 0x4841
+80004d0c: ori        r9, r9, 0x5858
+80004d10: lwz        r10, 0(r10)
+80004d14: cmpw       r10, r9
+80004d18: bne        0x8000451c
+80004d1c: lwz        r9, 0x170(r1)
+80004d20: mtctr      r9
+80004d24: bctrl      
+80004d28: b          0x8000451c
+80004d2c: subfic     r9, r8, 0xff
+80004d30: stw        r31, 0xe0(r1)
+80004d34: xoris      r9, r9, 0x8000
+80004d38: stw        r9, 0xe4(r1)
+80004d3c: lwz        r9, 0x130(r1)
+80004d40: lfd        f11, 0xe0(r1)
+80004d44: lfs        f10, 0(r9)
+80004d48: fsub       f11, f11, f28
+80004d4c: frsp       f11, f11
+80004d50: b          0x800047e0
+80004d54: nop        
+80004d58: nop        
+80004d5c: nop        

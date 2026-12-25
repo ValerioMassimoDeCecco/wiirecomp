@@ -15,7 +15,7 @@ né l'altro: descrive solo il flusso.
 
 Non esiste un compilatore dinamico: nessuna istruzione PowerPC viene tradotta mentre il gioco gira.
 
-## 2. Flusso di controllo (`Game_Native.exe`)
+## 2. Flusso di controllo (`Game_Native.exe` su Windows, `Game_Native` su Linux)
 
 1. `StartRecompiledGame` (emesso dal generatore in `src/recompiler/main.cpp`) carica il `.dol`
    e chiama `InitializeGameDispatchTable()`: ogni funzione generata viene registrata nella
@@ -47,15 +47,16 @@ Non esiste un compilatore dinamico: nessuna istruzione PowerPC viene tradotta me
   TEV valutato su CPU (`include/gx_fifo.hpp`).
 - **HLE**: IOS/Starlet (`include/ios_ipc.hpp`), DSP/AX (`ProcessAxCommandList`), device
   `/dev/di`, `/dev/fs`, `/dev/usb/oh1`, `/dev/stm`.
-- **Solo presentazione**: `include/native_renderer_d3d12.hpp` converte l'XFB YUYV in RGBA e lo
-  disegna come quad fullscreen; non riceve display list GX.
+- **Solo presentazione**: `include/native_renderer_d3d12.hpp` (Windows) e
+  `include/native_renderer_sdl.hpp` (Linux) convertono l'XFB YUYV in RGBA e lo disegnano come quad
+  fullscreen; non ricevono display list GX.
 
 ## 5. Chi chiama chi
 
 **GX.** Il codice del gioco scrive comandi su `WGPIPE` (`0xCC008000`) → `GXCommandProcessor`
 decodifica registri CP/XF/BP e vertex stream → il rasterizer software (`RasterizeTriSlice`)
 riempie l'EFB (`WritePixelEFB`) → la copia EFB→XFB produce il framebuffer in memoria guest →
-`D3D12Renderer::RenderFrame` presenta l'XFB.
+`D3D12Renderer::RenderFrame` (Windows) o `SDL2Renderer::RenderFrame` (Linux) presenta l'XFB.
 
 **IOS.** Il codice del gioco invia un messaggio IPC su `0xCD000000` → `IOSIPCServer` instrada
 per device → il gestore C++ del device (`DeviceDiscInterface`, `DeviceFileSystem`, `DeviceUsbBt`,
@@ -63,7 +64,7 @@ per device → il gestore C++ del device (`DeviceDiscInterface`, `DeviceFileSyst
 
 ## 6. Verifica
 
-Il profiler stampa una riga `[PROF]` ogni 2 secondi con `steps`, `int=`, `topOp`,
-`gxProc/gxRast/gxTex/gxCp`; le righe `[HOOKS]`, `[VI]`, `[D3D12]` mostrano quali parti sono
-reimplementate. `native_runtime.log` non è versionato: per i riferimenti verificabili valgono
-file e simboli citati qui e in TRACKING.md.
+Il profiler stampa una riga `[PROF]` ogni 2 secondi (runtime Windows) con `steps`, `int=`, `topOp`,
+`gxProc/gxRast/gxTex/gxCp`; le righe `[HOOKS]`, `[VI]`, `[D3D12]` (Windows) / `[SDL2]` (Linux)
+mostrano quali parti sono reimplementate. `native_runtime.log` non è versionato: per i riferimenti
+verificabili valgono file e simboli citati qui e in TRACKING.md.

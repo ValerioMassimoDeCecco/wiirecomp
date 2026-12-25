@@ -177,6 +177,9 @@ void TestSurroundAux() {
 
 void TestAramDma() {
     ClearRegion();
+    g_Memory.disc.isOpen = false;
+    g_Memory.Reset();
+    CHECK((g_Memory.dspCsr & 0x20u) == 0u);
     for (int i = 0; i < 32; ++i) g_Memory.mem1[0x60000 + i] = (uint8_t)(0xA0 + i);
     auto& rt = g_Memory;
     rt.HandleMMIO_Write(0xCC005020, 0x0006, 2u); // MMAddr hi = 6

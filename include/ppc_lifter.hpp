@@ -8,6 +8,7 @@
 #include "wii_types.hpp"
 #include "dol_loader.hpp"
 #include "ppc_bitops.hpp"
+#include "ppc_compat.hpp"
 #include "mod_engine.hpp"
 
 namespace WiiPort {
@@ -20,6 +21,18 @@ inline std::string FStr(uint32_t reg) {
     return "ctx->f[" + std::to_string(reg) + "]";
 }
 
+// Diagnostica del lifting: rende espliciti nop/padding e istruzioni non supportate,
+// che altrimenti resterebbero solo commenti nel C++ generato.
+struct LifterDiagnostics {
+    size_t instructions = 0;
+    size_t nopPadding = 0;
+    size_t nopOri = 0;
+    size_t isync = 0;
+    size_t syncCacheTlbNoops = 0;
+    size_t unsupportedTotal = 0;
+    std::map<std::string, size_t> unsupported; // etichetta stabile -> occorrenze
+};
+
 class PPCLifter {
 public:
     const DolExecutable& dol;
@@ -28,6 +41,7 @@ public:
     std::map<uint32_t, std::string> symbolNames;
     uint32_t setjmpAddr = 0;
     uint32_t longjmpAddr = 0;
+    LifterDiagnostics diagnostics;
 
     PPCLifter(const DolExecutable& exec) : dol(exec) {
         if (dol.entryPoint != 0) {
@@ -248,6 +262,9 @@ public:
                     if ((prev & 0xFFFF0000) == 0x38210000 || (prev2 & 0xFFFF0000) == 0x38210000) isTailCall = true;
                     if (prev == 0x7C0803A6 || prev2 == 0x7C0803A6) isTailCall = true;
                     if (discoveredFunctions.count(pc) || discoveredFunctions.count(pc - 4)) isTailCall = true;
+                    // A startup routine may tail-branch immediately before the next entry,
+                    // without restoring a stack frame first.
+                    if (discoveredFunctions.count(pc + 4)) isTailCall = true;
 
                     // Un salto all'indietro (target <= pc) e' un tail-call SOLO se il target ha un prologo di funzione (stwu r1 o mflr r0)
                     // altrimenti e' un salto a un epilogo comune o a un loop interno e NON deve spezzare la funzione!
@@ -476,6 +493,17 @@ public:
 
         const bool inRfiCaller = (rfiCallers.count(funcAddress) != 0);
 
+        // __OSSwitchContext restores LR and r1 from another OSContext before blr.
+        const uint32_t switchPrefix[] = {0x7C0004AC, 0x4C00012C, 0x38000010};
+        bool isContextSwitch = true;
+        for (size_t i = 0; i < 3; ++i) {
+            uint32_t w = 0;
+            if (!dol.ReadInstruction(funcAddress + (uint32_t)i * 4, w) || w != switchPrefix[i]) isContextSwitch = false;
+        }
+        uint32_t saveSp = 0, loadSp = 0;
+        isContextSwitch = isContextSwitch && dol.ReadInstruction(funcAddress + 16, saveSp) &&
+            dol.ReadInstruction(funcAddress + 20, loadSp) && saveSp == 0x90230010 && loadSp == 0x80240010;
+
         // Pass 2: Generazione del corpo C++
         uint32_t pc = funcAddress;
         uint32_t lastInstr = 0;
@@ -485,6 +513,7 @@ public:
             }
 
             std::string stmt = LiftInstruction(instr, pc, internalLabels, inRfiCaller);
+            if (isContextSwitch && instr == 0x4E800020) out << "    g_Memory.SwitchGuestContext(ctx);\n";
             if (isLongjmpFn) {
                 size_t pos = stmt.find("return;");
                 if (pos != std::string::npos) {
@@ -528,7 +557,13 @@ public:
     }
 
 private:
+    void RecordUnsupported(const std::string& label) {
+        ++diagnostics.unsupportedTotal;
+        ++diagnostics.unsupported[label];
+    }
+
     std::string LiftInstruction(uint32_t instr, uint32_t pc, const std::set<uint32_t>& internalLabels, bool inRfiCaller = false) {
+        ++diagnostics.instructions;
         uint32_t op = (instr >> 26) & 0x3F;
         uint32_t rD = (instr >> 21) & 0x1F;
         uint32_t rA = (instr >> 16) & 0x1F;
@@ -542,6 +577,7 @@ private:
 
         switch (op) {
             case 0: { // nop / zero padding
+                ++diagnostics.nopPadding;
                 s = "/* nop / padding */;";
                 break;
             }
@@ -663,6 +699,7 @@ private:
                     s = "{ " + FStr(fD) + ".ps[0] = -((" + FStr(fA) + ".ps[0] * " + FStr(fC) + ".ps[0]) + " + FStr(fB) + ".ps[0]); " + FStr(fD) + ".ps[1] = -((" + FStr(fA) + ".ps[1] * " + FStr(fC) + ".ps[1]) + " + FStr(fB) + ".ps[1]); " + FStr(fD) + ".d = (double)" + FStr(fD) + ".ps[0]; }";
                     if (rc) s += " UpdateCR1(ctx);";
                 } else {
+                    RecordUnsupported("Op4 XO " + std::to_string(xo10) + " (xo5 " + std::to_string(xo5) + ")");
                     s = "/* Op4 XO: " + std::to_string(xo10) + " (xo5: " + std::to_string(xo5) + ") */;";
                 }
                 break;
@@ -683,8 +720,10 @@ private:
                 break;
             }
             case 24: { // ori
-                if (rA == 0 && rD == 0 && uimm == 0) s = "/* nop */;";
-                else s = RStr(rA) + " = " + RStr(rD) + " | " + HexStr(uimm) + ";";
+                if (rA == 0 && rD == 0 && uimm == 0) {
+                    ++diagnostics.nopOri;
+                    s = "/* nop */;";
+                } else s = RStr(rA) + " = " + RStr(rD) + " | " + HexStr(uimm) + ";";
                 break;
             }
             case 25: { // oris
@@ -914,7 +953,11 @@ private:
 
                 if (lk) {
                     s = "ctx->lr = " + HexStr(pc + 4) + "; ";
-                    if (discoveredFunctions.count(target)) {
+                    // This variant expects a precomputed fallback in r4. The 64-bit
+                    // caller passes the low word instead, so compute its leading zeros.
+                    if (IsIncompleteClz64Call(pc, target, [this](uint32_t a, uint32_t& w) { return dol.ReadInstruction(a, w); })) {
+                        s += "{ UpdateCRField(ctx, 0, (int32_t)ctx->r[3], 0); ctx->r[3] = CountLeadingZeros64(ctx->r[3], ctx->r[4]); }";
+                    } else if (discoveredFunctions.count(target)) {
                         s += GetFunctionName(target) + "(ctx);";
                     } else {
                         s += "g_Memory.DispatchIndirectBranch(ctx, " + HexStr(target) + ");";
@@ -1043,6 +1086,7 @@ private:
                     uint32_t crfS = (instr >> 18) & 7;
                     s = "PPC_Mcrf(ctx, " + std::to_string(crfD) + ", " + std::to_string(crfS) + ");";
                 } else if (xo == 150) { // isync
+                    ++diagnostics.isync;
                     s = "/* isync */;";
                 } else if (xo == 50) { // rfi
                     // rfi carica pc=srr0: se non si sta uscendo verso lo Step loop (rfiUnwind),
@@ -1051,6 +1095,7 @@ private:
                     // rfi verso _start (es. cube.dol) troncherebbe il bootstrap.
                     s = "PPC_HandleRfi(ctx); if (g_Memory.ShouldUnwindRfi(ctx)) return; if (ctx->pc != " + HexStr(pc + 4) + ") { g_Memory.DispatchIndirectBranch(ctx, ctx->pc); return; }";
                 } else {
+                    RecordUnsupported("Op19 XO " + std::to_string(xo));
                     s = "/* Op19 XO " + std::to_string(xo) + " */;";
                 }
                 break;
@@ -1454,6 +1499,7 @@ private:
                     case 54: case 86: case 246: case 278: case 306: case 370:
                     case 470: case 566: case 598: case 758: case 854: case 978:
                     case 1010:
+                        ++diagnostics.syncCacheTlbNoops;
                         s = "/* sync/cache/tlb nop */;";
                         break;
                     case 982: { // icbi
@@ -1462,6 +1508,7 @@ private:
                         break;
                     }
                     default:
+                        RecordUnsupported("Op31 XO " + std::to_string(xo));
                         s = "/* Op31 XO: " + std::to_string(xo) + " */;";
                         break;
                 }
@@ -1497,6 +1544,7 @@ private:
                 } else if (xo5 == 24 || xo10 == 24) { // fres
                     s = FStr(fD) + ".d = (double)(float)(1.0 / " + FStr(fB) + ".d);" + syncPs;
                 } else {
+                    RecordUnsupported("Op59 XO " + std::to_string(xo10) + " (xo5 " + std::to_string(xo5) + ")");
                     s = "/* Op59 XO: " + std::to_string(xo10) + " (xo5: " + std::to_string(xo5) + ") */;";
                 }
                 break;
@@ -1569,11 +1617,13 @@ private:
                 } else if (xo5 == 26) { // frsqrte
                     s = FStr(fD) + ".d = 1.0 / std::sqrt(" + FStr(fB) + ".d); " + FStr(fD) + ".ps[0] = (float)" + FStr(fD) + ".d;" + tailRc;
                 } else {
+                    RecordUnsupported("Op63 XO " + std::to_string(xo10) + " (xo5 " + std::to_string(xo5) + ")");
                     s = "/* Op63 XO: " + std::to_string(xo10) + " (xo5: " + std::to_string(xo5) + ") */;";
                 }
                 break;
             }
             default:
+                RecordUnsupported("Opcode " + std::to_string(op));
                 s = "/* Opcode: " + std::to_string(op) + " */;";
                 break;
         }
