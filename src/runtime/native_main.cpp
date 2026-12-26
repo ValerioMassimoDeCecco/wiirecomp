@@ -220,6 +220,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         Log("[GX] WII_SSAA non impostato: scala interna default");
     }
 
+    // 0d. Input deterministico da script (WII_INPUT_SCRIPT=<file>).
+    //     Formato: una maschera esadecimale per riga (frame N = riga N).
+    //     Sovrascrive tastiera/mouse per il controller slot 0.
+    if (const char* scriptPath = std::getenv("WII_INPUT_SCRIPT")) {
+        if (WiiPort::InputManager::LoadInputScript(scriptPath)) {
+            Log("[INPUT] Script input caricato: " + std::string(scriptPath));
+        } else {
+            Log("[INPUT] WII_INPUT_SCRIPT impostato ma file non leggibile: " + std::string(scriptPath));
+        }
+    }
+
     // 0c. Presentazione dell'interlacciato (XFB a campo singolo: TFBL == BFBL).
     //     default = weave (frame intero, come Dolphin); WII_DEINTERLACE=bob (o deinterlace=bob
     //     in config.ini) raddoppia le righe del campo corrente per chi preferisce togliere il

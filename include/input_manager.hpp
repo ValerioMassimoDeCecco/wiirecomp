@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 #include "wii_mouse_input.hpp"
 
 #ifdef _WIN32
@@ -159,6 +161,73 @@ public:
         s.gyroPitch = s.gyroYaw = s.gyroRoll = 0.0f;
     }
 
+    // Applica una maschera di input da script (determinismo per test di parità visiva).
+    // Bit: 0=A,1=B,2=1,3=2,4=Plus,5=Minus,6=Home,7=DUp,8=DDown,9=DLeft,10=DRight,
+    //      11=C,12=Z,13=ZL,14=ZR,15=X,16=Y,17=L,18=R
+    static void ApplyInputMask(VirtualWiimoteState& s, uint32_t mask) {
+        ResetSlotInputs(s);
+        s.btnA     = (mask & (1u << 0)) != 0;
+        s.btnB     = (mask & (1u << 1)) != 0;
+        s.btn1     = (mask & (1u << 2)) != 0;
+        s.btn2     = (mask & (1u << 3)) != 0;
+        s.btnPlus  = (mask & (1u << 4)) != 0;
+        s.btnMinus = (mask & (1u << 5)) != 0;
+        s.btnHome  = (mask & (1u << 6)) != 0;
+        s.dpadUp   = (mask & (1u << 7)) != 0;
+        s.dpadDown = (mask & (1u << 8)) != 0;
+        s.dpadLeft = (mask & (1u << 9)) != 0;
+        s.dpadRight= (mask & (1u << 10)) != 0;
+        s.btnC     = (mask & (1u << 11)) != 0;
+        s.btnZ     = (mask & (1u << 12)) != 0;
+        s.btnZL    = (mask & (1u << 13)) != 0;
+        s.btnZR    = (mask & (1u << 14)) != 0;
+        s.btnX     = (mask & (1u << 15)) != 0;
+        s.btnY     = (mask & (1u << 16)) != 0;
+        s.btnL     = (mask & (1u << 17)) != 0;
+        s.btnR     = (mask & (1u << 18)) != 0;
+    }
+
+    // --- Input deterministico da script (WII_INPUT_SCRIPT) ---
+    // Formato: una maschera esadecimale per riga (frame N = riga N).
+    // Linee vuote o che iniziano con '#' vengono ignorate.
+    inline static std::vector<uint32_t> s_InputScript;
+    inline static size_t s_InputScriptIdx = 0;
+    inline static bool s_InputScriptActive = false;
+
+    static bool LoadInputScript(const std::string& path) {
+        std::ifstream file(path);
+        if (!file.is_open()) return false;
+        std::string line;
+        while (std::getline(file, line)) {
+            // trim
+            size_t start = line.find_first_not_of(" \t\r\n");
+            if (start == std::string::npos) continue;
+            if (line[start] == '#') continue;
+            size_t end = line.find_last_not_of(" \t\r\n");
+            line = line.substr(start, end - start + 1);
+            uint32_t mask = 0;
+            bool ok = true;
+            for (char c : line) {
+                int v;
+                if (c >= '0' && c <= '9') v = c - '0';
+                else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+                else { ok = false; break; }
+                mask = (mask << 4) | (uint32_t)v;
+            }
+            if (ok) s_InputScript.push_back(mask);
+        }
+        s_InputScriptActive = !s_InputScript.empty();
+        s_InputScriptIdx = 0;
+        return s_InputScriptActive;
+    }
+
+    static bool NextInputMask(uint32_t& mask) {
+        if (!s_InputScriptActive || s_InputScriptIdx >= s_InputScript.size()) return false;
+        mask = s_InputScript[s_InputScriptIdx++];
+        return true;
+    }
+
     // Accelerometro da inclinazione: asse longitudinale dal vettore (x,y) in [-1,1]^2
     static void TiltAccel(float x, float y, float& ax, float& ay, float& az) {
         ax = std::clamp(x * 0.6f, -1.0f, 1.0f);
@@ -247,6 +316,18 @@ public:
 
         auto& st = controllerState[0];
 
+        // Input deterministico da script (sovrascrive tastiera/mouse per slot 0).
+        // Ogni chiamata avanza di un frame: riga N = stato del frame N.
+        uint32_t scriptMask = 0;
+        bool scriptActive = NextInputMask(scriptMask);
+
+        // shakeX/shakeY sono usati sia dal mouse (solo se non-script) sia dall'accelerometro
+        // (sempre): dichiarati qui fuori dall'if/else per essere visibili in entrambi i rami.
+        static float shakeX = 0.0f, shakeY = 0.0f;
+
+        if (scriptActive) {
+            ApplyInputMask(st, scriptMask);
+        } else {
         // 2. Tastiera (quando la finestra ha il focus o tramite messaggi finestra)
         const bool hasFocus = (hwnd == nullptr) || (GetForegroundWindow() == hwnd);
         auto keyDown = [&](int vk) -> bool {
@@ -285,7 +366,6 @@ public:
         // 3. Mouse di Windows per il puntamento di precisione IR (solo se mosso/cliccato) + Click A/B
         static LONG prevMouseX = LONG_MIN, prevMouseY = LONG_MIN;
         static float prevMxF = 0.5f, prevMyF = 0.5f;
-        static float shakeX = 0.0f, shakeY = 0.0f;
         POINT mousePos;
         bool mouseInside = false;
         if (hwnd && GetCursorPos(&mousePos) && ScreenToClient(hwnd, &mousePos)) {
@@ -332,6 +412,7 @@ public:
         if (msgMouseM || (hasFocus && mouseInside && (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0)) st.btnPlus = true;
         if (hasFocus && mouseInside && (GetAsyncKeyState(VK_XBUTTON1) & 0x8000) != 0) st.btnZ = true;
         if (hasFocus && mouseInside && (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0) st.btnC = true;
+        }
 
         // Accelerometro slot 0: inclinazione dalla posizione IR (mouse/stick destro) +
         // impulso di shake decadente; il gyro da mouse (se presente) ha precedenza sullo stick.
@@ -375,6 +456,10 @@ public:
             appliedRumble[slot] = false;
         }
         auto& st = controllerState[0];
+        uint32_t scriptMask = 0;
+        if (NextInputMask(scriptMask)) {
+            ApplyInputMask(st, scriptMask);
+        } else {
         auto keyDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
         if (keyDown(VK_RETURN) || keyDown(VK_SPACE) || keyDown('K')) st.btnA = true;
         if (keyDown(VK_BACK) || keyDown(VK_RSHIFT) || keyDown('L') || keyDown('B')) { st.btnB = true; st.ccBtnB = true; }
@@ -393,7 +478,7 @@ public:
         if (keyDown('S')) st.nunchukStickY = -1.0f;
         if (keyDown(VK_LSHIFT) || keyDown('C')) { st.btnC = true; st.btnL = true; st.triggerL = 1.0f; }
         if (keyDown(VK_CONTROL) || keyDown('Z')) { st.btnZ = true; st.btnR = true; st.triggerR = 1.0f; }
-    }
+        }
 #endif
 };
 

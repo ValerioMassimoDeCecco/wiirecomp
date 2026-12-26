@@ -13,7 +13,7 @@ posizione, propone un ordine di lavoro con stime.
 
 | Fase | Stato | Che cosa esiste oggi nel codice |
 | :--- | :--- | :--- |
-| **F0 — harness** | **parziale** | `tools/frame_diff.py` (BMP/PNG, allineamento ±N px, MAE/RMSE/P99, quote entro 1/2/4/8 LSB, errore strutturale, SSIM, errore pesato Y'CbCr) con `--selftest` in CI; cattura deterministica nel runtime: `WII_DUMP_FRAME=<N>`, `WII_XFB_DUMP=<path>`, `WII_QUIT_AFTER=<N>`. **Manca** la baseline CSV: richiede la build Windows, un DOL sintetico (S1–S5) e le catture Dolphin pinnate |
+| **F0 — harness** | **parziale** | `tools/frame_diff.py` (BMP/PNG, allineamento ±N px, MAE/RMSE/P99, quote entro 1/2/4/8 LSB, errore strutturale, SSIM, errore pesato Y'CbCr) con `--selftest` in CI; cattura deterministica nel runtime: `WII_DUMP_FRAME=<N>`, `WII_XFB_DUMP=<path>`, `WII_QUIT_AFTER=<N>`. **fatto** `WII_INPUT_SCRIPT=<file>`: sequenza di stati controller per frame (una maschera esadecimale per riga), sovrascrive tastiera/mouse per il controller slot 0; test in `tests/test_input_script.cpp`. **Manca** la baseline CSV: richiede la build Windows, un DOL sintetico (S1–S5) e le catture Dolphin pinnate |
 | **F1 — filtro + dither** | **fatto** | filtro bilineare a 4 tap su `TX_SETMODE0` (`mag_filter` bit 4, `min_filter` bit 7) e dithering 2x2 Bayer con quantizzazione RGBA6 su `CMODE0` bit 2; test in `tests/test_gx_visual.cpp` |
 | **F2 — mip/LOD** | **fatto** | decodifica `TX_SETMODE0` (filtri mag/min/mip, `diag_lod`, `lod_bias` s2.5, `max_aniso`, `lod_clamp`) e `TX_SETMODE1` (min/max LOD) per tutte le 8 texture; catena mip decodificata e cache per livello; `CalculateLod`/`SampleMipFp` in `EvaluateTEV` (6/10 arg) e nel rasterizer, inclusi i percorsi indiretti; test in `tests/test_gx_visual.cpp` e `tests/test_gx_runtime.cpp`. **Limiti**: TCG scale (`BP 0x30-0x3F`) non decodificato (scala auto = dimensioni texture), filtro isotropico (`max_aniso` letto ma non applicato), `indUtcLod` non risolto; baseline S3 non ancora misurata |
 | **F3 — formato EFB + copy filter** | **parziale** | le scritture EFB quantizzano RGB8, RGBA6 e RGB565; la copia XFB applica il filtro verticale. Restano la reinterpretazione al cambio formato, il filtro per le texture e la scala verticale |
@@ -75,8 +75,7 @@ rendering produce.
    rasterizer da quelli della conversione colore.
 3. **fatto** `WII_QUIT_AFTER=<N>` — uscita dopo N frame XFB presentati (deterministica, al posto di
    `WII_EXIT_MS`, che è temporale).
-4. Input deterministico (`WII_INPUT_SCRIPT=<file>`) — sequenza di stati controller per frame.
-   Senza questo, solo le scene statiche (menu, homebrew, scene sintetiche) sono confrontabili.
+4. **fatto** Input deterministico (`WII_INPUT_SCRIPT=<file>`) — sequenza di stati controller per frame (una maschera esadecimale per riga). Sovrascrive tastiera/mouse per il controller slot 0; test in `tests/test_input_script.cpp`. Senza questo, solo le scene statiche (menu, homebrew, scene sintetiche) sono confrontabili.
 5. (Opzionale) `WII_FRAME_HASH=1` — hash dell'XFB per frame nel log: permette di verificare il
    determinismo prima ancora del confronto (due run devono produrre gli stessi hash).
 

@@ -269,6 +269,10 @@ if(WII_BUILD_TESTS)
     endif()
     add_test(NAME system_ios COMMAND test_system_ios)
 
+    add_executable(test_input_script tests/test_input_script.cpp)
+    target_include_directories(test_input_script PRIVATE include)
+    add_test(NAME input_script COMMAND test_input_script)
+
     add_executable(test_audio_ax tests/test_audio_ax.cpp)
     target_include_directories(test_audio_ax PRIVATE include)
     if(WIN32)
