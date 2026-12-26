@@ -67,10 +67,10 @@ int RunWiiRecompiler(int argc, char* argv[]) {
             symbolMapPath = argv[++i];
         } else if (arg == "--split" && i + 1 < argc) {
             const std::string value = argv[++i];
-            splitCount = value == "auto" ? 0 : std::max(1, std::atoi(value.c_str()));
+            splitCount = value == "auto" ? 0 : (std::max)(1, std::atoi(value.c_str()));
         } else if (arg.rfind("--split=", 0) == 0) {
             const std::string value = arg.substr(8);
-            splitCount = value == "auto" ? 0 : std::max(1, std::atoi(value.c_str()));
+            splitCount = value == "auto" ? 0 : (std::max)(1, std::atoi(value.c_str()));
         } else if (arg[0] != '-') {
             outputPath = arg;
         }
