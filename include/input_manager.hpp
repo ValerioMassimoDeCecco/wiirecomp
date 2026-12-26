@@ -195,6 +195,9 @@ public:
     inline static bool s_InputScriptActive = false;
 
     static bool LoadInputScript(const std::string& path) {
+        s_InputScript.clear();
+        s_InputScriptIdx = 0;
+        s_InputScriptActive = false;
         std::ifstream file(path);
         if (!file.is_open()) return false;
         std::string line;
@@ -226,6 +229,15 @@ public:
         if (!s_InputScriptActive || s_InputScriptIdx >= s_InputScript.size()) return false;
         mask = s_InputScript[s_InputScriptIdx++];
         return true;
+    }
+
+    static bool IsInputScriptActive() { return s_InputScriptActive; }
+
+    // Maschera del frame corrente; a script esaurito restituisce 0 (slot 0 neutro).
+    static uint32_t NextScriptFrame() {
+        uint32_t mask = 0;
+        NextInputMask(mask);
+        return mask;
     }
 
     // Accelerometro da inclinazione: asse longitudinale dal vettore (x,y) in [-1,1]^2
@@ -317,16 +329,14 @@ public:
         auto& st = controllerState[0];
 
         // Input deterministico da script (sovrascrive tastiera/mouse per slot 0).
-        // Ogni chiamata avanza di un frame: riga N = stato del frame N.
-        uint32_t scriptMask = 0;
-        bool scriptActive = NextInputMask(scriptMask);
-
+        // Ogni chiamata avanza di un frame: riga N = stato del frame N; esaurito
+        // lo script lo slot 0 resta neutro (mai tastiera/mouse reali).
         // shakeX/shakeY sono usati sia dal mouse (solo se non-script) sia dall'accelerometro
         // (sempre): dichiarati qui fuori dall'if/else per essere visibili in entrambi i rami.
         static float shakeX = 0.0f, shakeY = 0.0f;
 
-        if (scriptActive) {
-            ApplyInputMask(st, scriptMask);
+        if (IsInputScriptActive()) {
+            ApplyInputMask(st, NextScriptFrame());
         } else {
         // 2. Tastiera (quando la finestra ha il focus o tramite messaggi finestra)
         const bool hasFocus = (hwnd == nullptr) || (GetForegroundWindow() == hwnd);
@@ -456,9 +466,8 @@ public:
             appliedRumble[slot] = false;
         }
         auto& st = controllerState[0];
-        uint32_t scriptMask = 0;
-        if (NextInputMask(scriptMask)) {
-            ApplyInputMask(st, scriptMask);
+        if (IsInputScriptActive()) {
+            ApplyInputMask(st, NextScriptFrame());
         } else {
         auto keyDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
         if (keyDown(VK_RETURN) || keyDown(VK_SPACE) || keyDown('K')) st.btnA = true;
@@ -479,6 +488,7 @@ public:
         if (keyDown(VK_LSHIFT) || keyDown('C')) { st.btnC = true; st.btnL = true; st.triggerL = 1.0f; }
         if (keyDown(VK_CONTROL) || keyDown('Z')) { st.btnZ = true; st.btnR = true; st.triggerR = 1.0f; }
         }
+    }
 #endif
 };
 

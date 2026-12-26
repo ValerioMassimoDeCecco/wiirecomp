@@ -185,6 +185,15 @@ int main(int argc, char** argv) {
         Log("[VI] Cattura deterministica: frame " + std::to_string(s_DumpFrameAt) +
             (s_XfbDumpPath.empty() ? "" : " (XFB su " + s_XfbDumpPath + ")"));
     }
+    // Input deterministico da script (WII_INPUT_SCRIPT=<file>): una maschera
+    // esadecimale per riga (frame N = riga N), sovrascrive tastiera/mouse slot 0.
+    if (const char* scriptPath = std::getenv("WII_INPUT_SCRIPT")) {
+        if (WiiPort::InputManager::LoadInputScript(scriptPath)) {
+            Log("[INPUT] Script input caricato: " + std::string(scriptPath));
+        } else {
+            Log("[INPUT] WII_INPUT_SCRIPT impostato ma file non leggibile: " + std::string(scriptPath));
+        }
+    }
 
     // 1. Finestra SDL2
     Log("[PHASE 2/9] Creazione finestra SDL2 nativa");

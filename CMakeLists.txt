@@ -366,7 +366,7 @@ if(WII_BUILD_TESTS)
     # Umbrella target for CI: build every regression test without building Studio.
     add_custom_target(WiiRecomp_Tests DEPENDS
         test_build_log test_studio_version test_rel_loader test_wiimote_feedback
-        test_asset_formats test_system_ios test_audio_ax test_gx_visual test_gx_runtime
+        test_asset_formats test_system_ios test_input_script test_audio_ax test_gx_visual test_gx_runtime
         test_libogc_resolver test_ppc_compat test_lifter_diagnostics test_disc_reader
         rel_runtime_compile_check test_codegen_split
     )

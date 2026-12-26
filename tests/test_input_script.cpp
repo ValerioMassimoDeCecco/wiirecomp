@@ -104,6 +104,19 @@ int main() {
         InputManager::ApplyInputMask(s, mask);
         CHECK(s.btnA && s.btnB && s.btn1 && s.btn2 && s.btnPlus && s.btnMinus && s.btnHome,
               "script frame 2: bit bassi premuti");
+
+        // Script esaurito: lo slot 0 resta neutro e non ricade su tastiera/mouse.
+        CHECK(InputManager::IsInputScriptActive(), "script ancora attivo dopo l'ultimo frame");
+        CHECK(InputManager::NextScriptFrame() == 0u, "frame oltre fine script: maschera neutra");
+        uint32_t beyondMask = 0xFFFFFFFFu;
+        CHECK(!InputManager::NextInputMask(beyondMask), "NextInputMask oltre fine: falso (bis)");
+
+        // File inesistente: disattiva anche l'eventuale script precedente.
+        {
+            bool ok = InputManager::LoadInputScript("percorso/inesistente.txt");
+            CHECK(!ok, "file inesistente: non caricato");
+            CHECK(!InputManager::IsInputScriptActive(), "file inesistente: script disattivato");
+        }
     }
 
     // File inesistente

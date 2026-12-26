@@ -190,7 +190,7 @@ public:
         const Uint8* keys = SDL_GetKeyboardState(nullptr);
         const bool focused = window && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS);
         for (int vk = 0; vk < 256; ++vk) { WiiHostSetKeyState(vk, false); msgKeys[vk] = false; }
-        if (focused) {
+        if (focused && !InputManager::IsInputScriptActive()) {
             for (int sc = 0; sc < SDL_NUM_SCANCODES; ++sc) {
                 const int vk = VkFromScancode((SDL_Scancode)sc);
                 if (vk && keys[sc]) {
@@ -200,6 +200,12 @@ public:
             }
         }
         auto& st = controllerState[0];
+        static float shakeX = 0.0f, shakeY = 0.0f;
+        // Input deterministico da script (WII_INPUT_SCRIPT): sovrascrive tastiera/mouse
+        // per lo slot 0; a script esaurito lo slot resta neutro.
+        if (InputManager::IsInputScriptActive()) {
+            InputManager::ApplyInputMask(st, InputManager::NextScriptFrame());
+        } else {
         auto keyDown = [&](int vk) -> bool { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
         if (keyDown(VK_RETURN) || keyDown(VK_SPACE) || keyDown('K')) st.btnA = true;
         if (keyDown(VK_BACK) || keyDown(VK_RSHIFT) || keyDown('L') || keyDown('B')) { st.btnB = true; st.ccBtnB = true; }
@@ -228,7 +234,6 @@ public:
         // 3. Mouse -> IR/click (solo slot 0)
         static int prevMouseX = INT32_MIN, prevMouseY = INT32_MIN;
         static float prevMxF = 0.5f, prevMyF = 0.5f;
-        static float shakeX = 0.0f, shakeY = 0.0f;
         int mx = 0, my = 0;
         const Uint32 mouseMask = SDL_GetMouseState(&mx, &my);
         if (window) {
@@ -272,6 +277,7 @@ public:
         WiiHostSetKeyState(VK_MBUTTON, (mouseMask & SDL_BUTTON_MMASK) != 0);
         WiiHostSetKeyState(VK_XBUTTON1, (mouseMask & SDL_BUTTON_X1MASK) != 0);
         WiiHostSetKeyState(VK_XBUTTON2, (mouseMask & SDL_BUTTON_X2MASK) != 0);
+        }
 
         // 4. Accelerometro slot 0 da IR + shake
         {
