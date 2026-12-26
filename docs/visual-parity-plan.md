@@ -178,10 +178,12 @@ Ordine scelto perché: F0 rende ogni altra fase misurabile; F1–F2 coprono la m
 differenza *percepita* (testo e gradienti); F3–F5 sono precisione; F6 sono opzioni di confronto.
 
 **Costo prestazionale da dichiarare:** filtro bilineare + mip nel rasterizer software costano
-(tipicamente 20–40% di fill rate in più). Decisione (D3): opzione esplicita `gx_filter=hw|fast`;
-il default `hw` si adotta solo dopo che F1 misura l'impatto su FPS, nel frattempo il fast path
-disponibile è `WII_TEX_FILTER=nearest`. La scelta va documentata: la parità visiva e il frame
-rate sono un trade-off, non un assioma.
+(tipicamente 20–40% di fill rate in più). Decisione (D3): opzione esplicita `gx_filter=hw|fast`
+(override `WII_GX_FILTER`, alias legacy `WII_TEX_FILTER=nearest`), implementata in
+`include/config_manager.hpp` e applicata da entrambi i runtime. `hw` (default, comportamento
+attuale) segue i bit `TexMode0`; `fast` forza il point sampling del livello 0. La misura FPS di F1
+che deve confermare il default resta da fare: la parità visiva e il frame rate sono un trade-off,
+non un assioma.
 
 ---
 
@@ -220,7 +222,7 @@ rate sono un trade-off, non un assioma.
 | :--- | :--- | :--- |
 | **D1** | Riferimento ufficiale: Dolphin software renderer (R2b) o cattura hardware (R1)? | **R2b** (Dolphin software renderer) per L1; **R1** solo per le dispute residue sui pixel di bordo |
 | **D2** | Livello obiettivo dichiarato nel README: L0 o L1? | **L0** (parità geometrica) come obiettivo a breve dichiarato nel README, **L1** (shading statico) come direzione; **L3** (bit-exact) fuori scope |
-| **D3** | Filtro/mip sempre attivi o dietro flag? | flag `gx_filter=hw|fast`; default `hw` solo dopo la misura FPS di F1; nel frattempo il fast path è `WII_TEX_FILTER=nearest` |
+| **D3** | Filtro/mip sempre attivi o dietro flag? | flag `gx_filter=hw|fast` (env `WII_GX_FILTER`, legacy `WII_TEX_FILTER=nearest`), implementato; default attuale `hw` (segue `TexMode0`), `fast` = point sampling livello 0; la misura FPS di F1 resta da fare per confermare il default |
 | **D4** | Golden images in repo? | no: solo metriche + hash + log in `docs/evidence/`; le immagini pesano e invecchiano |
 | **D5** | Parità visiva ora, o prima un secondo titolo? | **F0 prima** (la baseline serve in entrambi i casi), poi priorità a **F3–F6** (parità visiva); il secondo titolo si rivaluta dopo la baseline |
 
@@ -250,6 +252,7 @@ rate sono un trade-off, non un assioma.
 | `tests/test_gx_runtime.cpp` | test runtime F2: decode BP, cache mip/truncation, invalidazione copie, `EvaluateTEV`, indiretto e raster mip |
 | `tools/frame_diff.py` | confronto frame con `--selftest` (round-trip BMP/PNG, allineamento, metriche) eseguito in CI |
 | `src/runtime/native_main.cpp` (`SaveXfbRaw`, `WII_DUMP_FRAME`, `WII_QUIT_AFTER`) | cattura deterministica dell'XFB grezzo |
+| `include/config_manager.hpp` (`gxFilter`, `ResolveGxFilterMode`, `GxFilterFollowsHardware`) e `src/runtime/native_main*.cpp` | flag `gx_filter=hw|fast` / `WII_GX_FILTER`, alias legacy `WII_TEX_FILTER=nearest` (D3) |
 
 Comandi per ricontrollare:
 

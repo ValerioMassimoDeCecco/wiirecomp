@@ -5,6 +5,7 @@
 #include <sstream>
 #include <iostream>
 #include <cstdint>
+#include <cstdlib>
 #include "wii_types.hpp"
 
 namespace WiiPort {
@@ -18,6 +19,7 @@ struct GameConfig {
     bool     vsync        = true;
     float    aspectRatio  = 0.0f;  // Modalita' presenter stile Dolphin: 0=Auto (aspect VI, default: nessuna deformazione), -1=ForceWide (VI x 4:3, riempie il 16:9 deformando), -2=Stretch (finestra), >0 = aspect assoluto
     std::string deinterlace = "weave"; // "weave" = frame interlacciato intero (default, come Dolphin), "bob" = raddoppia le righe del campo corrente
+    std::string gxFilter   = "hw";     // "hw" segue i bit TexMode0 (default), "fast" = point sampling livello 0
     uint32_t targetFps    = 60;          // 60, 120, 144, 240
 
     // Audio
@@ -83,6 +85,7 @@ struct GameConfig {
             else if (key == "vsync") vsync = (val == "1" || val == "true");
             else if (key == "aspectRatio") aspectRatio = std::stof(val);
             else if (key == "deinterlace") deinterlace = val;
+            else if (key == "gx_filter") gxFilter = val;
             else if (key == "targetFps") targetFps = std::stoul(val);
             else if (key == "masterVolume") masterVolume = std::stof(val);
             else if (key == "extension") extension = val;
@@ -92,7 +95,7 @@ struct GameConfig {
         Log("[CONFIG] Applicata configurazione " + loadedPath + ": " + std::to_string(windowWidth) + "x" +
             std::to_string(windowHeight) + " fullscreen=" + (fullscreen ? "1" : "0") +
             " vsync=" + (vsync ? "1" : "0") + " aspectRatio=" + std::to_string(aspectRatio) +
-            " deinterlace=" + deinterlace + " targetFps=" + std::to_string(targetFps) +
+            " deinterlace=" + deinterlace + " gx_filter=" + gxFilter + " targetFps=" + std::to_string(targetFps) +
             " masterVolume=" + std::to_string(masterVolume) + " extension=" + extension);
         std::cout << "[CONFIG] Caricata configurazione: " << windowWidth << "x" << windowHeight 
                   << " (VSync: " << (vsync ? "ON" : "OFF") << ")\n";
@@ -118,11 +121,29 @@ struct GameConfig {
         file << "vsync=" << (vsync ? "1" : "0") << "\n";
         file << "aspectRatio=" << aspectRatio << "\n";
         file << "deinterlace=" << deinterlace << "\n";
+        file << "gx_filter=" << gxFilter << "\n";
         file << "targetFps=" << targetFps << "\n";
         file << "masterVolume=" << masterVolume << "\n";
         file << "extension=" << extension << "\n";
     }
 };
+
+// Filtro texture GX: "hw" segue i bit TexMode0, "fast" (alias legacy
+// WII_TEX_FILTER=nearest/point/off) forza il point sampling del livello 0.
+inline bool GxFilterFollowsHardware(const std::string& value) {
+    std::string mode;
+    for (char c : value) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        mode += (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    }
+    return !(mode == "fast" || mode == "nearest" || mode == "point" || mode == "off");
+}
+
+inline std::string ResolveGxFilterMode(const GameConfig& config) {
+    if (const char* env = std::getenv("WII_GX_FILTER")) return env;
+    if (const char* env = std::getenv("WII_TEX_FILTER")) return env;
+    return config.gxFilter;
+}
 
 extern GameConfig g_Config;
 

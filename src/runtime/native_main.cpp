@@ -244,13 +244,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         g_Renderer.SetDeinterlace(dm);
         Log(std::string("[VI] Presentazione interlacciato: ") + (dm == WiiPort::XfbDeinterlace::Bob ? "bob (righe del campo raddoppiate)" : "weave (frame intero)"));
     }
-    // 0b-bis. Filtro texture GX: "hw" (default) segue i bit di TexMode0, "nearest" torna
-    //         al point sampling per isolare un problema di filtro.
-    if (const char* env = std::getenv("WII_TEX_FILTER")) {
-        const std::string mode = env;
-        const bool hw = !(mode == "nearest" || mode == "point" || mode == "off");
+    // 0b-bis. Filtro texture GX: gx_filter=hw (default) segue i bit di TexMode0,
+    //         gx_filter=fast forza il point sampling del livello 0 (alias legacy
+    //         WII_TEX_FILTER=nearest); WII_GX_FILTER ha precedenza sulla config.
+    {
+        const std::string mode = WiiPort::ResolveGxFilterMode(g_Config);
+        const bool hw = WiiPort::GxFilterFollowsHardware(mode);
         g_Memory.gx.SetTextureFilterEnabled(hw);
-        Log(std::string("[GX] Filtro texture: ") + (hw ? "hardware (GX_LINEAR bilineare)" : "point sampling"));
+        Log(std::string("[GX] Filtro texture: ") + (hw ? "hw (segue TexMode0)" : "fast (point sampling livello 0)") +
+            (mode.empty() ? "" : " [" + mode + "]"));
     }
 
     // 0c-bis. Filtro di ingrandimento del presenter. Default "sharp": si campiona al centro

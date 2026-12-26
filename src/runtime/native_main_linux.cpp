@@ -152,11 +152,12 @@ int main(int argc, char** argv) {
         g_Renderer.SetDeinterlace(dm);
         Log(std::string("[VI] Presentazione interlacciato: ") + (dm == WiiPort::XfbDeinterlace::Bob ? "bob" : "weave"));
     }
-    if (const char* env = std::getenv("WII_TEX_FILTER")) {
-        const std::string mode = env;
-        const bool hw = !(mode == "nearest" || mode == "point" || mode == "off");
+    {
+        const std::string mode = WiiPort::ResolveGxFilterMode(g_Config);
+        const bool hw = WiiPort::GxFilterFollowsHardware(mode);
         g_Memory.gx.SetTextureFilterEnabled(hw);
-        Log(std::string("[GX] Filtro texture: ") + (hw ? "hardware (GX_LINEAR bilineare)" : "point sampling"));
+        Log(std::string("[GX] Filtro texture: ") + (hw ? "hw (segue TexMode0)" : "fast (point sampling livello 0)") +
+            (mode.empty() ? "" : " [" + mode + "]"));
     }
     {
         std::string mode = "sharp";

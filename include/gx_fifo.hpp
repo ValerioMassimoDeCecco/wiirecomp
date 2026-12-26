@@ -142,8 +142,8 @@ public:
     uint8_t  fogColor[3] = {0, 0, 0}; // R, G, B
     uint8_t  efbPixelFormat = 1;     // BP 0x43: 0=RGB8, 1=RGBA6, 2=RGB565
     bool     ditherEnabled = false;  // BP 0x41 bit 2 (only meaningful in RGBA6)
-    // WII_TEX_FILTER=nearest: ignora i bit di filtro e torna al point sampling, utile per
-    // separare un problema di filtro da un problema di contenuto.
+    // gx_filter=fast (legacy WII_TEX_FILTER=nearest): ignora i bit di filtro e torna al
+    // point sampling, utile per separare un problema di filtro da un problema di contenuto.
     bool     bilinearFilterEnabled = true;
     void SetTextureFilterEnabled(bool enabled) { bilinearFilterEnabled = enabled; }
     // Fog range adjustment (BP 0xE8..0xED)
@@ -2550,8 +2550,8 @@ private:
 
     static void EvaluateTEV(const QueuedState& state, const int32_t ras[4], const int32_t ras1[4], const float u[8], const float v[8],
                             uint8_t out[4]) {
-        // Exact legacy path: point-sampled level-0 fast fetch (including filtering disabled
-        // via WII_TEX_FILTER=nearest) and non-mip textures keep their old behavior.
+        // Exact legacy path: point-sampled level-0 fast fetch (gx_filter=fast / filtering
+        // disabled) and non-mip textures keep their old behavior.
         if (!state.anyMip || !state.textureFilterEnabled) {
             if (!state.hasIndirect) {
                 EvaluateTEVImpl(state, ras, ras1, [&](uint8_t s) -> uint32_t {

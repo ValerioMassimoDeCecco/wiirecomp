@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -242,16 +243,57 @@ int main() {
         ccBt.HandleAclOut(readId.data(), (uint32_t)readId.size(), ccPad);
         CHECK(ccBt.aclInQueue.back()[15] == 0xFFu && ccBt.aclInQueue.back()[20] == 0xFFu);
 
-        // Verify GameConfig save/load round-trip preserves extension setting
+        // Verify GameConfig save/load round-trip preserves extension and gx_filter settings
         const std::string cfgPath = "test_classic_ext_cfg.ini";
         {
             GameConfig outCfg;
+            CHECK(outCfg.gxFilter == "hw");
             outCfg.extension = "classic";
+            outCfg.gxFilter = "fast";
             outCfg.SaveToFile(cfgPath);
             GameConfig inCfg;
             CHECK(inCfg.LoadFromFile(cfgPath));
             CHECK(inCfg.extension == "classic");
+            CHECK(inCfg.gxFilter == "fast");
             std::remove(cfgPath.c_str());
+        }
+        CHECK(GxFilterFollowsHardware("hw"));
+        CHECK(GxFilterFollowsHardware(""));
+        CHECK(GxFilterFollowsHardware("sconosciuto"));
+        CHECK(!GxFilterFollowsHardware("fast"));
+        CHECK(!GxFilterFollowsHardware(" FAST "));
+        CHECK(!GxFilterFollowsHardware("nearest"));
+        CHECK(!GxFilterFollowsHardware("point"));
+        CHECK(!GxFilterFollowsHardware("off"));
+        // Env override precedence: WII_GX_FILTER > WII_TEX_FILTER > config gx_filter.
+        {
+            GameConfig envCfg;
+            envCfg.gxFilter = "hw";
+#ifdef _WIN32
+            _putenv_s("WII_GX_FILTER", "");
+            _putenv_s("WII_TEX_FILTER", "nearest");
+#else
+            ::unsetenv("WII_GX_FILTER");
+            ::setenv("WII_TEX_FILTER", "nearest", 1);
+#endif
+            CHECK(ResolveGxFilterMode(envCfg) == "nearest");
+            CHECK(!GxFilterFollowsHardware(ResolveGxFilterMode(envCfg)));
+#ifdef _WIN32
+            _putenv_s("WII_GX_FILTER", "fast");
+#else
+            ::setenv("WII_GX_FILTER", "fast", 1);
+#endif
+            CHECK(ResolveGxFilterMode(envCfg) == "fast");
+#ifdef _WIN32
+            _putenv_s("WII_GX_FILTER", "");
+            _putenv_s("WII_TEX_FILTER", "");
+#else
+            ::unsetenv("WII_GX_FILTER");
+            ::unsetenv("WII_TEX_FILTER");
+#endif
+            CHECK(ResolveGxFilterMode(envCfg) == "hw");
+            envCfg.gxFilter = "fast";
+            CHECK(ResolveGxFilterMode(envCfg) == "fast");
         }
     }
 

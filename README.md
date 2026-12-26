@@ -437,19 +437,21 @@ after updating WiiRecomp to include the runtime changes.
 The `config.ini` file lets you customize the execution experience:
 
 ```ini
-[Graphics]
-WindowWidth=1920
-WindowHeight=1080
-Fullscreen=false
-VSync=true
-FPSUncap=false
+# Graphics
+width=1920
+height=1080
+fullscreen=0
+vsync=1
+aspectRatio=0
+deinterlace=weave
+gx_filter=hw
+targetFps=60
 
-[Audio]
-Volume=1.0
+# Audio
+masterVolume=1.0
 
-[Input]
-MouseSensitivity=1.0
-InvertPitch=false
+# Input
+extension=nunchuk
 ```
 
 ---
@@ -540,9 +542,11 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   size; and the indirect LOD offset (`indUtcLod`) is not resolved or applied. With
   `mipmapFilter == None` the single-texture raster fast path still uses bilinear sampling when
   mag/min filtering is linear, while the legacy 6-argument `EvaluateTEV` and multi-texture
-  non-mip paths remain point-sampled. `WII_TEX_FILTER=nearest` ignores the filter bits and
-  restores point sampling of level 0, which is the quick way to tell a filtering problem from a
-  content problem. Mip/LOD parity (S3) has not been measured against Dolphin or hardware yet
+  non-mip paths remain point-sampled. `gx_filter=fast` in `config.ini` (or `WII_GX_FILTER=fast`;
+  the legacy `WII_TEX_FILTER=nearest` still works) ignores the filter bits and forces point
+  sampling of level 0: it is the quick way to tell a filtering problem from a content problem,
+  and the fast path when frame rate matters. `gx_filter=hw` (default) follows the `TexMode0`
+  filter bits. Mip/LOD parity (S3) has not been measured against Dolphin or hardware yet
   (02.013, 02.015).
 * **EFB dithering and pixel format:** `CMODE0` bit 2 (dither) is decoded and applied on the EFB
   write as the hardware 2x2 Bayer matrix followed by RGBA6 quantisation. Quantisation runs only
