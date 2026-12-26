@@ -16,8 +16,8 @@
 
 namespace WiiPort {
 GameConfig g_Config;
-NativeWiiRuntime g_Memory;
-PPCContext g_GameContext;
+extern NativeWiiRuntime g_Memory;
+extern PPCContext g_GameContext;
 }
 
 using namespace WiiPort;

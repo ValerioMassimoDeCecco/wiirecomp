@@ -244,7 +244,7 @@ if(WII_BUILD_TESTS)
         target_compile_options(test_rel_loader PRIVATE /MP)
     endif()
 
-    add_executable(test_wiimote_feedback tests/test_wiimote_feedback.cpp)
+    add_executable(test_wiimote_feedback tests/test_wiimote_feedback.cpp tests/dummy_memory.cpp)
     target_include_directories(test_wiimote_feedback PRIVATE include)
     if(WIN32)
         target_link_libraries(test_wiimote_feedback PRIVATE bcrypt ${WII_XINPUT})
