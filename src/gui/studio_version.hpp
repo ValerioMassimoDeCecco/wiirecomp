@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-inline constexpr char kStudioVersion[] = "0.4.17";
+inline constexpr char kStudioVersion[] = "0.4.18";
 
 inline std::optional<std::array<unsigned, 3>> ParseStudioVersion(std::string_view text) {
     if (!text.empty() && text.front() == 'v') text.remove_prefix(1);
