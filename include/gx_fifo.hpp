@@ -214,6 +214,73 @@ public:
     std::unordered_map<uint64_t, std::unique_ptr<CachedTexture>> texCache;
     uint32_t tlutEpoch = 1;
 
+    // --- Backend hardware opzionale (Windows: DirectX 12, vedi gx_d3d12_backend.hpp) ---
+    // Il front-end GX (FIFO/CP/XF/lighting) resta su CPU come in Dolphin; cambia solo
+    // l'esecuzione dei triangoli gia' trasformati: rasterizzazione, TEV, blend/z e
+    // alpha-test girano sulla GPU in un render target EFB, con readback su efbColor/
+    // efbDepth24 prima di ogni lettura CPU (copie EFB, linee/punti legacy). Se il
+    // backend rifiuta un batch (prima di disegnare qualsiasi cosa) si ripiega sul
+    // rasterizzatore CPU, che resta il percorso di default e quello di Linux/test.
+    struct GxHwVertex {
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f, invW = 1.0f;
+        uint8_t c0[4] = {255, 255, 255, 255};
+        uint8_t c1[4] = {0, 0, 0, 0};
+        float u[8] = {};
+        float v[8] = {};
+    };
+    struct GxHwState {
+        int32_t scissorX0 = 0, scissorY0 = 0, scissorX1 = 639, scissorY1 = 479;
+        uint8_t activeTevStages = 1;
+        bool zEnable = true, zUpdate = true;
+        uint8_t zFunc = 3;
+        bool blendEnable = false, colorUpdate = true, alphaUpdate = true;
+        uint8_t efbPixelFormat = 1;
+        bool ditherEnabled = false;
+        uint8_t srcFactor = 4, dstFactor = 5, blendSubtract = 0;
+        uint8_t alphaComp0 = 7, alphaComp1 = 7, alphaLogic = 0, alphaRef0 = 0, alphaRef1 = 0;
+        float fogA = 0.0f, fogC = 0.0f;
+        uint32_t fogBMag = 0, fogBShft = 0;
+        bool fogProj = false;
+        uint8_t fogFsel = 0, fogColor[3] = {};
+        bool fogRangeEnabled = false;
+        float fogRangeCenter = 0.0f, fogRangeW = 1.0f, fogRangeK[12] = {};
+        bool textureFilterEnabled = true;
+        bool identitySwaps = true, hasIndirect = false, usesRegs123 = false;
+        TEVStage tevStages[16];
+        int32_t tevReg[4][4] = {};
+        int32_t konst[16][4] = {}; // konstResolved per stadio (frazioni/K reg gia' risolte)
+        uint8_t swapTable[4][4] = {};
+        bool stageReadsTex[16] = {};
+        bool stageReadsRas[16] = {};
+        GXTextureState textures[8];
+        const CachedTexture* stageTex[16] = {};
+        uint8_t numIndStages = 0, indIMask = 0xFF;
+        IndStageCfg indStages[4]{};
+        IndMtxCfg indMtx[3]{};
+        const CachedTexture* indTex[4] = {};
+    };
+    struct GxHwTri {
+        GxHwVertex v[3];
+        uint32_t stateIdx = 0;
+    };
+    struct IGxHwBackend {
+        virtual ~IGxHwBackend() = default;
+        virtual bool IsReady() const = 0;
+        // Disegna TUTTI i triangoli o nessuno: false = nessun disegno eseguito (fallback CPU).
+        virtual bool SubmitTriangles(const GxHwTri* tris, size_t count,
+                                     const GxHwState* states, size_t stateCount,
+                                     uint32_t efbW, uint32_t efbH) = 0;
+        virtual bool ReadbackEfb(std::vector<uint32_t>& efbColor, std::vector<uint32_t>& efbDepth24,
+                                 uint32_t efbW, uint32_t efbH) = 0;
+        virtual bool UploadEfb(const uint32_t* efbColor, const uint32_t* efbDepth24,
+                               uint32_t efbW, uint32_t efbH) = 0;
+        virtual bool ClearEfb(uint32_t rgba, uint32_t z24, uint32_t efbW, uint32_t efbH) = 0;
+    };
+    IGxHwBackend* hwBackend = nullptr; // non posseduto
+    bool hwEnabled = false;
+    // Forza il readback GPU->CPU (idempotente): da usare prima di leggere efbColor/efbDepth24.
+    bool SyncHwEfbToCpu() { return SyncHwToCpu(); }
+
     GXCommandProcessor() {
         fifoStream.reserve(1u << 20);
         efbColor.assign(EFB_MAX_W * EFB_MAX_H, 0xFF000000u);
@@ -235,6 +302,10 @@ public:
         efbDepth24.assign((size_t)efbW * efbH, clearZ);
         texCache.clear();
         stateDirty = true;
+        // La dimensione EFB e' cambiata: il render target HW va azzerato alla nuova misura.
+        hwGpuDirty = false;
+        hwCpuDirty = false;
+        if (HwActive() && hwBackend->ClearEfb(0xFF000000u, clearZ, efbW, efbH)) hwGpuDirty = true;
     }
     uint32_t GetInternalScale() const { return internalScale; }
 
@@ -549,6 +620,80 @@ private:
     uint32_t stripCursor[NUM_STRIPS] = {};
     std::vector<uint32_t> stripTriIdx;
     std::vector<uint32_t> activeStrips;
+
+    // Stato di sincronizzazione col backend hardware (vedi IGxHwBackend).
+    bool hwGpuDirty = false; // il render target GPU contiene disegni non ancora letti su CPU
+    bool hwCpuDirty = false; // efbColor/efbDepth24 sono piu' recenti del render target GPU
+    std::vector<GxHwTri> hwTrisScratch;
+    std::vector<GxHwState> hwStatesScratch;
+
+    bool HwActive() const { return hwEnabled && hwBackend && hwBackend->IsReady(); }
+
+    // Porta il contenuto GPU in efbColor/efbDepth24. Ritorna false se il readback fallisce
+    // (il chiamante ripiega sul percorso CPU gia' presente).
+    bool SyncHwToCpu() {
+        if (!HwActive() || !hwGpuDirty) return true;
+        if (!hwBackend->ReadbackEfb(efbColor, efbDepth24, efbW, efbH)) return false;
+        hwGpuDirty = false;
+        return true;
+    }
+
+    static void ConvertHwVertex(const RasterVertex& s, GxHwVertex& d) {
+        d.sx = s.sx; d.sy = s.sy; d.sz = s.sz; d.invW = s.invW;
+        std::memcpy(d.c0, s.c, 4);
+        std::memcpy(d.c1, s.c1, 4);
+        std::memcpy(d.u, s.u, sizeof(d.u));
+        std::memcpy(d.v, s.v, sizeof(d.v));
+    }
+
+    void BuildHwSubmission() {
+        hwStatesScratch.clear();
+        hwStatesScratch.resize(pendingStates.size());
+        for (size_t i = 0; i < pendingStates.size(); ++i) {
+            const QueuedState& q = pendingStates[i];
+            GxHwState& h = hwStatesScratch[i];
+            h.scissorX0 = q.scissorX0; h.scissorY0 = q.scissorY0;
+            h.scissorX1 = q.scissorX1; h.scissorY1 = q.scissorY1;
+            h.activeTevStages = q.activeTevStages;
+            h.zEnable = q.zEnable; h.zUpdate = q.zUpdate; h.zFunc = q.zFunc;
+            h.blendEnable = q.blendEnable; h.colorUpdate = q.colorUpdate; h.alphaUpdate = q.alphaUpdate;
+            h.efbPixelFormat = q.efbPixelFormat; h.ditherEnabled = q.ditherEnabled;
+            h.srcFactor = q.srcFactor; h.dstFactor = q.dstFactor; h.blendSubtract = q.blendSubtract;
+            h.alphaComp0 = q.alphaComp0; h.alphaComp1 = q.alphaComp1; h.alphaLogic = q.alphaLogic;
+            h.alphaRef0 = q.alphaRef0; h.alphaRef1 = q.alphaRef1;
+            h.fogA = q.fogA; h.fogC = q.fogC; h.fogBMag = q.fogBMag; h.fogBShft = q.fogBShft;
+            h.fogProj = q.fogProj; h.fogFsel = q.fogFsel;
+            std::memcpy(h.fogColor, q.fogColor, 3);
+            h.fogRangeEnabled = q.fogRangeEnabled;
+            h.fogRangeCenter = q.fogRangeCenter; h.fogRangeW = q.fogRangeW;
+            std::memcpy(h.fogRangeK, q.fogRangeK, sizeof(h.fogRangeK));
+            h.textureFilterEnabled = q.textureFilterEnabled;
+            h.identitySwaps = q.identitySwaps; h.hasIndirect = q.hasIndirect; h.usesRegs123 = q.usesRegs123;
+            std::memcpy(h.tevStages, q.tevStages, sizeof(h.tevStages));
+            std::memcpy(h.tevReg, q.tevReg, sizeof(h.tevReg));
+            std::memcpy(h.konst, q.konstResolved, sizeof(h.konst));
+            std::memcpy(h.swapTable, q.swapTable, sizeof(h.swapTable));
+            for (int s = 0; s < 16; ++s) {
+                h.stageReadsTex[s] = q.stageInfo[s].readsTex;
+                h.stageReadsRas[s] = q.stageInfo[s].readsRas;
+            }
+            std::memcpy(h.textures, q.textures, sizeof(h.textures));
+            std::memcpy(h.stageTex, q.stageTex, sizeof(h.stageTex));
+            h.numIndStages = q.numIndStages; h.indIMask = q.indIMask;
+            std::memcpy(h.indStages, q.indStages, sizeof(h.indStages));
+            std::memcpy(h.indMtx, q.indMtx, sizeof(h.indMtx));
+            std::memcpy(h.indTex, q.indTex, sizeof(h.indTex));
+        }
+        hwTrisScratch.clear();
+        hwTrisScratch.resize(pendingTris.size());
+        for (size_t i = 0; i < pendingTris.size(); ++i) {
+            GxHwTri& t = hwTrisScratch[i];
+            ConvertHwVertex(pendingTris[i].v0, t.v[0]);
+            ConvertHwVertex(pendingTris[i].v1, t.v[1]);
+            ConvertHwVertex(pendingTris[i].v2, t.v[2]);
+            t.stateIdx = pendingTris[i].stateIdx;
+        }
+    }
 
     void RunPoolStrips(uint64_t& localPx) {
         for (;;) {
@@ -3276,6 +3421,9 @@ private:
     void RasterizeLine(const RasterVertex& a, const RasterVertex& b) {
         if (!std::isfinite(a.sx) || !std::isfinite(a.sy) || !std::isfinite(b.sx) || !std::isfinite(b.sy)) return;
         if (!pendingTris.empty()) FlushRasterBatch();
+        // Linee/punti restano sul rasterizzatore CPU: prima il readback dell'EFB GPU,
+        // poi il batch HW successivo ricarichera' su GPU l'EFB aggiornato (hwCpuDirty).
+        if (HwActive() && SyncHwToCpu()) hwCpuDirty = true;
         QueuedState st;
         BuildQueuedState(st);
         int x0 = (int)std::lround(a.sx), y0 = (int)std::lround(a.sy);
@@ -4008,6 +4156,31 @@ private:
         if (batchPerspTris) { g_Prof.perspPx.fetch_add(batchPerspTris, std::memory_order_relaxed); batchPerspTris = 0; }
         if (batchSlowTevTris) { g_Prof.slowTevPx.fetch_add(batchSlowTevTris, std::memory_order_relaxed); batchSlowTevTris = 0; }
         uint64_t gr0 = ProfUs();
+        // Backend hardware (DirectX 12 su Windows): rasterizzazione + TEV sulla GPU.
+        // SubmitTriangles e' tutto-o-niente: se rifiuta, il batch va al rasterizzatore CPU.
+        if (HwActive()) {
+            bool cpuCurrent = true;
+            if (hwCpuDirty) {
+                cpuCurrent = hwBackend->UploadEfb(efbColor.data(), efbDepth24.data(), efbW, efbH);
+                if (cpuCurrent) hwCpuDirty = false;
+            }
+            if (cpuCurrent) {
+                BuildHwSubmission();
+                if (hwBackend->SubmitTriangles(hwTrisScratch.data(), hwTrisScratch.size(),
+                                               hwStatesScratch.data(), hwStatesScratch.size(),
+                                               efbW, efbH)) {
+                    pendingTris.clear();
+                    pendingStates.clear();
+                    totalBboxPx = 0;
+                    batchMinY = (int32_t)efbH;
+                    batchMaxY = -1;
+                    stateDirty = true;
+                    hwGpuDirty = true;
+                    g_Prof.usGxRaster += ProfUs() - gr0;
+                    return;
+                }
+            }
+        }
         const bool tryWorkers = !workers.empty() && batchMinY <= batchMaxY && totalBboxPx >= 65536;
         bool ranWorkers = false;
         if (tryWorkers) {
@@ -4084,6 +4257,8 @@ private:
 
     void ExecuteEFBCopy(uint32_t val) {
         FlushRasterBatch();
+        // La copia EFB->XFB/GX_CopyTex legge efbColor: in modalita' HW prima il readback GPU.
+        SyncHwToCpu();
         uint64_t gc0 = ProfUs();
         bool clearAfter = ((val >> 11) & 1) != 0;
         bool copyToXfb  = ((val >> 14) & 1) != 0;
@@ -4275,6 +4450,11 @@ private:
             std::fill(efbColor.begin(), efbColor.end(), cc);
             std::fill(efbDepth24.begin(), efbDepth24.end(), clearZ);
 #endif
+            // Stesso clear sul render target GPU, cosi' CPU e GPU restano coerenti.
+            if (HwActive() && hwBackend->ClearEfb(cc, clearZ, efbW, efbH)) {
+                hwCpuDirty = false;
+                hwGpuDirty = true;
+            }
         }
         if (texCache.size() > 4096) {
             texCache.clear();

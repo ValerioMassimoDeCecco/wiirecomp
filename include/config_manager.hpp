@@ -20,6 +20,7 @@ struct GameConfig {
     float    aspectRatio  = 0.0f;  // Modalita' presenter stile Dolphin: 0=Auto (aspect VI, default: nessuna deformazione), -1=ForceWide (VI x 4:3, riempie il 16:9 deformando), -2=Stretch (finestra), >0 = aspect assoluto
     std::string deinterlace = "weave"; // "weave" = frame interlacciato intero (default, come Dolphin), "bob" = raddoppia le righe del campo corrente
     std::string gxFilter   = "hw";     // "hw" segue i bit TexMode0 (default), "fast" = point sampling livello 0
+    std::string gxBackend  = "d3d12";  // "d3d12" = rasterizzazione/TEV GX su GPU (Windows), "cpu" = rasterizzatore software
     uint32_t targetFps    = 60;          // 60, 120, 144, 240
 
     // Audio
@@ -86,6 +87,7 @@ struct GameConfig {
             else if (key == "aspectRatio") aspectRatio = std::stof(val);
             else if (key == "deinterlace") deinterlace = val;
             else if (key == "gx_filter") gxFilter = val;
+            else if (key == "gx_backend") gxBackend = val;
             else if (key == "targetFps") targetFps = std::stoul(val);
             else if (key == "masterVolume") masterVolume = std::stof(val);
             else if (key == "extension") extension = val;
@@ -95,7 +97,7 @@ struct GameConfig {
         Log("[CONFIG] Applicata configurazione " + loadedPath + ": " + std::to_string(windowWidth) + "x" +
             std::to_string(windowHeight) + " fullscreen=" + (fullscreen ? "1" : "0") +
             " vsync=" + (vsync ? "1" : "0") + " aspectRatio=" + std::to_string(aspectRatio) +
-            " deinterlace=" + deinterlace + " gx_filter=" + gxFilter + " targetFps=" + std::to_string(targetFps) +
+            " deinterlace=" + deinterlace + " gx_filter=" + gxFilter + " gx_backend=" + gxBackend + " targetFps=" + std::to_string(targetFps) +
             " masterVolume=" + std::to_string(masterVolume) + " extension=" + extension);
         std::cout << "[CONFIG] Caricata configurazione: " << windowWidth << "x" << windowHeight 
                   << " (VSync: " << (vsync ? "ON" : "OFF") << ")\n";
@@ -122,6 +124,7 @@ struct GameConfig {
         file << "aspectRatio=" << aspectRatio << "\n";
         file << "deinterlace=" << deinterlace << "\n";
         file << "gx_filter=" << gxFilter << "\n";
+        file << "gx_backend=" << gxBackend << "\n";
         file << "targetFps=" << targetFps << "\n";
         file << "masterVolume=" << masterVolume << "\n";
         file << "extension=" << extension << "\n";
@@ -143,6 +146,23 @@ inline std::string ResolveGxFilterMode(const GameConfig& config) {
     if (const char* env = std::getenv("WII_GX_FILTER")) return env;
     if (const char* env = std::getenv("WII_TEX_FILTER")) return env;
     return config.gxFilter;
+}
+
+// Backend di esecuzione GX: "d3d12" (default, solo Windows) esegue rasterizzazione,
+// TEV ed EFB sulla GPU DirectX 12; "cpu" usa il rasterizzatore software.
+// WII_GX_BACKEND ha precedenza su gx_backend in config.ini.
+inline std::string ResolveGxBackendMode(const GameConfig& config) {
+    if (const char* env = std::getenv("WII_GX_BACKEND")) return env;
+    return config.gxBackend;
+}
+
+inline bool GxBackendIsD3d12(const std::string& value) {
+    std::string mode;
+    for (char c : value) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        mode += (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    }
+    return mode == "d3d12" || mode == "dx12" || mode == "hw" || mode == "gpu" || mode == "on" || mode == "true" || mode == "1";
 }
 
 extern GameConfig g_Config;

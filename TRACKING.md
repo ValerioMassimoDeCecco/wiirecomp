@@ -101,7 +101,7 @@
 
 | Status | Name | Description | Notes | Evidence |
 | --- | --- | --- | --- | --- |
-| `done` | `X002` Renderer DirectX 12 e presentazione XFB | decodifica YUYV dell'XFB e presentazione con VSync; la rasterizzazione GX resta software su CPU | D3D12 is used only for the final XFB quad; GX rasterization stays on the CPU. No shader-based GX backend. | `include/native_renderer_d3d12.hpp (D3D12Renderer::Initialize/RenderFrame, YUYV-&gt;RGBA, Present(1,0))`<br>`docs/evidence/fifa15-run.log ([D3D12] pipeline inizializzata; xfb=120/60fps)` |
+| `done` | `X002` Renderer DirectX 12 (GX su GPU) e presentazione XFB | backend GX DirectX 12 (rasterizzazione, TEV, blend/z, alpha-test, fog ed EFB su GPU) con fallback CPU; il presenter D3D12 mostra l XFB in quad fullscreen YUYV-&gt;RGBA con VSync | GX front-end (FIFO/CP/XF/lighting) resta su CPU; rasterizzazione/TEV/EFB su GPU DirectX 12 via gx_backend=d3d12 (default) o WII_GX_BACKEND; batch rifiutati ripiegano sul rasterizzatore CPU. Smoke asciiodyssey frame 25: XFB CPU vs D3D12 97.4% byte identici (MAD 0.07). | `include/gx_d3d12_backend.hpp (GxD3d12Backend: EFB GPU, codegen HLSL TEV+indirect, texture/PSO cache)`<br>`include/gx_fifo.hpp (IGxHwBackend + hook in FlushRasterBatch/ExecuteEFBCopy)`<br>`tests/test_gx_d3d12.cpp + tests/test_gx_d3d12_gpu.cpp`<br>`include/native_renderer_d3d12.hpp (D3D12Renderer::Initialize/RenderFrame, YUYV-&gt;RGBA, Present(1,0))` |
 
 ### Librerie di sistema (SDK)
 

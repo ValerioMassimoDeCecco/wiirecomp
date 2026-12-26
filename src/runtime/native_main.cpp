@@ -12,6 +12,7 @@
 #include <exception>
 #include "wii_runtime.hpp"
 #include "native_renderer_d3d12.hpp"
+#include "gx_d3d12_backend.hpp"
 #include "audio_xaudio2.hpp"
 #include "input_manager.hpp"
 #include "config_manager.hpp"
@@ -22,6 +23,7 @@
 namespace WiiPort {
     NativeWiiRuntime g_Memory;
     D3D12Renderer    g_Renderer;
+    GxD3d12Backend   g_GxBackend;
     XAudio2Manager   g_Audio;
     InputManager     g_Input;
     GameConfig       g_Config;
@@ -344,6 +346,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         Log("[D3D12] Inizializzazione DirectX 12 non riuscita, prosecuzione in modalita headless.");
         Log("[MAIN] Inizializzazione DirectX 12 non riuscita, prosecuzione in modalita headless.");
     } else {
+        // Backend GX su GPU: condivide il device D3D12 del presenter. Il front-end GX
+        // (FIFO/XF/lighting) resta su CPU; rasterizzazione, TEV, blend/z ed EFB girano
+        // in DirectX 12. Qualsiasi batch rifiutato ripiega sul rasterizzatore CPU.
+        {
+            const std::string gxMode = WiiPort::ResolveGxBackendMode(g_Config);
+            if (WiiPort::GxBackendIsD3d12(gxMode)) {
+                if (g_GxBackend.Initialize(g_Renderer.device, [](const char* m) { Log(m); })) {
+                    g_Memory.gx.hwBackend = &g_GxBackend;
+                    g_Memory.gx.hwEnabled = true;
+                    Log("[GX-D3D12] GPU Wii emulata da DirectX 12 (raster/TEV/EFB su GPU; fallback CPU per batch non supportati) [" + gxMode + "]");
+                } else {
+                    Log("[GX-D3D12] Inizializzazione backend DirectX 12 fallita: rasterizzatore CPU [" + gxMode + "]");
+                }
+            } else {
+                Log(std::string("[GX] Backend GX su CPU (gx_backend=") + gxMode + ")");
+            }
+        }
         // Disegna subito il primo frame scuro per evitare qualsiasi flash bianco
         Log("[D3D12] Render primo frame scuro...");
         g_Renderer.RenderFrame(g_Memory.gx.vertexOutputBuffer, nullptr);

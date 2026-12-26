@@ -97,16 +97,18 @@ is translated while the game runs.
   * Integrated real-time streaming log console with colored output and detailed progress.
   * Fully automated pipeline: static recompilation, environment setup, CMake build and a
     one-click launch button.
-* **Graphics: CPU GX rasterization + DirectX 12 (Windows) / SDL2 (Linux) presentation**
-  * **GX (Hollywood) emulated in software:** command processor FIFO (`WGPIPE` at `0xCC008000`),
-    XF transforms, lighting, 16-stage TEV, texturing (including CI4/CI8/CI14X2 palettes and
-    indirect stages), blend/Z/alpha test, fog and EFB→XFB copies are implemented in C++ and
-    rasterized **on the CPU** across multiple threads. There is no shader-based GX backend.
+* **Graphics: DirectX 12 GX backend on Windows (default) / CPU rasterizer fallback, SDL2 (Linux) presentation**
+  * **GX (Hollywood):** command processor FIFO (`WGPIPE` at `0xCC008000`), XF transforms and
+    lighting stay on the CPU front-end; rasterization, the 16-stage TEV (including indirect
+    texturing), blend/Z/alpha test, fog, EFB pixel-format quantization/dithering and the EFB
+    render target run on the **GPU via DirectX 12** (`gx_d3d12_backend.hpp`, generated HLSL per
+    GX state, `gx_backend=d3d12` in `config.ini` or `WII_GX_BACKEND`). EFB→XFB/GX_CopyTex read
+    the GPU target back to `efbColor`. Any draw the backend rejects falls back to the CPU
+    software rasterizer, which remains the default on Linux and in the tests.
   * **Native presentation:** on Windows the XFB is converted in a pixel shader from
     **YUYV 4:2:2** to **RGBA32** and presented as a fullscreen quad with Direct3D 12; on Linux
     the same conversion feeds an SDL2 streaming texture. Both support VSync and scaling
-    (1080p, 1440p, 4K, ultrawide 21:9 / 32:9). The TEV shader in
-    `native_renderer_d3d12.hpp` is a prototype not connected to the active pipeline.
+    (1080p, 1440p, 4K, ultrawide 21:9 / 32:9).
   * **Video Interface:** `VI_TFBL`/`VI_BFBL` register emulation, with the current TV-format path
     (see 04.031 in TRACKING.md).
 * **Emulated Wii hardware subsystems & bypasses:**
@@ -152,7 +154,8 @@ wiirecomp/
 │   ├── libogc_signatures.hpp     # Reference libogc function signatures
 │   ├── mod_engine.hpp            # C++ hooking system for runtime patches, ultrawide and modding
 │   ├── config_manager.hpp        # Runtime configuration handling (config.ini)
-│   ├── native_renderer_d3d12.hpp # DirectX 12 XFB presentation (YUYV->RGBA fullscreen quad); TEV shader not wired
+│   ├── gx_d3d12_backend.hpp      # DirectX 12 GX backend: EFB render target, generated TEV HLSL, texture/PSO cache
+│   ├── native_renderer_d3d12.hpp # DirectX 12 XFB presentation (YUYV->RGBA fullscreen quad)
 │   ├── native_renderer_sdl.hpp   # SDL2 XFB presentation for Linux
 │   ├── audio_xaudio2.hpp         # 48 kHz XAudio2 audio output (AI 32/48 kHz resampling)
 │   ├── audio_sdl.hpp             # SDL2 audio output for Linux
@@ -445,6 +448,7 @@ vsync=1
 aspectRatio=0
 deinterlace=weave
 gx_filter=hw
+gx_backend=d3d12
 targetFps=60
 
 # Audio
@@ -584,13 +588,15 @@ it is used only with the meaning from the table in
 
 **"Is it a complete recompilation?"**
 The CPU is (AOT recompilation: 7,282 functions generated for the reference title). The rest is
-not: CPU GX rasterization, software AX mixer, IOS reimplemented without an ARM core. No known
+not: GX emulated on the host GPU (DirectX 12 on Windows, CPU fallback), software AX mixer, IOS reimplemented without an ARM core. No known
 recomp project is "complete" in the strict sense: the part that remains emulated is almost always
 the GPU.
 
 **"Is the GPU emulated?"**
-Yes, in software, on multiple CPU threads. Direct3D 12 only presents the final framebuffer. There
-is no translation of GX display lists into draw calls or shaders.
+Yes. On Windows the GX rasterizer and TEV run on the GPU through DirectX 12 (draw calls with a
+generated TEV pixel shader, EFB render target with readback for copies); the FIFO/XF front-end
+and lighting stay on the CPU, and any draw the backend rejects falls back to the multi-threaded
+CPU rasterizer (default on Linux).
 
 **"Why did it used to say 'zero overhead'?"**
 Because the wording was imprecise: the absence of a CPU emulator does not imply the absence of

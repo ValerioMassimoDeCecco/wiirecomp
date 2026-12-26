@@ -298,6 +298,19 @@ if(WII_BUILD_TESTS)
     target_include_directories(test_gx_runtime PRIVATE include)
     add_test(NAME gx_runtime COMMAND test_gx_runtime)
 
+    # Backend GX DirectX 12 (solo Windows): mapping stato e codegen HLSL TEV.
+    if(WIN32)
+        add_executable(test_gx_d3d12 tests/test_gx_d3d12.cpp)
+        target_include_directories(test_gx_d3d12 PRIVATE include)
+        target_link_libraries(test_gx_d3d12 PRIVATE d3d12 dxgi d3dcompiler)
+        add_test(NAME gx_d3d12 COMMAND test_gx_d3d12)
+        # Backend su device reale (hardware o WARP): quad sintetico alpha/blend.
+        add_executable(test_gx_d3d12_gpu tests/test_gx_d3d12_gpu.cpp)
+        target_include_directories(test_gx_d3d12_gpu PRIVATE include)
+        target_link_libraries(test_gx_d3d12_gpu PRIVATE d3d12 dxgi d3dcompiler)
+        add_test(NAME gx_d3d12_gpu COMMAND test_gx_d3d12_gpu)
+    endif()
+
     # Coerenza degli hook libc risolti per firma (cluster heap tutto HLE o tutto guest).
     add_executable(test_libogc_resolver tests/test_libogc_resolver.cpp)
     target_include_directories(test_libogc_resolver PRIVATE include)
@@ -376,4 +389,7 @@ if(WII_BUILD_TESTS)
         test_libogc_resolver test_ppc_compat test_lifter_diagnostics test_disc_reader
         rel_runtime_compile_check test_codegen_split
     )
+    if(WIN32)
+        add_dependencies(WiiRecomp_Tests test_gx_d3d12 test_gx_d3d12_gpu)
+    endif()
 endif()
