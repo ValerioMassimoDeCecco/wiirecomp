@@ -472,8 +472,10 @@ image. The code license has not been chosen yet: it will be stated in a `LICENSE
   dithering is off, texture-copy filtering/deflicker, VI gamma and the 1-pixel behaviour of shared
   triangle edges are not. The error has **never been measured**:
   the comparison tool (`tools/frame_diff.py`) and the deterministic capture switches exist, the
-  baseline numbers do not, so the gap is known qualitatively, not numerically. Gap list with code
-  locations, measurement plan and priorities: [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
+  baseline numbers do not, so the gap is known qualitatively, not numerically. Declared target:
+  **L0** (geometric parity) as the short-term goal and **L1** (static shading) as the direction;
+  **L3** (bit-exact) is out of scope. Gap list with code locations, measurement plan and priorities:
+  [docs/visual-parity-plan.md](docs/visual-parity-plan.md).
 * **One reference title.** FIFA 15 is the only game brought to gameplay; the compatibility list
   ([docs/COMPATIBILITY.md](docs/COMPATIBILITY.md), item 07.051) contains only that title.
 * **GPU emulated on the CPU.** There is no GX backend on Direct3D 12/Vulkan: rasterization is

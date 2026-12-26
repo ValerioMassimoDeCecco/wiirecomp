@@ -46,7 +46,7 @@ particolare S3 (mip/LOD) non è ancora confrontata con Dolphin o hardware.
 | **R2a** Dolphin (backend hardware, impostazioni pinnate) | veloce, ripetibile, disponibile | Dolphin approssima anche lui TEV/EFB: le differenze non sono separabili | buono per L0, ambiguo per L1 |
 | **R2b** Dolphin (renderer software) | pensato per l'accuratezza, non per la velocità | lento, non sempre identico all'hardware | **miglior riferimento pratico per L1** |
 
-Decisione consigliata: **R2b per L1**, R1 solo per chiudere le dispute residue sui pixel di bordo.
+Decisione (D1): **R2b per L1**, R1 solo per chiudere le dispute residue sui pixel di bordo.
 Se il confronto è con Dolphin, va detto che è un confronto con un'altra approssimazione, non con
 la console.
 
@@ -178,8 +178,9 @@ Ordine scelto perché: F0 rende ogni altra fase misurabile; F1–F2 coprono la m
 differenza *percepita* (testo e gradienti); F3–F5 sono precisione; F6 sono opzioni di confronto.
 
 **Costo prestazionale da dichiarare:** filtro bilineare + mip nel rasterizer software costano
-(tipicamente 20–40% di fill rate in più). Va prevista un'opzione esplicita
-(`gx_filter=hw|fast`, default da decidere) e la scelta va documentata: la parità visiva e il frame
+(tipicamente 20–40% di fill rate in più). Decisione (D3): opzione esplicita `gx_filter=hw|fast`;
+il default `hw` si adotta solo dopo che F1 misura l'impatto su FPS, nel frattempo il fast path
+disponibile è `WII_TEX_FILTER=nearest`. La scelta va documentata: la parità visiva e il frame
 rate sono un trade-off, non un assioma.
 
 ---
@@ -198,8 +199,8 @@ rate sono un trade-off, non un assioma.
 * **Una parte delle differenze è invisibile alla metrica** (ordine di trasparenze, popping di LOD):
   serve anche l'occhio, su un numero piccolo di scene scelte.
 * **Non è detto che la parità sia la priorità giusta.** Con un solo titolo e una GPU software,
-  spostare 10 giorni su filtro+mip può valere meno che aggiungere un secondo gioco: è una
-  decisione di prodotto (D5), non tecnica.
+  spostare 10 giorni su filtro+mip può valere meno che aggiungere un secondo gioco: la decisione
+  di prodotto (D5) è F0 prima, poi F3–F6; il secondo titolo si rivaluta sulla baseline.
 
 ---
 
@@ -213,15 +214,15 @@ rate sono un trade-off, non un assioma.
 
 ---
 
-## 7. Decisioni aperte
+## 7. Decisioni (chiuse)
 
-| ID | Domanda | Default proposto |
+| ID | Domanda | Decisione |
 | :--- | :--- | :--- |
-| **D1** | Riferimento ufficiale: Dolphin software renderer (R2b) o cattura hardware (R1)? | R2b per L1, R1 solo per le dispute residue |
-| **D2** | Livello obiettivo dichiarato nel README: L0 o L1? | **L0** come obiettivo a breve, L1 come direzione; L3 dichiarato fuori scope |
-| **D3** | Filtro/mip sempre attivi o dietro flag? | flag `gx_filter=hw|fast`, default `hw` solo dopo che F1 misura l'impatto su FPS |
+| **D1** | Riferimento ufficiale: Dolphin software renderer (R2b) o cattura hardware (R1)? | **R2b** (Dolphin software renderer) per L1; **R1** solo per le dispute residue sui pixel di bordo |
+| **D2** | Livello obiettivo dichiarato nel README: L0 o L1? | **L0** (parità geometrica) come obiettivo a breve dichiarato nel README, **L1** (shading statico) come direzione; **L3** (bit-exact) fuori scope |
+| **D3** | Filtro/mip sempre attivi o dietro flag? | flag `gx_filter=hw|fast`; default `hw` solo dopo la misura FPS di F1; nel frattempo il fast path è `WII_TEX_FILTER=nearest` |
 | **D4** | Golden images in repo? | no: solo metriche + hash + log in `docs/evidence/`; le immagini pesano e invecchiano |
-| **D5** | Parità visiva ora, o prima un secondo titolo? | decisione di prodotto: il piano è pronto in entrambi i casi, F0 serve comunque |
+| **D5** | Parità visiva ora, o prima un secondo titolo? | **F0 prima** (la baseline serve in entrambi i casi), poi priorità a **F3–F6** (parità visiva); il secondo titolo si rivaluta dopo la baseline |
 
 ---
 
