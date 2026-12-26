@@ -13,6 +13,8 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <winhttp.h>
+#include <bcrypt.h>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <thread>
@@ -37,6 +39,7 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "bcrypt.lib")
 #pragma comment(linker,"\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -58,6 +61,7 @@
 #define WM_APP_UPDATE_DONE  (WM_APP + 3)
 #define WM_APP_UPDATE_PROGRESS (WM_APP + 4)
 #define WM_APP_UPDATE_DOWNLOADED (WM_APP + 5)
+#define WM_APP_UPDATE_VERIFYING  (WM_APP + 6)
 
 // UI IDs
 #define IDC_BTN_BROWSE      102
@@ -66,6 +70,7 @@
 #define IDC_CHECK_UPDATES   108
 #define IDC_LOG_COPY        112
 #define IDC_LOG_CLEAR       113
+#define IDC_UPDATE_CANCEL   114
 #define IDT_MARQUEE         1
 
 // Palette minimal dark (mockup minimal_dark.png)
@@ -81,6 +86,16 @@ static const COLORREF kColorAccent    = RGB(145, 201, 219);  // #91C9DB
 static const COLORREF kColorBtnDark   = RGB(23, 24, 28);     // #17181C
 static const COLORREF kColorWarn      = RGB(196, 160, 90);   // #C4A05A
 static const COLORREF kColorError     = RGB(212, 106, 106);  // #D46A6A
+// Palette aggiornamento automatico (mockup minimal_dark_aggiornamenti.png / download_aggiornamento.png).
+static const COLORREF kColorUpdateBtn      = RGB(23, 24, 27);    // #17181B
+static const COLORREF kColorUpdateBorder   = RGB(48, 50, 55);    // #303237
+static const COLORREF kColorUpdateText     = RGB(221, 222, 225); // #DDDEE1
+static const COLORREF kColorUpdateCard     = RGB(19, 20, 23);    // #131417
+static const COLORREF kColorUpdateCardLine = RGB(38, 40, 45);    // #26282D
+static const COLORREF kColorUpdateTrack    = RGB(38, 40, 45);    // #26282D
+static const COLORREF kColorUpdateBar      = RGB(150, 213, 229); // #96D5E5
+static const COLORREF kColorUpdateDotLine  = RGB(66, 68, 74);    // #42444A
+static const COLORREF kColorUpdateDimText  = RGB(120, 122, 129); // #787A81
 
 // DPI corrente della finestra (96 = 100%).
 static UINT g_Dpi = 96;
@@ -108,6 +123,8 @@ HWND g_hWndMain = nullptr;
 HWND g_hBtnBrowse = nullptr;
 HWND g_hBtnCompile = nullptr;
 HWND g_hBtnRun = nullptr;
+HWND g_hBtnUpdate = nullptr;
+HWND g_hBtnUpdateCancel = nullptr;
 
 HFONT g_hFontHeading = nullptr;
 HFONT g_hFontButton = nullptr;
@@ -115,6 +132,13 @@ HFONT g_hFontStatus = nullptr;
 HFONT g_hFontLabel = nullptr;
 HFONT g_hFontFooter = nullptr;
 HFONT g_hFontMono = nullptr;
+HFONT g_hFontDialogTitle = nullptr;
+HFONT g_hFontDialogStrong = nullptr;
+HFONT g_hFontDialogStrong14 = nullptr;
+HFONT g_hFontDialogPercent = nullptr;
+HFONT g_hFontDialogBody = nullptr;
+HFONT g_hFontDialogSubtitle = nullptr;
+HFONT g_hFontUpdate = nullptr;
 HBRUSH g_hBgBrush = nullptr;
 HBRUSH g_hBorderBrush = nullptr;
 HBRUSH g_hAccentBrush = nullptr;
@@ -160,6 +184,22 @@ std::string g_UpdateTag;
 bool g_UpdateAvailable = false;
 bool g_UpdateBusy = false;
 std::atomic_bool g_UpdateCancel{false};
+enum class UpdatePhase { None, Checking, Downloading, Verifying, Installing };
+UpdatePhase g_UpdatePhase = UpdatePhase::None;
+std::wstring g_UpdateVersionLabel;
+unsigned long long g_UpdateTotalBytes = 0;
+std::atomic<unsigned long long> g_UpdateReceivedBytes{0};
+ULONGLONG g_UpdateDownloadStart = 0;
+unsigned long long g_UpdateAssetSize = 0;
+std::string g_UpdateAssetSha256;
+std::wstring g_UpdateInstallerDir;
+
+static bool UpdateOverlayVisible() {
+    return g_UpdatePhase == UpdatePhase::Downloading ||
+           g_UpdatePhase == UpdatePhase::Verifying ||
+           g_UpdatePhase == UpdatePhase::Installing;
+}
+
 std::wstring g_SelectedDolPath;
 std::wstring g_SelectedDiscLabel;
 bool g_AutoSelectedFallback = false;
@@ -176,9 +216,78 @@ static std::wstring AsciiToWide(const std::string& s) {
     return out;
 }
 
+static void RemoveUpdateTempFiles() {
+    if (!g_UpdateInstaller.empty()) {
+        DeleteFileW(g_UpdateInstaller.c_str());
+        g_UpdateInstaller.clear();
+    }
+    if (!g_UpdateInstallerDir.empty()) {
+        RemoveDirectoryW(g_UpdateInstallerDir.c_str());
+        g_UpdateInstallerDir.clear();
+    }
+}
+
+static std::string BytesToLowerHex(const unsigned char* data, size_t size) {
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(size * 2);
+    for (size_t i = 0; i < size; ++i) {
+        out.push_back(kHex[data[i] >> 4]);
+        out.push_back(kHex[data[i] & 0x0F]);
+    }
+    return out;
+}
+
+// SHA-256 del file con Windows CNG (BCrypt); controlla g_UpdateCancel tra i blocchi.
+static bool ComputeFileSha256(const std::wstring& path, std::string& hexOut) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    DWORD hashLength = 0, objectLength = 0, result = 0;
+    if (BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLength),
+                          sizeof(hashLength), &result, 0) < 0 ||
+        hashLength != 32 ||
+        BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectLength),
+                          sizeof(objectLength), &result, 0) < 0 ||
+        objectLength == 0) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        return false;
+    }
+    std::vector<UCHAR> object(objectLength);
+    if (BCryptCreateHash(alg, &hash, object.data(), objectLength, nullptr, 0, 0) >= 0) {
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            std::vector<UCHAR> buffer(64 * 1024);
+            bool eof = false;
+            bool failed = false;
+            while (!g_UpdateCancel.load()) {
+                DWORD got = 0;
+                if (!ReadFile(file, buffer.data(), (DWORD)buffer.size(), &got, nullptr)) { failed = true; break; }
+                if (got == 0) { eof = true; break; }
+                if (BCryptHashData(hash, buffer.data(), got, 0) < 0) { failed = true; break; }
+            }
+            if (eof && !failed && !g_UpdateCancel.load()) {
+                UCHAR digest[32] = {};
+                if (BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0) {
+                    hexOut = BytesToLowerHex(digest, sizeof(digest));
+                    ok = true;
+                }
+            }
+            CloseHandle(file);
+        }
+        BCryptDestroyHash(hash);
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
 static void CheckStudioUpdates(HWND hwnd) {
     g_UpdateAvailable = false;
     g_UpdateTag.clear();
+    g_UpdateAssetSize = 0;
+    g_UpdateAssetSha256.clear();
     g_UpdateResult = L"Impossibile controllare gli aggiornamenti. Verifica la connessione e riprova.";
     HINTERNET session = WinHttpOpen(L"WiiRecomp-Studio",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -204,38 +313,48 @@ static void CheckStudioUpdates(HWND hwnd) {
         do {
             if (!WinHttpReadData(request, buffer, sizeof(buffer), &count)) { ok = false; break; }
             body.append(buffer, count);
-            if (body.size() > 262144) { ok = false; break; }
+            if (body.size() > 524288) { ok = false; break; }
         } while (count);
     }
     if (request) WinHttpCloseHandle(request);
     if (host) WinHttpCloseHandle(host);
     if (session) WinHttpCloseHandle(session);
     if (ok) {
-        const auto key = body.find("\"tag_name\"");
-        const auto colon = key == std::string::npos ? key : body.find(':', key + 10);
-        const auto start = colon == std::string::npos ? colon : body.find('"', colon + 1);
-        const auto end = start == std::string::npos ? start : body.find('"', start + 1);
-        if (end != std::string::npos) {
-            const auto tag = body.substr(start + 1, end - start - 1);
+        const auto release = ParseStudioRelease(body);
+        if (release) {
+            const auto& tag = release->tag;
             const auto latest = ParseStudioVersion(tag);
             const auto current = ParseStudioVersion(kStudioVersion);
             if (latest && current) {
-                g_UpdateAvailable = *latest > *current;
-                if (g_UpdateAvailable) g_UpdateTag = tag;
-                g_UpdateResult = g_UpdateAvailable
-                    ? L"È disponibile WiiRecomp Studio " + AsciiToWide(tag) + L"."
-                    : L"Studio è aggiornato. Versione installata " + AsciiToWide(kStudioVersion) + L".";
+                if (*latest > *current) {
+                    // I metadati devono riferirsi esattamente all'installer Windows, non all'AppImage.
+                    const StudioReleaseAsset* setup = FindStudioReleaseAsset(*release, "WiiRecomp_Studio_Setup.exe");
+                    if (setup && setup->size && *setup->size > 0 &&
+                        *setup->size <= 0xFFFFFFFFull && setup->sha256) {
+                        g_UpdateAvailable = true;
+                        g_UpdateTag = tag;
+                        g_UpdateAssetSize = *setup->size;
+                        g_UpdateAssetSha256 = *setup->sha256;
+                        g_UpdateResult = L"\u00c8 disponibile WiiRecomp Studio " + AsciiToWide(tag) + L".";
+                    } else {
+                        g_UpdateResult = L"Impossibile verificare l'installer dell'aggiornamento. Riprova pi\u00f9 tardi.";
+                    }
+                } else {
+                    g_UpdateResult = L"Studio \u00e8 aggiornato. Versione installata " + AsciiToWide(kStudioVersion) + L".";
+                }
             }
         }
     }
     PostMessageW(hwnd, WM_APP_UPDATE_DONE, 0, 0);
 }
 
-static void DownloadStudioUpdate(HWND hwnd, std::string tag) {
+static void DownloadStudioUpdate(HWND hwnd, std::string tag, unsigned long long assetSize, std::string assetSha256) {
     g_UpdateInstaller.clear();
+    g_UpdateInstallerDir.clear();
     g_UpdateResult = L"Impossibile scaricare l'installer. Verifica la connessione e riprova.";
     const auto assetPath = StudioInstallerPath(tag);
     if (!assetPath) { PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOADED, 0, 0); return; }
+
     HINTERNET session = WinHttpOpen(L"WiiRecomp-Studio", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     HINTERNET host = nullptr, request = nullptr;
@@ -244,86 +363,112 @@ static void DownloadStudioUpdate(HWND hwnd, std::string tag) {
         host = WinHttpConnect(session, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     }
     const std::wstring path = AsciiToWide(*assetPath);
-    if (host) request = WinHttpOpenRequest(host, L"GET", path.c_str(), nullptr,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    DWORD status = 0, size = sizeof(status), expected = 0;
+    if (host) {
+        request = WinHttpOpenRequest(host, L"GET", path.c_str(), nullptr,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (request) {
+            DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+        }
+    }
+    DWORD status = 0, statusSize = sizeof(status);
     bool ok = request && WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
               WinHttpReceiveResponse(request, nullptr) &&
               WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) && status == 200;
-    if (ok) {
-        size = sizeof(expected);
-        WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &expected, &size, WINHTTP_NO_HEADER_INDEX);
-    }
+                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX) &&
+              status == 200;
+
     wchar_t temp[MAX_PATH] = {};
     std::wstring dir, installer;
-    HANDLE file = INVALID_HANDLE_VALUE;
+    int outcome = 0;
     if (ok) {
-        const DWORD length = GetTempPathW(MAX_PATH, temp);
-        if (length && length < MAX_PATH) {
-            dir = std::wstring(temp) + L"WiiRecompUpdate-" + std::to_wstring(GetCurrentProcessId()) +
-                  L"-" + std::to_wstring(GetTickCount64());
-            if (CreateDirectoryW(dir.c_str(), nullptr)) {
-                installer = dir + L"\\WiiRecomp_Studio_Setup.exe";
-                file = CreateFileW(installer.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        // L'header Content-Length deve corrispondere alla dimensione dichiarata dall'API.
+        DWORD contentLength = 0, lengthSize = sizeof(contentLength);
+        const bool hasLength = WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &contentLength, &lengthSize, WINHTTP_NO_HEADER_INDEX) != FALSE;
+        if (!hasLength || contentLength == 0 || (unsigned long long)contentLength != assetSize) {
+            g_UpdateResult = L"Dimensione dell'installer non valida. Il file scaricato \u00e8 stato eliminato.";
+            ok = false;
+        } else {
+            const DWORD length = GetTempPathW(MAX_PATH, temp);
+            if (length && length < MAX_PATH) {
+                dir = std::wstring(temp) + L"WiiRecompUpdate-" + std::to_wstring(GetCurrentProcessId()) +
+                      L"-" + std::to_wstring(GetTickCount64());
+                if (CreateDirectoryW(dir.c_str(), nullptr)) {
+                    installer = dir + L"\\WiiRecomp_Studio_Setup.exe";
+                }
+            }
+            HANDLE file = INVALID_HANDLE_VALUE;
+            if (!installer.empty()) {
+                file = CreateFileW(installer.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            }
+            if (file == INVALID_HANDLE_VALUE) {
+                ok = false;
+            } else {
+                unsigned long long received = 0;
+                int lastPercent = -1;
+                bool readOk = true;
+                bool writeOk = true;
+                bool oversize = false;
+                while (!g_UpdateCancel.load()) {
+                    char buffer[32768];
+                    DWORD count = 0, written = 0;
+                    if (!WinHttpReadData(request, buffer, sizeof(buffer), &count)) { readOk = false; break; }
+                    if (!count) break;
+                    if (received + count > assetSize) { oversize = true; break; }
+                    if (!WriteFile(file, buffer, count, &written, nullptr) || written != count) { writeOk = false; break; }
+                    received += count;
+                    g_UpdateReceivedBytes.store(received);
+                    const int percent = (int)std::min<unsigned long long>(100, received * 100 / assetSize);
+                    if (percent != lastPercent) {
+                        PostMessageW(hwnd, WM_APP_UPDATE_PROGRESS, (WPARAM)percent, 0);
+                        lastPercent = percent;
+                    }
+                }
+                CloseHandle(file);
+                if (!g_UpdateCancel.load()) {
+                    if (oversize) {
+                        g_UpdateResult = L"Dimensione dell'installer non valida. Il file scaricato \u00e8 stato eliminato.";
+                        ok = false;
+                    } else {
+                        ok = readOk && writeOk && received == assetSize;
+                    }
+                } else {
+                    ok = false;
+                }
             }
         }
-        ok = file != INVALID_HANDLE_VALUE;
     }
-    uint64_t received = 0;
-    int lastPercent = -1;
-    while (ok && !g_UpdateCancel.load()) {
-        char buffer[32768];
-        DWORD count = 0, written = 0;
-        if (!WinHttpReadData(request, buffer, sizeof(buffer), &count)) { ok = false; break; }
-        if (!count) break;
-        if (!WriteFile(file, buffer, count, &written, nullptr) || written != count) { ok = false; break; }
-        received += count;
-        if (expected) {
-            const int percent = (int)std::min<uint64_t>(100, received * 100 / expected);
-            if (percent != lastPercent) PostMessageW(hwnd, WM_APP_UPDATE_PROGRESS, percent, 0);
-            lastPercent = percent;
-        }
-    }
-    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     if (request) WinHttpCloseHandle(request);
     if (host) WinHttpCloseHandle(host);
     if (session) WinHttpCloseHandle(session);
-    ok = ok && !g_UpdateCancel.load() && received > 0 && (!expected || received == expected);
-    if (ok) g_UpdateInstaller = installer;
-    else {
+
+    if (g_UpdateCancel.load()) {
+        outcome = 1;
+    } else if (ok) {
+        PostMessageW(hwnd, WM_APP_UPDATE_PROGRESS, 100, 0);
+        PostMessageW(hwnd, WM_APP_UPDATE_VERIFYING, 0, 0);
+        std::string actual;
+        const bool hashOk = ComputeFileSha256(installer, actual);
+        if (g_UpdateCancel.load()) {
+            outcome = 1;
+        } else if (!hashOk) {
+            g_UpdateResult = L"Impossibile verificare l'integrit\u00e0 dell'installer. Il file scaricato \u00e8 stato eliminato.";
+        } else if (actual != assetSha256) {
+            g_UpdateResult = L"Verifica di integrit\u00e0 dell'installer non riuscita. Il file scaricato \u00e8 stato eliminato.";
+        } else {
+            g_UpdateInstaller = installer;
+            g_UpdateInstallerDir = dir;
+            outcome = 2;
+        }
+    }
+    if (outcome != 2) {
         if (!installer.empty()) DeleteFileW(installer.c_str());
         if (!dir.empty()) RemoveDirectoryW(dir.c_str());
     }
-    PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOADED, ok ? 1 : 0, 0);
-}
-
-static int ChooseStudioUpdate(HWND hwnd) {
-    const TASKDIALOG_BUTTON buttons[] = {
-        {201, L"Aggiorna ora"},
-        {202, L"Apri pagina della release"}
-    };
-    TASKDIALOGCONFIG dialog = {};
-    dialog.cbSize = sizeof(dialog);
-    dialog.hwndParent = hwnd;
-    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-    dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-    dialog.pszWindowTitle = L"Aggiornamenti Studio";
-    dialog.pszMainInstruction = g_UpdateResult.c_str();
-    dialog.pszContent = L"Puoi installare l'aggiornamento ora oppure consultare la release su GitHub.";
-    dialog.cButtons = ARRAYSIZE(buttons);
-    dialog.pButtons = buttons;
-    dialog.nDefaultButton = 201;
-    int choice = IDCANCEL;
-    if (FAILED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr))) {
-        const int answer = MessageBoxW(hwnd,
-            (g_UpdateResult + L"\nSì per aggiornare, No per aprire la pagina della release.").c_str(),
-            L"Aggiornamenti Studio", MB_YESNOCANCEL | MB_ICONINFORMATION);
-        choice = answer == IDYES ? 201 : answer == IDNO ? 202 : IDCANCEL;
-    }
-    return choice;
+    PostMessageW(hwnd, WM_APP_UPDATE_DOWNLOADED, (WPARAM)outcome, 0);
 }
 
 void AppendConsoleLog(const std::wstring& line) {
@@ -594,6 +739,15 @@ static void CreateUiResources() {
     g_hFontLabel   = MakeUiFont(Dp(13), 600, L"Segoe UI");
     g_hFontFooter  = MakeUiFont(Dp(12), FW_NORMAL, L"Segoe UI");
     g_hFontMono    = MakeUiFont(Dp(13), FW_NORMAL, L"Consolas");
+    // "Segoe UI Semibold" e' una famiglia GDI distinta: il peso 600 non e' mappato
+    // dal mapper di GDI (lo arrotonda a bold), quindi va richiesta per nome.
+    g_hFontDialogTitle    = MakeUiFont(Dp(20), FW_NORMAL, L"Segoe UI Semibold");
+    g_hFontDialogStrong   = MakeUiFont(Dp(13), FW_NORMAL, L"Segoe UI Semibold");
+    g_hFontDialogStrong14 = MakeUiFont(Dp(14), FW_NORMAL, L"Segoe UI Semibold");
+    g_hFontDialogPercent  = MakeUiFont(Dp(17), FW_NORMAL, L"Segoe UI Semibold");
+    g_hFontDialogBody     = MakeUiFont(Dp(13), FW_NORMAL, L"Segoe UI");
+    g_hFontDialogSubtitle = MakeUiFont(Dp(14), FW_NORMAL, L"Segoe UI");
+    g_hFontUpdate         = MakeUiFont(Dp(13), FW_NORMAL, L"Segoe UI");
     g_hBgBrush = CreateSolidBrush(kColorBg);
     g_hBorderBrush = CreateSolidBrush(kColorCardLine);
     g_hAccentBrush = CreateSolidBrush(kColorAccent);
@@ -606,6 +760,8 @@ static void ApplyUiFonts() {
     if (g_hBtnBrowse) SendMessageW(g_hBtnBrowse, WM_SETFONT, (WPARAM)g_hFontButton, TRUE);
     if (g_hBtnCompile) SendMessageW(g_hBtnCompile, WM_SETFONT, (WPARAM)g_hFontButton, TRUE);
     if (g_hBtnRun) SendMessageW(g_hBtnRun, WM_SETFONT, (WPARAM)g_hFontButton, TRUE);
+    if (g_hBtnUpdate) SendMessageW(g_hBtnUpdate, WM_SETFONT, (WPARAM)g_hFontUpdate, TRUE);
+    if (g_hBtnUpdateCancel) SendMessageW(g_hBtnUpdateCancel, WM_SETFONT, (WPARAM)g_hFontDialogStrong14, TRUE);
 }
 
 static void DestroyUiResources() {
@@ -615,6 +771,13 @@ static void DestroyUiResources() {
     if (g_hFontLabel) { DeleteObject(g_hFontLabel); g_hFontLabel = nullptr; }
     if (g_hFontFooter) { DeleteObject(g_hFontFooter); g_hFontFooter = nullptr; }
     if (g_hFontMono) { DeleteObject(g_hFontMono); g_hFontMono = nullptr; }
+    if (g_hFontDialogTitle) { DeleteObject(g_hFontDialogTitle); g_hFontDialogTitle = nullptr; }
+    if (g_hFontDialogStrong) { DeleteObject(g_hFontDialogStrong); g_hFontDialogStrong = nullptr; }
+    if (g_hFontDialogStrong14) { DeleteObject(g_hFontDialogStrong14); g_hFontDialogStrong14 = nullptr; }
+    if (g_hFontDialogPercent) { DeleteObject(g_hFontDialogPercent); g_hFontDialogPercent = nullptr; }
+    if (g_hFontDialogBody) { DeleteObject(g_hFontDialogBody); g_hFontDialogBody = nullptr; }
+    if (g_hFontDialogSubtitle) { DeleteObject(g_hFontDialogSubtitle); g_hFontDialogSubtitle = nullptr; }
+    if (g_hFontUpdate) { DeleteObject(g_hFontUpdate); g_hFontUpdate = nullptr; }
     if (g_hBgBrush) { DeleteObject(g_hBgBrush); g_hBgBrush = nullptr; }
     if (g_hBorderBrush) { DeleteObject(g_hBorderBrush); g_hBorderBrush = nullptr; }
     if (g_hAccentBrush) { DeleteObject(g_hAccentBrush); g_hAccentBrush = nullptr; }
@@ -847,6 +1010,86 @@ static void DrawCardIcon(HDC dc, int cx, int cy) {
     DeleteDC(mem);
 }
 
+// Icona "rotate-cw" per il tasto Controlla aggiornamenti, calibrata sul mockup:
+// arco quasi completo (da 39,5 a 329,9 gradi, coordinate schermo con y verso il
+// basso) con punta a angolo in alto a destra, disegnata con supersampling 4x4
+// e fusa sul colore del tasto.
+static void DrawRefreshIcon(HDC dc, int cx, int cy, int size, COLORREF color, COLORREF backdrop) {
+    if (size <= 0) return;
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    const float half = (float)size * 0.5f;
+    const float r = (float)size * 0.2994f;
+    const float stroke = std::max(1.25f, (float)size * 0.088f);
+    const float halfStroke = stroke * 0.5f;
+    const float cornerX = r * 0.9802f, cornerY = -r * 0.5690f;
+    const float topY = -r * 1.3364f, leftX = r * 0.2176f;
+    const float pi = 3.14159265f;
+    const float arcStart = 39.55f * pi / 180.0f;
+    const float arcEnd = 329.87f * pi / 180.0f;
+    const float backB = (float)GetBValue(backdrop), backG = (float)GetGValue(backdrop), backR = (float)GetRValue(backdrop);
+    const float colB = (float)GetBValue(color), colG = (float)GetGValue(color), colR = (float)GetRValue(color);
+    auto distanceToSegment = [](float px, float py, float ax, float ay, float bx, float by) {
+        const float vx = bx - ax, vy = by - ay;
+        const float len2 = vx * vx + vy * vy;
+        float t = len2 > 0.0f ? ((px - ax) * vx + (py - ay) * vy) / len2 : 0.0f;
+        t = std::clamp(t, 0.0f, 1.0f);
+        const float dx = px - (ax + vx * t), dy = py - (ay + vy * t);
+        return std::sqrt(dx * dx + dy * dy);
+    };
+    auto covered = [&](float px, float py) {
+        bool hit = false;
+        const float rho = std::sqrt(px * px + py * py);
+        if (std::fabs(rho - r) <= halfStroke) {
+            float angle = std::atan2(py, px);
+            if (angle < 0.0f) angle += 2.0f * pi;
+            if (angle >= arcStart && angle <= arcEnd) hit = true;
+        }
+        if (!hit && distanceToSegment(px, py, cornerX, cornerY, cornerX, topY) <= halfStroke) hit = true;
+        if (!hit && distanceToSegment(px, py, cornerX, cornerY, leftX, cornerY) <= halfStroke) hit = true;
+        return hit;
+    };
+    unsigned char* dst = static_cast<unsigned char*>(bits);
+    const int ss = 4;
+    for (int y = 0; y < size; ++y) {
+        unsigned char* row = dst + (size_t)y * (size_t)size * 4;
+        for (int x = 0; x < size; ++x) {
+            int hits = 0;
+            for (int sy = 0; sy < ss; ++sy) {
+                const float py = (float)y + ((float)sy + 0.5f) / (float)ss - half;
+                for (int sx = 0; sx < ss; ++sx) {
+                    const float px = (float)x + ((float)sx + 0.5f) / (float)ss - half;
+                    if (covered(px, py)) ++hits;
+                }
+            }
+            const float a = (float)hits / (float)(ss * ss);
+            unsigned char* p = row + x * 4;
+            p[0] = (unsigned char)std::clamp((int)(backB + (colB - backB) * a + 0.5f), 0, 255);
+            p[1] = (unsigned char)std::clamp((int)(backG + (colG - backG) * a + 0.5f), 0, 255);
+            p[2] = (unsigned char)std::clamp((int)(backR + (colR - backR) * a + 0.5f), 0, 255);
+            p[3] = 255;
+        }
+    }
+    BitBlt(dc, cx - size / 2, cy - size / 2, size, size, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
 struct UiLayout {
     RECT card;
     int iconCx;
@@ -867,6 +1110,9 @@ struct UiLayout {
     int msgX;
     RECT footerLeft;
     RECT footerRight;
+    RECT update;
+    RECT updateCard;
+    RECT updateCancel;
 };
 
 static UiLayout ComputeLayout(HWND hwnd) {
@@ -903,6 +1149,16 @@ static UiLayout ComputeLayout(HWND hwnd) {
     L.footerRight = {cx0, footerTop, std::max(cx0 + 1, w - Dp(25)), footerTop + Dp(24)};
     const int logBottom = std::max(L.logTop, footerTop - Dp(10));
     L.logView = {cx0, L.logTop, std::max(cx0, cx1 - Dp(12)), logBottom};
+
+    // Tasto aggiornamenti in alto a destra nell'area client, sopra la scheda di trascinamento.
+    L.update = {w - Dp(24) - Dp(188), Dp(10), w - Dp(24), Dp(10) + Dp(28)};
+    // Scheda modale di aggiornamento: 480x329 DIP centrata, con margine minimo in alto.
+    const int cardW = Dp(480), cardH = Dp(329);
+    const int cardX = (w - cardW) / 2;
+    const int cardY = std::max(Dp(16), (h - cardH) / 2);
+    L.updateCard = {cardX, cardY, cardX + cardW, cardY + cardH};
+    L.updateCancel = {cardX + cardW - Dp(32) - Dp(88), cardY + cardH - Dp(21) - Dp(36),
+                      cardX + cardW - Dp(32), cardY + cardH - Dp(21)};
     return L;
 }
 
@@ -917,6 +1173,8 @@ static void LayoutUi(HWND hwnd) {
     place(g_hBtnBrowse, L.browse);
     place(g_hBtnCompile, L.compile);
     place(g_hBtnRun, L.run);
+    place(g_hBtnUpdate, L.update);
+    place(g_hBtnUpdateCancel, L.updateCancel);
 }
 
 static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -949,6 +1207,9 @@ static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     const bool focused = (dis->itemState & ODS_FOCUS) != 0 && !disabled;
     const bool hot = g_HoverButton == id && !disabled;
     const bool primary = id == IDC_BTN_BROWSE;
+    const bool updateBtn = id == IDC_CHECK_UPDATES;
+    const bool cancelBtn = id == IDC_UPDATE_CANCEL;
+    const bool special = updateBtn || cancelBtn;
 
     COLORREF fill, border, text, backdrop;
     int borderW = std::max(1, Dp(1));
@@ -958,6 +1219,17 @@ static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
         border = fill;
         borderW = 0;
         text = kColorBg;
+    } else if (special) {
+        backdrop = kColorBg;
+        if (disabled) {
+            fill = kColorUpdateCard;
+            border = kColorUpdateCardLine;
+            text = kColorUpdateDimText;
+        } else {
+            fill = pressed ? RGB(17, 18, 21) : hot ? RGB(31, 33, 37) : kColorUpdateBtn;
+            border = pressed ? RGB(56, 59, 66) : hot ? RGB(62, 65, 72) : kColorUpdateBorder;
+            text = updateBtn ? kColorUpdateText : kColorText;
+        }
     } else {
         backdrop = primary ? kColorCard : kColorBg;
         fill = pressed ? RGB(16, 17, 20) : hot ? RGB(31, 33, 37) : kColorBtnDark;
@@ -970,11 +1242,36 @@ static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     GetWindowTextW(dis->hwndItem, label, 128);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, text);
-    HGDIOBJ oldFont = SelectObject(dc, g_hFontButton);
     RECT tr = rc;
     if (pressed) OffsetRect(&tr, 0, Dp(1));
-    DrawTextW(dc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, oldFont);
+
+    if (updateBtn) {
+        HGDIOBJ oldFont = SelectObject(dc, g_hFontUpdate);
+        // Durante il download la label diventa "Aggiornamento in corso": solo testo centrato.
+        if (wcscmp(label, L"Aggiornamento in corso") != 0) {
+            SIZE ts = {};
+            GetTextExtentPoint32W(dc, label, (int)wcslen(label), &ts);
+            const int iconBox = Dp(15);
+            const int gap = Dp(5);
+            const int groupW = iconBox + gap + (int)ts.cx;
+            const int left = tr.left + ((int)(tr.right - tr.left) - groupW) / 2;
+            const int cy = (tr.top + tr.bottom) / 2;
+            DrawRefreshIcon(dc, left + iconBox / 2, cy, iconBox, text, fill);
+            RECT textRc = { left + iconBox + gap, tr.top, tr.right, tr.bottom };
+            DrawTextW(dc, label, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        } else {
+            DrawTextW(dc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(dc, oldFont);
+    } else if (cancelBtn) {
+        HGDIOBJ oldFont = SelectObject(dc, g_hFontDialogStrong14);
+        DrawTextW(dc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+    } else {
+        HGDIOBJ oldFont = SelectObject(dc, g_hFontButton);
+        DrawTextW(dc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+    }
 
     if (focused) {
         RECT fr = rc;
@@ -1179,21 +1476,166 @@ static void ScrollLog(HWND hwnd, int deltaRows) {
 
 static void UpdateUiState() {
     const bool fileOk = HasSelectedFile();
-    if (g_Compiling || g_UpdateBusy) g_HoverButton = 0;
+    const bool overlay = UpdateOverlayVisible();
+    const bool canCancel = overlay && g_UpdatePhase != UpdatePhase::Installing && !g_UpdateCancel.load();
+    const bool keepCancelHover = g_HoverButton == IDC_UPDATE_CANCEL && canCancel;
+    if ((g_Compiling || g_UpdateBusy) && !keepCancelHover) g_HoverButton = 0;
+
+    // Durante l'aggiornamento i tre tasti principali spariscono: al loro posto
+    // il velo disegna i ghost disabilitati e la scheda modale.
     if (g_hBtnBrowse) {
+        ShowWindow(g_hBtnBrowse, overlay ? SW_HIDE : SW_SHOW);
         EnableWindow(g_hBtnBrowse, (!g_Compiling && !g_UpdateBusy) ? TRUE : FALSE);
         InvalidateRect(g_hBtnBrowse, nullptr, FALSE);
     }
     if (g_hBtnCompile) {
+        ShowWindow(g_hBtnCompile, overlay ? SW_HIDE : SW_SHOW);
         EnableWindow(g_hBtnCompile, (!g_Compiling && !g_UpdateBusy && g_HasRepoSources && fileOk) ? TRUE : FALSE);
         InvalidateRect(g_hBtnCompile, nullptr, FALSE);
     }
     if (g_hBtnRun) {
+        ShowWindow(g_hBtnRun, overlay ? SW_HIDE : SW_SHOW);
         EnableWindow(g_hBtnRun, (!g_UpdateBusy && RunButtonAvailable()) ? TRUE : FALSE);
         InvalidateRect(g_hBtnRun, nullptr, FALSE);
     }
+    if (g_hBtnUpdate) {
+        EnableWindow(g_hBtnUpdate, (!g_Compiling && !g_UpdateBusy) ? TRUE : FALSE);
+        InvalidateRect(g_hBtnUpdate, nullptr, FALSE);
+    }
+    if (g_hBtnUpdateCancel) {
+        ShowWindow(g_hBtnUpdateCancel, canCancel ? SW_SHOW : SW_HIDE);
+        EnableWindow(g_hBtnUpdateCancel, canCancel ? TRUE : FALSE);
+        InvalidateRect(g_hBtnUpdateCancel, nullptr, FALSE);
+    }
+    if (g_hWndMain) DragAcceptFiles(g_hWndMain, overlay ? FALSE : TRUE);
     LayoutUi(g_hWndMain);
     if (g_hWndMain) InvalidateRect(g_hWndMain, nullptr, FALSE);
+}
+
+// Ripristina lo stato UI dopo annullamento o errore, senza toccare g_UpdateResult
+// (che il chiamante mostra/usa subito dopo).
+static void ResetUpdateUi() {
+    g_UpdateBusy = false;
+    g_UpdatePhase = UpdatePhase::None;
+    g_UpdateCancel.store(false);
+    g_UpdateVersionLabel.clear();
+    g_UpdateTotalBytes = 0;
+    g_UpdateReceivedBytes.store(0);
+    g_UpdateDownloadStart = 0;
+    g_UpdateAssetSize = 0;
+    g_UpdateAssetSha256.clear();
+    g_UpdateAvailable = false;
+    g_UpdateTag.clear();
+    if (g_hBtnUpdate) SetWindowTextW(g_hBtnUpdate, L"Controlla aggiornamenti");
+    g_StatusText = DefaultStatusText();
+    g_StatusKind = StatusKind::Info;
+    UpdateUiState();
+}
+
+// Scheda modale dell'aggiornamento, disegnata sopra il velo scuro nel DIB del parent.
+// Il tasto Annulla e' un child owner-draw reale, posizionato da LayoutUi.
+static void DrawUpdateOverlayCard(HWND hwnd, HDC dc) {
+    const UiLayout L = ComputeLayout(hwnd);
+    const RECT card = L.updateCard;
+    const int top = (int)card.top;
+    const int left = (int)card.left + Dp(32);
+    const int right = (int)card.right - Dp(32);
+
+    FillRoundedAA(dc, card, Dp(12), kColorUpdateCard, kColorUpdateCardLine, std::max(1, Dp(1)), RGB(7, 8, 10));
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g_hFontDialogTitle);
+
+    // Titolo e sottotitolo.
+    SetTextColor(dc, kColorText);
+    RECT tr = { left, top + Dp(27), right, top + Dp(57) };
+    const std::wstring title = L"Aggiornamento alla versione " + g_UpdateVersionLabel;
+    DrawTextW(dc, title.c_str(), -1, &tr, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    SelectObject(dc, g_hFontDialogSubtitle);
+    SetTextColor(dc, kColorSecondary);
+    RECT sr = { left, top + Dp(64), right, top + Dp(86) };
+    DrawTextW(dc, L"L'app si riavvier\u00e0 al termine dell'installazione.", -1, &sr,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Fase, percentuale e barra di avanzamento.
+    unsigned long long received = g_UpdateReceivedBytes.load();
+    const unsigned long long total = g_UpdateTotalBytes;
+    if (total > 0 && received > total) received = total;
+    const wchar_t* phaseText = L"Download in corso";
+    int activeStep = 0;
+    if (g_UpdatePhase == UpdatePhase::Verifying) {
+        phaseText = L"Verifica del file";
+        activeStep = 1;
+    } else if (g_UpdatePhase == UpdatePhase::Installing) {
+        phaseText = L"Installazione e riavvio";
+        activeStep = 2;
+    }
+    const int percent = activeStep == 0
+        ? (total > 0 ? (int)std::min<unsigned long long>(100, received * 100 / total) : 0)
+        : 100;
+
+    SelectObject(dc, g_hFontDialogStrong14);
+    SetTextColor(dc, kColorText);
+    RECT row = { left, top + Dp(112), right, top + Dp(138) };
+    DrawTextW(dc, phaseText, -1, &row, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, g_hFontDialogPercent);
+    const std::wstring pct = std::to_wstring(percent) + L"%";
+    RECT pctRow = row;
+    pctRow.top += Dp(1);
+    pctRow.bottom += Dp(1);
+    DrawTextW(dc, pct.c_str(), -1, &pctRow, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    const RECT bar = { left, top + Dp(144), right, top + Dp(150) };
+    const int barRadius = Dp(3);
+    FillRoundedAA(dc, bar, barRadius, kColorUpdateTrack, kColorUpdateTrack, 0, kColorUpdateCard);
+    const int barW = (int)(bar.right - bar.left);
+    const int fillW = std::min(barW, (int)((long long)barW * percent / 100));
+    if (fillW > 0) {
+        RECT fillRc = { bar.left, bar.top, bar.left + fillW, bar.bottom };
+        FillRoundedAA(dc, fillRc, barRadius, kColorUpdateBar, kColorUpdateBar, 0,
+                      fillW >= barW ? kColorUpdateCard : kColorUpdateTrack);
+    }
+
+    // Dimensione scaricata e tempo stimato (o stato di verifica/avvio).
+    SelectObject(dc, g_hFontDialogBody);
+    SetTextColor(dc, kColorSecondary);
+    RECT info = { left, top + Dp(158), right, top + Dp(184) };
+    const std::wstring sizeText = AsciiToWide(FormatStudioMegabytes(received)) + L" di " +
+                                  AsciiToWide(FormatStudioMegabytes(total));
+    DrawTextW(dc, sizeText.c_str(), -1, &info, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    std::wstring rightText;
+    if (g_UpdatePhase == UpdatePhase::Downloading) {
+        const unsigned long long remaining = total > received ? total - received : 0;
+        const ULONGLONG elapsed = g_UpdateDownloadStart ? (GetTickCount64() - g_UpdateDownloadStart) : 0;
+        rightText = AsciiToWide(FormatStudioEta(remaining, received, elapsed));
+    } else if (g_UpdatePhase == UpdatePhase::Verifying) {
+        rightText = L"Verifica SHA-256 in corso";
+    } else {
+        rightText = L"Avvio dell'installer";
+    }
+    DrawTextW(dc, rightText.c_str(), -1, &info, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Passaggi: pallino (pieno fino al passo corrente, cavo per i successivi) + etichetta.
+    static const wchar_t* kSteps[] = { L"Download", L"Verifica del file", L"Installazione e riavvio" };
+    static const int kStepOffsets[] = { 210, 236, 262 };
+    const int dotR = Dp(4);
+    const int dotCx = left + Dp(5);
+    for (int i = 0; i < 3; ++i) {
+        const int cy = top + Dp(kStepOffsets[i]);
+        const RECT dot = { dotCx - dotR, cy - dotR, dotCx + dotR, cy + dotR };
+        if (i <= activeStep) {
+            FillRoundedAA(dc, dot, dotR, kColorUpdateBar, kColorUpdateBar, 0, kColorUpdateCard);
+        } else {
+            FillRoundedAA(dc, dot, dotR, kColorUpdateCard, kColorUpdateDotLine,
+                          std::max(1, Dp(1)), kColorUpdateCard);
+        }
+        const bool current = i == activeStep;
+        SelectObject(dc, current ? g_hFontDialogStrong : g_hFontDialogBody);
+        SetTextColor(dc, current ? kColorText : (i < activeStep ? kColorText : kColorSecondary));
+        RECT label = { left + Dp(21), cy - Dp(10), right, cy + Dp(10) };
+        DrawTextW(dc, kSteps[i], -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    SelectObject(dc, oldFont);
 }
 
 static void SetSelectedFile(const std::wstring& path) {
@@ -1596,9 +2038,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hBtnRun = CreateWindowW(L"BUTTON", L"Avvia gioco",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
                 hwnd, (HMENU)IDC_BTN_RUN, g_hInstance, nullptr);
+            g_hBtnUpdate = CreateWindowW(L"BUTTON", L"Controlla aggiornamenti",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
+                hwnd, (HMENU)IDC_CHECK_UPDATES, g_hInstance, nullptr);
+            // Tasto Annulla della scheda di aggiornamento: creato nascosto, mostrato da UpdateUiState.
+            g_hBtnUpdateCancel = CreateWindowW(L"BUTTON", L"Annulla",
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
+                hwnd, (HMENU)IDC_UPDATE_CANCEL, g_hInstance, nullptr);
             SetWindowSubclass(g_hBtnBrowse, ButtonSubclassProc, IDC_BTN_BROWSE, 0);
             SetWindowSubclass(g_hBtnCompile, ButtonSubclassProc, IDC_BTN_COMPILE, 0);
             SetWindowSubclass(g_hBtnRun, ButtonSubclassProc, IDC_BTN_RUN, 0);
+            SetWindowSubclass(g_hBtnUpdate, ButtonSubclassProc, IDC_CHECK_UPDATES, 0);
+            SetWindowSubclass(g_hBtnUpdateCancel, ButtonSubclassProc, IDC_UPDATE_CANCEL, 0);
             ApplyUiFonts();
 
             // Abilita Drag and Drop
@@ -1716,21 +2167,72 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             GetClientRect(hwnd, &rc);
             const int cw = std::max(1, (int)(rc.right - rc.left));
             const int ch = std::max(1, (int)(rc.bottom - rc.top));
+            BITMAPINFO bmi = {};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = cw;
+            bmi.bmiHeader.biHeight = -ch;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
             HDC mem = CreateCompatibleDC(dc);
-            HBITMAP bmp = CreateCompatibleBitmap(dc, cw, ch);
-            HGDIOBJ oldBmp = SelectObject(mem, bmp);
-            PaintUi(hwnd, mem);
-            BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, oldBmp);
-            DeleteObject(bmp);
-            DeleteDC(mem);
+            HBITMAP bmp = mem ? CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+            const bool overlay = UpdateOverlayVisible();
+            if (mem && bmp && bits) {
+                HGDIOBJ oldBmp = SelectObject(mem, bmp);
+                PaintUi(hwnd, mem);
+                if (overlay) {
+                    // I tre tasti principali sono nascosti durante l'aggiornamento: qui
+                    // vengono ridisegnati disabilitati nel buffer, poi coperti dal velo.
+                    auto drawGhost = [&](HWND child, UINT id) {
+                        if (!child) return;
+                        RECT wr = {};
+                        if (!GetWindowRect(child, &wr)) return;
+                        MapWindowPoints(nullptr, hwnd, reinterpret_cast<LPPOINT>(&wr), 2);
+                        DRAWITEMSTRUCT dis = {};
+                        dis.CtlType = ODT_BUTTON;
+                        dis.CtlID = id;
+                        dis.itemID = (UINT)-1;
+                        dis.itemAction = ODA_DRAWENTIRE;
+                        dis.itemState = ODS_DISABLED;
+                        dis.hwndItem = child;
+                        dis.hDC = mem;
+                        dis.rcItem = wr;
+                        DrawOwnerButton(&dis);
+                    };
+                    drawGhost(g_hBtnBrowse, IDC_BTN_BROWSE);
+                    drawGhost(g_hBtnCompile, IDC_BTN_COMPILE);
+                    drawGhost(g_hBtnRun, IDC_BTN_RUN);
+                    GdiFlush();
+                    // Velo scuro: 70% del colore (5,6,8) + 30% del contenuto sottostante.
+                    unsigned char* px = static_cast<unsigned char*>(bits);
+                    const size_t count = (size_t)cw * (size_t)ch;
+                    for (size_t i = 0; i < count; ++i) {
+                        unsigned char* p = px + i * 4;
+                        p[0] = (unsigned char)((p[0] * 30 + 70 * 8 + 50) / 100);
+                        p[1] = (unsigned char)((p[1] * 30 + 70 * 6 + 50) / 100);
+                        p[2] = (unsigned char)((p[2] * 30 + 70 * 5 + 50) / 100);
+                    }
+                    DrawUpdateOverlayCard(hwnd, mem);
+                }
+                BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, oldBmp);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+            } else {
+                if (bmp) DeleteObject(bmp);
+                if (mem) DeleteDC(mem);
+                PaintUi(hwnd, dc);
+                if (overlay) DrawUpdateOverlayCard(hwnd, dc);
+            }
             EndPaint(hwnd, &ps);
             return 0;
         }
 
         case WM_DRAWITEM: {
             const int id = (int)wParam;
-            if (id == IDC_BTN_BROWSE || id == IDC_BTN_COMPILE || id == IDC_BTN_RUN) {
+            if (id == IDC_BTN_BROWSE || id == IDC_BTN_COMPILE || id == IDC_BTN_RUN ||
+                id == IDC_CHECK_UPDATES || id == IDC_UPDATE_CANCEL) {
                 DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
                 return TRUE;
             }
@@ -1758,16 +2260,36 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
+            if (UpdateOverlayVisible()) {
+                // Durante download/verifica/installazione i comandi su output e aggiornamenti sono bloccati.
+                if (id == IDC_LOG_COPY || id == IDC_LOG_CLEAR || id == IDC_CHECK_UPDATES) return 0;
+            }
             if (id == IDC_LOG_COPY) { CopyConsole(); return 0; }
             if (id == IDC_LOG_CLEAR) {
                 ClearConsoleNow();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (id == IDC_UPDATE_CANCEL) {
+                if (g_UpdateBusy && UpdateOverlayVisible() && g_UpdatePhase != UpdatePhase::Installing &&
+                    !g_UpdateCancel.load()) {
+                    g_UpdateCancel.store(true);
+                    if (g_hBtnUpdateCancel) {
+                        EnableWindow(g_hBtnUpdateCancel, FALSE);
+                        InvalidateRect(g_hBtnUpdateCancel, nullptr, FALSE);
+                    }
+                }
+                return 0;
+            }
             if (id == IDC_CHECK_UPDATES) {
                 if (!g_Compiling && !g_UpdateBusy && !g_UpdateThread.joinable()) {
                     g_UpdateBusy = true;
+                    g_UpdatePhase = UpdatePhase::Checking;
                     g_UpdateCancel.store(false);
+                    g_UpdateAvailable = false;
+                    g_UpdateTag.clear();
+                    g_UpdateAssetSize = 0;
+                    g_UpdateAssetSha256.clear();
                     g_StatusText = L"Controllo aggiornamenti...";
                     g_StatusKind = StatusKind::Info;
                     UpdateUiState();
@@ -1871,12 +2393,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEWHEEL: {
+            if (UpdateOverlayVisible()) return 0;
             const int delta = (short)HIWORD(wParam);
             ScrollLog(hwnd, -delta * 3 / WHEEL_DELTA);
             return 0;
         }
 
         case WM_CONTEXTMENU: {
+            if (UpdateOverlayVisible()) return 0;
             if ((HWND)wParam != hwnd) return DefWindowProcW(hwnd, msg, wParam, lParam);
             FlushConsoleQueueNow();
             POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
@@ -1911,47 +2435,77 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_APP_UPDATE_DONE: {
             if (g_UpdateThread.joinable()) g_UpdateThread.join();
-            int choice = IDCANCEL;
-            if (g_UpdateAvailable) choice = ChooseStudioUpdate(hwnd);
-            else MessageBoxW(hwnd, g_UpdateResult.c_str(), L"Aggiornamenti Studio", MB_ICONINFORMATION | MB_OK);
-            if (choice == 201) {
-                g_StatusText = L"Download...";
+            // Versione nuova con metadati validi: il download parte subito, senza conferme.
+            if (g_UpdateAvailable && !g_UpdateAssetSha256.empty() && g_UpdateAssetSize > 0) {
+                g_UpdatePhase = UpdatePhase::Downloading;
+                g_UpdateVersionLabel = AsciiToWide(StudioDisplayVersion(g_UpdateTag));
+                g_UpdateTotalBytes = g_UpdateAssetSize;
+                g_UpdateReceivedBytes.store(0);
+                g_UpdateDownloadStart = GetTickCount64();
+                SetWindowTextW(g_hBtnUpdate, L"Aggiornamento in corso");
+                g_StatusText = DefaultStatusText();
                 g_StatusKind = StatusKind::Info;
-                InvalidateRect(hwnd, nullptr, FALSE);
-                g_UpdateThread = std::thread(DownloadStudioUpdate, hwnd, g_UpdateTag);
+                UpdateUiState();
+                g_UpdateThread = std::thread(DownloadStudioUpdate, hwnd, g_UpdateTag, g_UpdateAssetSize, g_UpdateAssetSha256);
                 return 0;
             }
-            if (choice == 202 && (INT_PTR)ShellExecuteW(hwnd, L"open",
-                L"https://github.com/ValerioMassimoDeCecco/wiirecomp/releases/latest",
-                nullptr, nullptr, SW_SHOWNORMAL) <= 32)
-                MessageBoxW(hwnd, L"Impossibile aprire la pagina della release.", L"Aggiornamenti Studio", MB_ICONERROR | MB_OK);
-            g_UpdateBusy = false;
-            g_StatusText = DefaultStatusText();
-            g_StatusKind = StatusKind::Info;
-            UpdateUiState();
+            // Già aggiornato, controllo fallito o metadati installer incompleti: messaggio informativo.
+            MessageBoxW(hwnd, g_UpdateResult.c_str(), L"Aggiornamenti Studio", MB_ICONINFORMATION | MB_OK);
+            ResetUpdateUi();
             return 0;
         }
 
         case WM_APP_UPDATE_PROGRESS: {
-            g_StatusText = L"Download " + std::to_wstring((unsigned)wParam) + L"%";
-            g_StatusKind = StatusKind::Info;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (UpdateOverlayVisible()) InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_APP_UPDATE_VERIFYING: {
+            if (g_UpdatePhase == UpdatePhase::Downloading) {
+                g_UpdatePhase = UpdatePhase::Verifying;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         }
 
         case WM_APP_UPDATE_DOWNLOADED: {
             if (g_UpdateThread.joinable()) g_UpdateThread.join();
-            if (wParam && (INT_PTR)ShellExecuteW(hwnd, L"open", g_UpdateInstaller.c_str(),
-                L"/SILENT /NORESTART /RESTARTSTUDIO=1", nullptr, SW_SHOWNORMAL) > 32) {
-                DestroyWindow(hwnd);
+            const int outcome = (int)wParam;
+            if (outcome == 2 && !g_UpdateCancel.load()) {
+                g_UpdatePhase = UpdatePhase::Installing;
+                UpdateUiState();
+                // ShellExecuteEx (non ShellExecute): distingue davvero l'avvio riuscito da
+                // un errore (es. exe non valido), cosi' Studio resta aperto e si puo' riprovare.
+                SHELLEXECUTEINFOW sei = {};
+                sei.cbSize = sizeof(sei);
+                sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+                sei.hwnd = hwnd;
+                sei.lpVerb = L"open";
+                sei.lpFile = g_UpdateInstaller.c_str();
+                sei.lpParameters = L"/SILENT /NORESTART /RESTARTSTUDIO=1 /LOG";
+                sei.nShow = SW_SHOWNORMAL;
+                const bool started = ShellExecuteExW(&sei) != FALSE;
+                if (sei.hProcess) CloseHandle(sei.hProcess);
+                if (started) {
+                    // L'installer e' partito: il file temporaneo non va toccato (lo rimuove Inno).
+                    g_UpdateInstaller.clear();
+                    g_UpdateInstallerDir.clear();
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                RemoveUpdateTempFiles();
+                ResetUpdateUi();
+                MessageBoxW(hwnd, L"Impossibile avviare l'installer scaricato.", L"Aggiornamenti Studio",
+                            MB_ICONERROR | MB_OK);
                 return 0;
             }
-            MessageBoxW(hwnd, wParam ? L"Impossibile avviare l'installer scaricato." : g_UpdateResult.c_str(),
-                L"Aggiornamenti Studio", MB_ICONERROR | MB_OK);
-            g_UpdateBusy = false;
-            g_StatusText = DefaultStatusText();
-            g_StatusKind = StatusKind::Info;
-            UpdateUiState();
+            RemoveUpdateTempFiles();
+            ResetUpdateUi();
+            if (outcome == 1 || (outcome == 2 && g_UpdateCancel.load())) {
+                // Annullato dall'utente: nessun errore, l'interfaccia torna disponibile.
+                return 0;
+            }
+            MessageBoxW(hwnd, g_UpdateResult.c_str(), L"Aggiornamenti Studio", MB_ICONERROR | MB_OK);
             return 0;
         }
 
@@ -1980,6 +2534,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY: {
             g_UpdateCancel.store(true);
             if (g_UpdateThread.joinable()) g_UpdateThread.join();
+            RemoveUpdateTempFiles();
             if (g_MarqueeTimer) {
                 KillTimer(hwnd, IDT_MARQUEE);
                 g_MarqueeTimer = 0;
