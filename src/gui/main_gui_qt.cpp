@@ -469,7 +469,7 @@ void CompilationTask(QString dolPathStr, std::filesystem::path root, QString cma
     }
 
     AppendConsoleLog(QStringLiteral(""));
-    AppendConsoleLog(QStringLiteral("[STEP 3/3] Compilazione eseguibile nativo Game_Native con CMake / SDL2 (parallela su ") +
+    AppendConsoleLog(QStringLiteral("[STEP 3/3] Compilazione eseguibile nativo Linux (ELF x86_64) Game_Native con CMake / SDL2 (parallela su ") +
                      QString::number(LogicalCoreCount()) + QStringLiteral(" core)..."));
     const QStringList buildArgs = {
         QStringLiteral("--build"), QStringLiteral("build"), QStringLiteral("--config"), QStringLiteral("Release"),
@@ -487,7 +487,7 @@ void CompilationTask(QString dolPathStr, std::filesystem::path root, QString cma
     {
         std::error_code ec;
         const auto sz = std::filesystem::file_size(builtExe, ec);
-        AppendConsoleLog(QStringLiteral("[BUILD] Eseguibile nativo: ") + QString::fromStdString(builtExe.string()) +
+        AppendConsoleLog(QStringLiteral("[BUILD] Eseguibile nativo Linux (ELF): ") + QString::fromStdString(builtExe.string()) +
                          (ec ? QStringLiteral(" (file_size non disponibile)") : QStringLiteral(" (%1 byte)").arg((qulonglong)sz)));
     }
     const bool ok = std::filesystem::exists(builtExe);
@@ -496,7 +496,7 @@ void CompilationTask(QString dolPathStr, std::filesystem::path root, QString cma
     AppendConsoleLog(QStringLiteral("============================================================"));
     if (ok) {
         AppendConsoleLog(QStringLiteral("  COMPILAZIONE COMPLETATA CON SUCCESSO! [100%]"));
-        AppendConsoleLog(QStringLiteral("  Eseguibile pronto: build/Release/Game_Native"));
+        AppendConsoleLog(QStringLiteral("  Eseguibile pronto (ELF Linux nativo): build/Release/Game_Native"));
     } else {
         AppendConsoleLog(QStringLiteral("  COMPILAZIONE NON RIUSCITA"));
     }
@@ -574,7 +574,7 @@ public:
             }
         }
         if (HasSelectedFileQ(selectedPath_)) {
-            statusLabel_->setText(QStringLiteral("File pronto: avvia Ricompila in EXE."));
+            statusLabel_->setText(QStringLiteral("File pronto: avvia Ricompila nativo Linux."));
             statusLabel_->setStyleSheet(QStringLiteral("color:#91C9DB;"));
         }
         if (hasRepoSources_) {
@@ -680,7 +680,7 @@ private:
         cardLayout->addWidget(browseBtn_, 0, Qt::AlignHCenter);
         root->addWidget(fileCard);
 
-        compileBtn_ = new QPushButton(QStringLiteral("Ricompila in EXE"), central);
+        compileBtn_ = new QPushButton(QStringLiteral("Ricompila nativo Linux"), central);
         compileBtn_->setFixedSize(205, 44);
         runBtn_ = new QPushButton(QStringLiteral("Avvia gioco"), central);
         runBtn_->setFixedSize(165, 44);
@@ -875,7 +875,7 @@ private:
         runReady_ = false;
         AppendConsoleLog(QStringLiteral("[GUI] File gioco selezionato: ") + path);
         refreshSelectedDiscLabel();
-        if (HasSelectedFileQ(selectedPath_)) setStatus(QStringLiteral("File pronto: avvia Ricompila in EXE."), "#91C9DB");
+        if (HasSelectedFileQ(selectedPath_)) setStatus(QStringLiteral("File pronto: avvia Ricompila nativo Linux."), "#91C9DB");
         else setStatus(QString(), "#8B8D94");
         updateUiState();
     }
@@ -979,7 +979,7 @@ private:
         if (!std::filesystem::exists(gameExe)) gameExe = projectRoot_ / "Game_Native";
         if (!std::filesystem::exists(gameExe)) {
             AppendConsoleLog(QStringLiteral("[RUN] Eseguibile non trovato: ") + QString::fromStdString(gameExe.string()));
-            setStatus(QStringLiteral("Eseguibile non trovato: esegui prima Ricompila in EXE."), "#D46A6A");
+            setStatus(QStringLiteral("Eseguibile non trovato: esegui prima Ricompila nativo Linux."), "#D46A6A");
             updateUiState();
             return;
         }
