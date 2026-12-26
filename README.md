@@ -291,7 +291,7 @@ Uninstall from Windows Settings → Apps, or run `unins000.exe` in the installat
 To build the installer locally (requires Inno Setup 6):
 
 ```powershell
-$env:WII_STUDIO_VERSION = "0.4.15"
+$env:WII_STUDIO_VERSION = "0.4.17"
 $env:WII_STUDIO_EXE = (Resolve-Path build\Release\WiiRecomp_Studio.exe).Path
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Obuild\installer installer\WiiRecompStudio.iss
 ```
