@@ -33,6 +33,10 @@
 #include <QClipboard>
 #include <QScrollBar>
 #include <QFont>
+#include <QPainter>
+#include <QPixmap>
+#include <QPen>
+#include <QRectF>
 #include <QDateTime>
 #include <QFileInfo>
 #include <QSet>
@@ -509,9 +513,9 @@ class MainWindow : public QMainWindow {
 public:
     MainWindow(std::filesystem::path root, bool hasRepo)
         : projectRoot_(std::move(root)), hasRepoSources_(hasRepo) {
-        setWindowTitle(QStringLiteral("WiiRecomp Studio ") + QString::fromUtf8(kStudioVersion));
+        setWindowTitle(QStringLiteral("WiiRecomp Studio"));
         setMinimumSize(760, 620);
-        resize(1120, 860);
+        resize(1200, 900);
         setAcceptDrops(true);
         buildUi();
         logTimer_ = new QTimer(this);
@@ -545,7 +549,7 @@ public:
                 AppendConsoleLog(QStringLiteral("[ATTENZIONE] Impossibile estrarre il runtime integrato in '") +
                                  QString::fromStdString(ws.string()) + QStringLiteral("'. La ricompilazione non e' disponibile."));
                 statusLabel_->setText(QStringLiteral("Runtime non disponibile: impossibile creare il workspace."));
-                statusLabel_->setStyleSheet(QStringLiteral("color:#B42318;"));
+                statusLabel_->setStyleSheet(QStringLiteral("color:#D46A6A;"));
             }
         }
 
@@ -571,7 +575,7 @@ public:
         }
         if (HasSelectedFileQ(selectedPath_)) {
             statusLabel_->setText(QStringLiteral("File pronto: avvia Ricompila in EXE."));
-            statusLabel_->setStyleSheet(QStringLiteral("color:#1F6B45;"));
+            statusLabel_->setStyleSheet(QStringLiteral("color:#91C9DB;"));
         }
         if (hasRepoSources_) {
             const std::filesystem::path gameExe = projectRoot_ / "build" / "Release" / "Game_Native";
@@ -622,78 +626,105 @@ private:
         auto* central = new QWidget(this);
         central->setObjectName(QStringLiteral("central"));
         setCentralWidget(central);
-        auto* root = new QVBoxLayout(central);
-        root->setContentsMargins(28, 24, 28, 24);
+        auto* outer = new QHBoxLayout(central);
+        outer->setContentsMargins(24, 24, 24, 12);
+        outer->addStretch(1);
+        auto* content = new QWidget(central);
+        content->setMaximumWidth(880);
+        outer->addWidget(content);
+        outer->addStretch(1);
+        auto* root = new QVBoxLayout(content);
+        root->setContentsMargins(0, 0, 0, 0);
         root->setSpacing(12);
 
-        auto* title = new QLabel(QStringLiteral("<span style='font-size:22pt; font-weight:600'>WiiRecomp Studio</span>"
-                                                " <span style='font-size:12pt; color:#6E675C'>v%1</span>")
-                                     .arg(QString::fromUtf8(kStudioVersion)), central);
-        root->addWidget(title);
-
         auto* fileCard = new QFrame(central);
-        fileCard->setStyleSheet(QStringLiteral("QFrame { background:#FFFFFF; border:1px solid #D8D2C6; border-radius:8px; }"));
+        fileCard->setObjectName(QStringLiteral("fileCard"));
+        fileCard->setStyleSheet(QStringLiteral("QFrame#fileCard { background:#121316; border:1px solid #222429; border-radius:16px; }"));
+        fileCard->setMinimumHeight(330);
         auto* cardLayout = new QVBoxLayout(fileCard);
-        cardLayout->setContentsMargins(16, 14, 16, 14);
-        cardLayout->setSpacing(8);
-        auto* caption = new QLabel(QStringLiteral("Gioco selezionato"), fileCard);
-        caption->setStyleSheet(QStringLiteral("color:#6E675C; font-weight:600; border:none;"));
-        cardLayout->addWidget(caption);
-        auto* fileRow = new QHBoxLayout();
-        pathLabel_ = new QLabel(QStringLiteral("—"), fileCard);
-        pathLabel_->setStyleSheet(QStringLiteral("color:#24211C; border:none;"));
+        cardLayout->setContentsMargins(32, 28, 32, 28);
+        cardLayout->setSpacing(10);
+        auto* iconLabel = new QLabel(fileCard);
+        iconLabel->setAlignment(Qt::AlignCenter);
+        {
+            QPixmap icon(80, 80);
+            icon.fill(Qt::transparent);
+            QPainter p(&icon);
+            p.setRenderHint(QPainter::Antialiasing);
+            p.setPen(QPen(QColor(31, 37, 42), 22));
+            p.drawEllipse(QRectF(20.5, 20.5, 39, 39));
+            p.setPen(QPen(QColor(0x91, 0xC9, 0xDB), 2));
+            p.drawEllipse(QRectF(30.5, 30.5, 19, 19));
+            p.setPen(QPen(QColor(0x51, 0x54, 0x5B), 1));
+            p.drawEllipse(QRectF(5.5, 5.5, 69, 69));
+            iconLabel->setPixmap(icon);
+        }
+        cardLayout->addWidget(iconLabel, 0, Qt::AlignHCenter);
+        pathLabel_ = new QLabel(QStringLiteral("Trascina qui il tuo gioco"), fileCard);
+        pathLabel_->setAlignment(Qt::AlignCenter);
+        pathLabel_->setStyleSheet(QStringLiteral("color:#ECECEE; font-size:19pt; font-weight:600; border:none;"));
         pathLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        formatLabel_ = new QLabel(QStringLiteral("—"), fileCard);
-        formatLabel_->setStyleSheet(QStringLiteral("color:#1F6B45; font-weight:600; border:none;"));
-        fileRow->addWidget(pathLabel_, 1);
-        fileRow->addWidget(formatLabel_);
-        cardLayout->addLayout(fileRow);
+        cardLayout->addWidget(pathLabel_);
+        formatLabel_ = new QLabel(QStringLiteral(".wbfs  ·  .iso  ·  .dol"), fileCard);
+        formatLabel_->setAlignment(Qt::AlignCenter);
+        formatLabel_->setStyleSheet(QStringLiteral("color:#7C7F87; border:none;"));
+        cardLayout->addWidget(formatLabel_);
+        cardLayout->addStretch(1);
 
-        auto* buttonRow = new QHBoxLayout();
-        buttonRow->setSpacing(10);
-        browseBtn_ = new QPushButton(QStringLiteral("Sfoglia..."), fileCard);
-        compileBtn_ = new QPushButton(QStringLiteral("Ricompila in EXE"), fileCard);
-        runBtn_ = new QPushButton(QStringLiteral("Avvia gioco"), fileCard);
-        updateBtn_ = new QPushButton(QStringLiteral("Controlla aggiornamenti"), fileCard);
-        compileBtn_->setStyleSheet(QStringLiteral("QPushButton { background:#1F6B45; color:#FFFFFF; border:none; border-radius:6px; padding:9px 16px; font-weight:600; }"
-                                                  "QPushButton:disabled { background:#B9C7BF; color:#F4F4F4; }"));
-        runBtn_->setStyleSheet(QStringLiteral("QPushButton { background:#1F6B45; color:#FFFFFF; border:none; border-radius:6px; padding:9px 16px; font-weight:600; }"
-                                              "QPushButton:disabled { background:#B9C7BF; color:#F4F4F4; }"));
-        buttonRow->addWidget(browseBtn_);
-        buttonRow->addWidget(compileBtn_);
-        buttonRow->addWidget(runBtn_);
-        buttonRow->addStretch(1);
-        buttonRow->addWidget(updateBtn_);
-        cardLayout->addLayout(buttonRow);
+        browseBtn_ = new QPushButton(QStringLiteral("Sfoglia file"), fileCard);
+        browseBtn_->setFixedSize(180, 44);
+        browseBtn_->setStyleSheet(QStringLiteral("QPushButton { background:#ECECEE; color:#0C0D0F; border:none; border-radius:8px; font-weight:600; }"
+                                                 "QPushButton:hover { background:#E2E3E5; }"
+                                                 "QPushButton:pressed { background:#D2D3D6; }"
+                                                 "QPushButton:disabled { background:#17181C; color:#62656D; border:1px solid #222429; }"));
+        cardLayout->addWidget(browseBtn_, 0, Qt::AlignHCenter);
         root->addWidget(fileCard);
+
+        compileBtn_ = new QPushButton(QStringLiteral("Ricompila in EXE"), central);
+        compileBtn_->setFixedSize(205, 44);
+        runBtn_ = new QPushButton(QStringLiteral("Avvia gioco"), central);
+        runBtn_->setFixedSize(165, 44);
+        updateBtn_ = new QPushButton(QStringLiteral("Controlla aggiornamenti"), central);
 
         connect(browseBtn_, &QPushButton::clicked, this, [this]() { browse(); });
         connect(compileBtn_, &QPushButton::clicked, this, [this]() { startCompile(); });
         connect(runBtn_, &QPushButton::clicked, this, [this]() { runGame(); });
         connect(updateBtn_, &QPushButton::clicked, this, [this]() { checkUpdates(); });
 
-        statusLabel_ = new QLabel(QStringLiteral("Seleziona un file .wbfs, .iso o .dol per iniziare."), central);
-        statusLabel_->setStyleSheet(QStringLiteral("color:#6E675C;"));
-        root->addWidget(statusLabel_);
+        statusLabel_ = new QLabel(QStringLiteral("Scegli un file per iniziare."), central);
+        statusLabel_->setStyleSheet(QStringLiteral("color:#8B8D94;"));
+        statusLabel_->setFixedHeight(44);
+        statusLabel_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        auto* actionRow = new QHBoxLayout();
+        actionRow->setSpacing(12);
+        actionRow->addWidget(statusLabel_, 1);
+        actionRow->addWidget(compileBtn_);
+        actionRow->addWidget(runBtn_);
+        root->addLayout(actionRow);
 
         progress_ = new QProgressBar(central);
         progress_->setRange(0, 0);
         progress_->setTextVisible(false);
-        progress_->setFixedHeight(10);
+        progress_->setFixedHeight(6);
         progress_->setVisible(false);
         root->addWidget(progress_);
 
+        auto* separator = new QFrame(central);
+        separator->setFixedHeight(1);
+        separator->setStyleSheet(QStringLiteral("QFrame { background:#222429; border:none; }"));
+        root->addWidget(separator);
+
         auto* logToolbar = new QHBoxLayout();
         logToolbar->setSpacing(8);
-        auto* logCaption = new QLabel(QStringLiteral("Console di compilazione"), central);
-        logCaption->setStyleSheet(QStringLiteral("color:#6E675C; font-weight:600;"));
+        auto* logCaption = new QLabel(QStringLiteral("Output"), central);
+        logCaption->setStyleSheet(QStringLiteral("color:#ECECEE; font-size:11pt; font-weight:600;"));
         logToolbar->addWidget(logCaption);
         logToolbar->addStretch(1);
         auto makeFilter = [&](const QString& text, BuildLogLevel level) {
             auto* b = new QPushButton(text, central);
             b->setCheckable(true);
             b->setChecked(true);
-            b->setStyleSheet(QStringLiteral("QPushButton { padding:4px 10px; } QPushButton:checked { background:#1F6B45; color:#FFFFFF; border-color:#1F6B45; }"));
+            b->setStyleSheet(QStringLiteral("QPushButton { background:#17181C; border:1px solid #2A2D33; border-radius:8px; color:#ECECEE; padding:5px 10px; } QPushButton:checked { background:#ECECEE; color:#0C0D0F; border-color:#ECECEE; }"));
             connect(b, &QPushButton::toggled, this, [this, level](bool on) { setLevelEnabled(level, on); });
             logToolbar->addWidget(b);
         };
@@ -704,6 +735,7 @@ private:
         auto* clearBtn = new QPushButton(QStringLiteral("Pulisci log"), central);
         logToolbar->addWidget(copyBtn);
         logToolbar->addWidget(clearBtn);
+        logToolbar->addWidget(updateBtn_);
         root->addLayout(logToolbar);
         connect(copyBtn, &QPushButton::clicked, this, [this]() {
             flushLogQueue();
@@ -715,16 +747,35 @@ private:
         logView_ = new QTextEdit(central);
         logView_->setReadOnly(true);
         logView_->setFont(QFont(QStringLiteral("monospace"), 10));
-        logView_->setStyleSheet(QStringLiteral("QTextEdit { background:#202429; color:#F5F5F5; border:1px solid #D8D2C6; border-radius:6px; padding:8px; }"));
+        logView_->setStyleSheet(QStringLiteral("QTextEdit { background:#0C0D0F; color:#ECECEE; border:none; padding:0px; selection-background-color:#2A2D33; }"));
         root->addWidget(logView_, 1);
 
+        auto* footerRow = new QHBoxLayout();
+        auto* footerLeft = new QLabel(QStringLiteral("Ricompilazione statica Wii \u2192 Linux (AOT)"), central);
+        footerLeft->setStyleSheet(QStringLiteral("color:#62656D; font-size:9pt;"));
+        auto* footerRight = new QLabel(QStringLiteral("v%1 \u00b7 CMake 3.20+ \u00b7 GCC/Clang").arg(QString::fromUtf8(kStudioVersion)), central);
+        footerRight->setStyleSheet(QStringLiteral("color:#62656D; font-size:9pt;"));
+        footerRow->addWidget(footerLeft);
+        footerRow->addStretch(1);
+        footerRow->addWidget(footerRight);
+        root->addLayout(footerRow);
+
         setStyleSheet(QStringLiteral(
-            "QMainWindow, QWidget#central { background:#F7F4EE; }"
-            "QPushButton { background:#FFFFFF; border:1px solid #D8D2C6; border-radius:6px; padding:8px 14px; color:#24211C; }"
-            "QPushButton:hover { background:#EFEAE0; }"
-            "QPushButton:disabled { color:#9A948A; background:#F0ECE4; }"
-            "QProgressBar { border:1px solid #D8D2C6; border-radius:4px; background:#EBE6DC; }"
-            "QProgressBar::chunk { background:#1F6B45; }"));
+            "QMainWindow, QWidget#central { background:#0C0D0F; color:#ECECEE; font-family:'Segoe UI','Noto Sans','DejaVu Sans',sans-serif; }"
+            "QLabel { color:#ECECEE; }"
+            "QPushButton { background:#17181C; border:1px solid #2A2D33; border-radius:8px; padding:8px 14px; color:#ECECEE; font-weight:600; }"
+            "QPushButton:hover { background:#1F2125; border-color:#30333A; }"
+            "QPushButton:pressed { background:#101114; }"
+            "QPushButton:disabled { color:#62656D; background:#17181C; border-color:#222429; }"
+            "QProgressBar { border:1px solid #222429; border-radius:3px; background:#121316; }"
+            "QProgressBar::chunk { background:#91C9DB; border-radius:3px; }"
+            "QScrollBar:vertical { background:transparent; width:10px; margin:0; }"
+            "QScrollBar::handle:vertical { background:#2D3037; min-height:24px; border-radius:4px; }"
+            "QScrollBar::handle:vertical:hover { background:#30333A; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
+            "QScrollBar:horizontal { background:transparent; height:10px; margin:0; }"
+            "QScrollBar::handle:horizontal { background:#2D3037; min-height:24px; border-radius:4px; }"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; }"));
     }
 
     void tick() {
@@ -764,9 +815,9 @@ private:
         const bool atBottom = forceScroll || (bar->value() >= bar->maximum() - 4);
         QTextCharFormat fmt;
         switch (level) {
-            case BuildLogLevel::Warning: fmt.setForeground(QColor(0xFF, 0xD7, 0x5B)); break;
-            case BuildLogLevel::Error: fmt.setForeground(QColor(0xFF, 0x6F, 0x6F)); break;
-            default: fmt.setForeground(QColor(0xF5, 0xF5, 0xF5)); break;
+            case BuildLogLevel::Warning: fmt.setForeground(QColor(166, 158, 140)); break;
+            case BuildLogLevel::Error: fmt.setForeground(QColor(208, 134, 134)); break;
+            default: fmt.setForeground(QColor(139, 141, 148)); break;
         }
         QTextCursor cursor(view->document());
         cursor.movePosition(QTextCursor::End);
@@ -824,17 +875,22 @@ private:
         runReady_ = false;
         AppendConsoleLog(QStringLiteral("[GUI] File gioco selezionato: ") + path);
         refreshSelectedDiscLabel();
-        if (HasSelectedFileQ(selectedPath_)) setStatus(QStringLiteral("File pronto: avvia Ricompila in EXE."), "#1F6B45");
-        else setStatus(QString(), "#6E675C");
+        if (HasSelectedFileQ(selectedPath_)) setStatus(QStringLiteral("File pronto: avvia Ricompila in EXE."), "#91C9DB");
+        else setStatus(QString(), "#8B8D94");
         updateUiState();
     }
 
     void refreshSelectedDiscLabel() {
         selectedDiscLabel_.clear();
+        if (selectedPath_.isEmpty()) {
+            pathLabel_->setText(QStringLiteral("Trascina qui il tuo gioco"));
+            formatLabel_->setText(QStringLiteral(".wbfs  ·  .iso  ·  .dol"));
+            return;
+        }
         const std::string raw = selectedPath_.toStdString();
         if (!WiiPort::DiscImageReader::IsDevicePath(raw)) {
-            pathLabel_->setText(selectedPath_.isEmpty() ? QStringLiteral("—") : selectedPath_);
-            formatLabel_->setText(FormatLabelQ(selectedPath_));
+            pathLabel_->setText(QFileInfo(selectedPath_).fileName());
+            formatLabel_->setText(FormatLabelQ(selectedPath_) + QStringLiteral("  ·  ") + selectedPath_);
             return;
         }
         WiiPort::DiscImageReader::DiscHeaderInfo info;
@@ -843,8 +899,8 @@ private:
             AppendConsoleLog(QStringLiteral("[DISC] Disco Wii/GameCube: ") + QString::fromStdString(info.gameId) +
                              QStringLiteral(" - ") + QString::fromStdString(info.gameTitle));
         }
-        pathLabel_->setText(selectedDiscLabel_.isEmpty() ? selectedPath_ : selectedDiscLabel_ + QStringLiteral(" (") + selectedPath_ + QLatin1Char(')'));
-        formatLabel_->setText(FormatLabelQ(selectedPath_));
+        pathLabel_->setText(selectedDiscLabel_.isEmpty() ? selectedPath_ : selectedDiscLabel_);
+        formatLabel_->setText(QStringLiteral("DISC  ·  ") + selectedPath_);
     }
 
     bool trySelectDetectedDisc(bool force) {
@@ -894,7 +950,7 @@ private:
         compiling_ = true;
         autoSelectedFallback_ = false;
         runReady_ = false;
-        setStatus(QStringLiteral("Compilazione in corso..."), "#1F6B45");
+        setStatus(QStringLiteral("Compilazione in corso..."), "#91C9DB");
         clearLog();
         updateUiState();
         g_BuildDone.store(false);
@@ -908,10 +964,10 @@ private:
         if (ok) {
             lastBuiltExe_ = projectRoot_ / "build" / "Release" / "Game_Native";
             runReady_ = true;
-            setStatus(QStringLiteral("Compilazione completata: avvia gioco."), "#1F6B45");
+            setStatus(QStringLiteral("Compilazione completata: avvia gioco."), "#91C9DB");
         } else {
             runReady_ = false;
-            setStatus(QStringLiteral("Compilazione non riuscita: controlla l'output qui sotto."), "#B42318");
+            setStatus(QStringLiteral("Compilazione non riuscita: controlla l'output qui sotto."), "#D46A6A");
         }
         updateUiState();
     }
@@ -923,7 +979,7 @@ private:
         if (!std::filesystem::exists(gameExe)) gameExe = projectRoot_ / "Game_Native";
         if (!std::filesystem::exists(gameExe)) {
             AppendConsoleLog(QStringLiteral("[RUN] Eseguibile non trovato: ") + QString::fromStdString(gameExe.string()));
-            setStatus(QStringLiteral("Eseguibile non trovato: esegui prima Ricompila in EXE."), "#B42318");
+            setStatus(QStringLiteral("Eseguibile non trovato: esegui prima Ricompila in EXE."), "#D46A6A");
             updateUiState();
             return;
         }
@@ -933,10 +989,10 @@ private:
                                                      QString::fromStdString(gameExe.parent_path().string()));
         if (!started) {
             AppendConsoleLog(QStringLiteral("[RUN] Avvio fallito"));
-            setStatus(QStringLiteral("Avvio del gioco fallito."), "#B42318");
+            setStatus(QStringLiteral("Avvio del gioco fallito."), "#D46A6A");
         } else {
             AppendConsoleLog(QStringLiteral("[RUN] Processo avviato"));
-            setStatus(QStringLiteral("Gioco avviato."), "#1F6B45");
+            setStatus(QStringLiteral("Gioco avviato."), "#91C9DB");
         }
         updateUiState();
     }
