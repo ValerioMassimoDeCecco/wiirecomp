@@ -9,6 +9,7 @@ AppId=WiiRecomp.Studio
 AppName=WiiRecomp Studio
 AppVersion={#AppVersion}
 AppPublisher=WiiRecomp
+SetupIconFile=studio.ico
 DefaultDirName={localappdata}\Programs\WiiRecomp Studio
 DefaultGroupName=WiiRecomp Studio
 DisableProgramGroupPage=yes

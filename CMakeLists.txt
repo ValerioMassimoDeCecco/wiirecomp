@@ -180,6 +180,12 @@ if(WIN32)
     set_source_files_properties("${_wii_rc}" PROPERTIES OBJECT_DEPENDS "${WII_RUNTIME_HEADERS}")
     target_sources(WiiRecomp_Studio PRIVATE "${_wii_rc}")
 
+    # Icona dell'eseguibile (logo), usata anche dall'installer Inno.
+    set(_wii_studio_icon "${CMAKE_CURRENT_SOURCE_DIR}/installer/studio.ico")
+    set(_wii_studio_icon_rc "${CMAKE_CURRENT_BINARY_DIR}/studio_icon.rc")
+    file(WRITE "${_wii_studio_icon_rc}" "1 ICON \"${_wii_studio_icon}\"\n")
+    target_sources(WiiRecomp_Studio PRIVATE "${_wii_studio_icon_rc}")
+
     # MinGW ignora il #pragma comment(linker, "/manifestdependency:...") in
     # main_gui.cpp: senza un manifesto risorsa comctl32 resta alla v5, che non
     # esporta TaskDialogIndirect, e l'exe non parte ("punto di ingresso mancante").

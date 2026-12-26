@@ -2625,6 +2625,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wc.lpszClassName = CLASS_NAME;
     wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = classBrush;
+    // Icona dell'applicazione (risorsa ICON 1, la stessa dell'eseguibile e dell'installer).
+    wc.hIcon         = LoadIconW(hInstance, MAKEINTRESOURCEW(1));
 
     RegisterClassW(&wc);
 
