@@ -331,6 +331,11 @@ int main(int argc, char** argv) {
             g_IsRunning = false;
             break;
         }
+        if (g_Memory.guestExitRequested.load(std::memory_order_acquire)) {
+            Log("[EXIT] Uscita ospite richiesta: chiusura runtime.");
+            g_IsRunning = false;
+            break;
+        }
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             switch (ev.type) {

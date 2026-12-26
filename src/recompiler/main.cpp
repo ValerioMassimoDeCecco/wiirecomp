@@ -570,7 +570,10 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         out << "    g_Memory.RegisterFunction(" << H(addr) << ", &" << lifter.GetFunctionName(addr) << ");\n";
     }
     if (waitVSyncAddr != 0) {
-        out << "    g_Memory.RegisterFunction(" << H(waitVSyncAddr) << ", &Hook_VIDEO_WaitVSync);\n";
+        out << "    g_Memory.RegisterFunction(" << H(waitVSyncAddr) << ", [](PPCContext* ctx) {\n";
+        out << "        if (g_Memory.IsTuxedoKernel()) { " << lifter.GetFunctionName(waitVSyncAddr) << "(ctx); return; }\n";
+        out << "        Hook_VIDEO_WaitVSync(ctx);\n";
+        out << "    });\n";
     }
     out << "    Log(\"[PHASE] InitializeGameDispatchTable: registrate \" + std::to_string(g_Memory.registeredFunctionCount) + \" funzioni\");\n";
     out << "}\n\n";
@@ -634,6 +637,8 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 
     // Heap nativo: parte sopra il bss del DOL (non su un indirizzo fisso)
     out << "    static uint32_t s_NativeHeap = ((std::max)(0x80600000u, g_Memory.arenaLo + 0x00100000u) + 31u) & ~31u;\n";
+    out << "    static const uint32_t s_NativeHeapBase = s_NativeHeap;\n";
+    out << "    static uint32_t s_NativeHeapFreeList = 0;\n";
     out << "    static bool s_SysInitDone = false;\n";
     out << "    static auto nativeAlloc = [](uint32_t align, uint32_t sz, bool zero) -> uint32_t {\n";
     out << "        if (align < 32u || (align & (align - 1u)) != 0 || align > 0x00100000u) align = 32u;\n";
@@ -651,6 +656,7 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 
     if (waitVSyncAddr != 0) {
         out << "    g_ModEngine.RegisterPreHook(" << H(waitVSyncAddr) << ", [](PPCContext* ctx) -> bool {\n";
+        out << "        if (g_Memory.IsTuxedoKernel()) return false; // tuxedo: VIDEO_WaitVSync reale (LWP_ThreadSleep su video_queue)\n";
         out << "        Hook_VIDEO_WaitVSync(ctx);\n";
         out << "        return true;\n";
         out << "    });\n\n";
@@ -679,16 +685,18 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     emitHook("crt0", "Diagnostica crt0", R"HK(        Log("[DIAG] crt0 entry, LR=" + HexStr(ctx->lr) + " SP=" + HexStr(ctx->r[1]));
         return false;
 )HK");
-    emitHook("init_user_rt", "Bypass __init_user_runtime", R"HK(        Log("[INIT] Bypass __init_user_runtime per procedere direttamente all'avvio del gioco");
-        return true;
+    // I costruttori statici C++ (__init_user_runtime -> __init_cpp -> __init_array) sono codice
+    // del gioco: bypassarli lascia i globali (std::string, std::map, ...) a zero.
+    emitHook("init_user_rt", "Esegue __init_user_runtime", R"HK(        Log("[INIT] __init_user_runtime: esecuzione costruttori statici");
+        return false;
 )HK");
     if (libogc.sameLayoutAsReference && dol.IsCodeAddress(kLegacyInitCpp)) {
         emitHookAt(kLegacyInitCpp, "init_cpp", "Bypass __init_cpp (solo layout di riferimento)", R"HK(        Log("[INIT] Bypass __init_cpp");
         return true;
 )HK");
     }
-    emitHook("init_array", "Bypass __init_array", R"HK(        Log("[INIT] Bypass __init_array");
-        return true;
+    emitHook("init_array", "Esegue __init_array", R"HK(        Log("[INIT] __init_array: esecuzione costruttori statici");
+        return false;
 )HK");
     emitHook("register_frame", "Bypass __register_frame_info", R"HK(        Log("[INIT] Bypass __register_frame_info");
         return true;
@@ -729,12 +737,53 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     emitHook("subsys_init", "Bypass init sottosistemi hardware libogc (IRQ/LWP/RTC)", R"HK(        Log("[LIBOGC] Bypass subsys hardware init");
         return true;
 )HK");
-    emitHook("lwp_heap_alloc", "__lwp_heap_allocate: heap nativo", R"HK(        uint32_t size = ctx->r[4];
-        uint32_t prev = s_NativeHeap;
-        s_NativeHeap = (s_NativeHeap + size + 31) & ~31;
-        for (uint32_t i = 0; i < size; ++i) g_Memory.Write8(prev + i, 0);
-        ctx->r[3] = prev;
-        Log("[LWP_HEAP] Allocati " + std::to_string(size) + " bytes a " + HexStr(prev) + " da LR=" + HexStr(ctx->lr));
+    emitHook("lwp_heap_alloc", "__lwp_heap_allocate: heap nativo con free-list", R"HK(        uint32_t size = ctx->r[4];
+        if (size == 0u) size = 8u;
+        // Header del blocco nativo: [ptr-8]=size, [ptr-4]=magic 0x4E415446 ("NATF").
+        // I blocchi liberati da __lwp_heap_free vengono riusati (first-fit) per non
+        // far crescere l'heap in modo illimitato.
+        uint32_t prev = 0;
+        uint32_t cur = s_NativeHeapFreeList;
+        while (cur != 0) {
+            uint32_t bsz = g_Memory.Read32(cur - 8u);
+            uint32_t next = g_Memory.Read32(cur);
+            if (bsz >= size) {
+                if (prev != 0) g_Memory.Write32(prev, next); else s_NativeHeapFreeList = next;
+                uint32_t cap = bsz;
+                for (uint32_t i = 0; i < (cap < size + 32u ? cap : size + 32u); ++i) g_Memory.Write8(cur + i, 0);
+                g_Memory.Write32(cur - 8u, bsz);
+                g_Memory.Write32(cur - 4u, 0x4E415446u);
+                ctx->r[3] = cur;
+                return true;
+            }
+            prev = cur;
+            cur = next;
+        }
+        uint32_t ptr = (s_NativeHeap + 8u + 31u) & ~31u;
+        uint32_t end = (ptr + size + 31u) & ~31u;
+        if (end < ptr || end > s_NativeHeapBase + 0x07000000u) { ctx->r[3] = 0; return true; }
+        s_NativeHeap = end;
+        for (uint32_t i = 0; i < size; ++i) g_Memory.Write8(ptr + i, 0);
+        g_Memory.Write32(ptr - 8u, size);
+        g_Memory.Write32(ptr - 4u, 0x4E415446u);
+        ctx->r[3] = ptr;
+        static int s_heapLog = 0;
+        if (s_heapLog < 24) {
+            ++s_heapLog;
+            Log("[LWP_HEAP] Allocati " + std::to_string(size) + " bytes a " + HexStr(ptr) + " da LR=" + HexStr(ctx->lr));
+        }
+        return true;
+)HK");
+    emitHook("lwp_heap_free", "__lwp_heap_free: libera blocco del heap nativo", R"HK(        uint32_t ptr = ctx->r[4];
+        if (ptr >= s_NativeHeapBase && ptr < s_NativeHeap && (ptr & 31u) == 0u &&
+            g_Memory.Read32(ptr - 4u) == 0x4E415446u) {
+            g_Memory.Write32(ptr - 4u, 0u);
+            g_Memory.Write32(ptr, s_NativeHeapFreeList);
+            s_NativeHeapFreeList = ptr;
+            ctx->r[3] = 1;
+        } else {
+            ctx->r[3] = 0;
+        }
         return true;
 )HK");
     emitHook("lwp_dispatch_a", "__lwp_thread_dispatch (A)", R"HK(        return true;
@@ -743,14 +792,21 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 )HK");
 
     // ---- WPAD ----
-    emitHook("wpad_init", "WPAD_Init", R"HK(        Log("[WPAD] WPAD_Init bypass: ritorno OK (0)");
+    emitHook("wpad_init", "WPAD_Init", R"HK(        // tuxedo (libogc 3.x): WPAD_Init/BTE reali, cosi' wiiuse puo' collegarsi al
+        // Wiimote virtuale via BT e popolare WPAD_Data per i giochi che usano WPAD_Probe/Data.
+        if (g_Memory.IsTuxedoKernel()) return false;
+        Log("[WPAD] WPAD_Init bypass: ritorno OK (0)");
         ctx->r[3] = 0;
         return true;
 )HK");
-    emitHook("wpad_a", "WPAD (A) - ScanPads", R"HK(        ctx->r[3] = 1;
+    emitHook("wpad_a", "WPAD (A) - ScanPads", R"HK(        if (g_Memory.IsTuxedoKernel()) return false;
+        ctx->r[3] = 1;
         return true;
 )HK");
-    emitHook("wpad_b", "WPAD_ButtonsDown con input da tastiera", R"HK(        static uint32_t s_LastHeldKeys = 0;
+    emitHook("wpad_b", "WPAD_ButtonsDown con input da tastiera", R"HK(        // tuxedo: gli indirizzi risolti dall'euristica non corrispondono a
+        // ButtonsDown/Held (0x800950C8 e' WPAD_Data): lascia eseguire il codice reale.
+        if (g_Memory.IsTuxedoKernel()) return false;
+        static uint32_t s_LastHeldKeys = 0;
         uint32_t cur = 0;
         if ((GetAsyncKeyState(VK_RETURN) & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000) || (GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState('Z') & 0x8000)) cur |= 0x0008; // A
         if ((GetAsyncKeyState('X') & 0x8000) || (GetAsyncKeyState('B') & 0x8000) || (GetAsyncKeyState(VK_BACK) & 0x8000)) cur |= 0x0004; // B
@@ -783,7 +839,8 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         ctx->r[3] = (ctx->r[3] == 0) ? down : 0;
         return true;
 )HK");
-    emitHook("wpad_c", "WPAD_ButtonsHeld con input da tastiera", R"HK(        uint32_t cur = 0;
+    emitHook("wpad_c", "WPAD_ButtonsHeld con input da tastiera", R"HK(        if (g_Memory.IsTuxedoKernel()) return false;
+        uint32_t cur = 0;
         if ((GetAsyncKeyState(VK_RETURN) & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000) || (GetAsyncKeyState('A') & 0x8000) || (GetAsyncKeyState('Z') & 0x8000)) cur |= 0x0008; // A
         if ((GetAsyncKeyState('X') & 0x8000) || (GetAsyncKeyState('B') & 0x8000) || (GetAsyncKeyState(VK_BACK) & 0x8000)) cur |= 0x0004; // B
         if ((GetAsyncKeyState('1') & 0x8000) || (GetAsyncKeyState(VK_NUMPAD1) & 0x8000)) cur |= 0x0002; // 1
@@ -813,12 +870,13 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         ctx->r[3] = (ctx->r[3] == 0) ? cur : 0;
         return true;
 )HK");
-    emitHook("wpad_d", "WPAD (D)", R"HK(        ctx->r[3] = 0;
+    emitHook("wpad_d", "WPAD (D)", R"HK(        if (g_Memory.IsTuxedoKernel()) return false;
+        ctx->r[3] = 0;
         return true;
 )HK");
 
     // ---- IOS / IPC / DSP ----
-    emitHook("ipc_init", "__ipc_init", R"HK(        Log("[IPC] Hook __ipc_init bypass: simulazione IPC/DI hardware completata");
+    emitHook("si_init", "__si_init (Serial Interface: polling canali controller)", R"HK(        Log("[SI] Hook __si_init bypass: input controller gestito dal runtime (WPAD/PAD)");
         ctx->r[3] = 0;
         return true;
 )HK");
@@ -829,8 +887,10 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     emitHook("gx_drawdone", "GX_DrawDone / GX_WaitDrawDone: esecuzione sincrona su host", R"HK(        g_Memory.gx.peStatus |= 0x000Cu;
         return true;
 )HK");
-    emitHook("sys_init", "SYS_Init: bypass hardware init su PC", R"HK(        Log("[SYS] Hook SYS_Init bypass completato da LR=" + HexStr(ctx->lr));
-        return true;
+    // SYS_Init deve girare per davvero: installa il vettore eccezioni (0x80000500),
+    // registra l'handler IRQ IPC (__ipc_interrupthandler) e inizializza lowmem/tuxedo.
+    emitHook("sys_init", "SYS_Init: esecuzione reale (vettore IRQ + IPC handler)", R"HK(        Log("[SYS] SYS_Init reale da LR=" + HexStr(ctx->lr));
+        return false;
 )HK");
 
     // ---- allocatori / newlib ----
@@ -858,8 +918,11 @@ int RunWiiRecompiler(int argc, char* argv[]) {
 )HK");
     emitHook("free_r", "_free_r", R"HK(        return true;
 )HK");
-    emitHook("exit", "exit: uscita ordinata", R"HK(        Log("[EXIT] Richiesta uscita ordinata dal gioco.");
-        return true;
+    emitHook("exit", "exit: uscita ordinata", R"HK(        Log("[EXIT] Richiesta uscita ordinata dal gioco da LR=" + HexStr(ctx->lr));
+        // exit() non ritorna: segnala al main loop host di chiudere il runtime e
+        // parcheggia il thread ospite (evita di proseguire nel codice dopo exit()).
+        g_Memory.guestExitRequested.store(true, std::memory_order_release);
+        for (;;) std::this_thread::sleep_for(std::chrono::milliseconds(50));
 )HK");
     emitHook("sbrk_r", "_sbrk_r: heap continuo per malloc/calloc", R"HK(        int32_t incr = (int32_t)ctx->r[4];
         uint32_t prev = s_NativeHeap;
@@ -893,7 +956,11 @@ int RunWiiRecompiler(int argc, char* argv[]) {
     emitHook("malloc", "malloc", R"HK(        uint32_t size = ctx->r[3];
         uint32_t prev = nativeAlloc(32, size, true);
         ctx->r[3] = prev;
-        Log("[MALLOC] Alloca " + std::to_string(size) + " bytes -> " + HexStr(prev) + " (nuovo break: " + HexStr(s_NativeHeap) + ")");
+        // Log dettagliato per le prime 32 allocazioni e per quelle grandi; poi silenzio.
+        static uint32_t s_MallocLogN = 0;
+        const bool logIt = (s_MallocLogN < 32) || (size >= 4096);
+        if (s_MallocLogN < 0xFFFFFFFFu) ++s_MallocLogN;
+        if (logIt) Log("[MALLOC] Alloca " + std::to_string(size) + " bytes -> " + HexStr(prev) + " (nuovo break: " + HexStr(s_NativeHeap) + ")");
         return true;
 )HK");
     emitHook("malloc_r", "_malloc_r", R"HK(        uint32_t size = ctx->r[4];
@@ -1213,6 +1280,10 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         if (detectedR13) out << "    ctx.r[13] = " << H(detectedR13) << ";\n";
         out << "    ApplyInitialSdaPatches(ctx.r[13]);\n";
     }
+    // libogc tuxedo: il boot fiber (thread host principale) puo' essere sospeso da uno switch
+    // volontario e ripreso con longjmp. Il setjmp deve stare nel frame di StartRecompiledGame.
+    out << "    g_Memory.fiberJmpBufs[g_Memory.bootFiber] = &g_Memory.bootFiberJmp;\n";
+    out << "    if (setjmp(g_Memory.bootFiberJmp) == 0) {\n";
     out << "    Log(\"[PHASE] StartRecompiledGame: contesto CPU pronto, avvio crt0...\");\n";
     out << "    Log(\"[NATIVE] Esecuzione crt0 / bootstrap / SYS_Init a " << H(dol.entryPoint) << "\");\n";
     out << "    " << lifter.GetFunctionName(dol.entryPoint) << "(&ctx);\n";
@@ -1242,6 +1313,10 @@ int RunWiiRecompiler(int argc, char* argv[]) {
         out << "        LogConsole(\"[LONGJMP] Eccezione PPCLongJmpException non gestita, targetLr=\" + HexStr(lj.targetLr));\n";
         out << "    }\n";
     }
+    out << "    } else {\n";
+    out << "        Log(\"[FIBER] Boot fiber ripresa: PC=\" + HexStr(g_GameContext.pc) + \" thread=\" + HexStr(g_Memory.activeGuestThread));\n";
+    out << "        g_Memory.RunResumedFiberLoop(&g_GameContext);\n";
+    out << "    }\n";
     out << "    Log(\"[PHASE] StartRecompiledGame: bootstrap completato, ritorno 0\");\n";
     out << "    return 0;\n";
     out << "}\n";

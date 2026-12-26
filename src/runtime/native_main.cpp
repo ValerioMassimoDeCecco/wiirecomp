@@ -8,6 +8,7 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <cmath>
 #include <exception>
 #include "wii_runtime.hpp"
 #include "native_renderer_d3d12.hpp"
@@ -31,6 +32,11 @@ using namespace WiiPort;
 
 std::atomic<bool> g_IsRunning = true;
 std::atomic<ULONGLONG> g_StmPowerDeadlineMs = 0;
+static std::atomic<uint64_t> g_AiDmaCount{0};
+static std::atomic<uint64_t> g_AiDmaSamples{0};
+static std::atomic<uint64_t> g_AiDmaNonZero{0};
+static std::atomic<uint64_t> g_AiDmaPeak{0};
+static std::atomic<double>   g_AiDmaSumSq{0.0};
 
 // Prototipo della funzione di avvio del gioco ricompilato
 extern int StartRecompiledGame();
@@ -339,6 +345,31 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     Log("[AUDIO] Volume master impostato: " + std::to_string(g_Config.masterVolume));
     Log("[AUDIO] Registrazione callback AI DMA...");
     g_Memory.onAiDma = [](const int16_t* samples, uint32_t sampleCount, uint32_t sampleRate) {
+        // Diagnostica PCM: buffer guest big-endian, coppie [R, L] per frame.
+        double sumSq = 0.0;
+        uint32_t peak = 0, nonzero = 0;
+        for (uint32_t i = 0; i < sampleCount; ++i) {
+            const int16_t sv = (int16_t)WII_BYTESWAP16((uint16_t)samples[i]);
+            const int32_t a = sv < 0 ? -(int32_t)sv : (int32_t)sv;
+            if ((uint32_t)a > peak) peak = (uint32_t)a;
+            if (sv != 0) ++nonzero;
+            sumSq += (double)sv * (double)sv;
+        }
+        const uint64_t nDma = g_AiDmaCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        g_AiDmaSamples.fetch_add(sampleCount, std::memory_order_relaxed);
+        g_AiDmaNonZero.fetch_add(nonzero, std::memory_order_relaxed);
+        if (peak > g_AiDmaPeak.load(std::memory_order_relaxed)) g_AiDmaPeak.store(peak, std::memory_order_relaxed);
+        g_AiDmaSumSq.store(g_AiDmaSumSq.load(std::memory_order_relaxed) + sumSq, std::memory_order_relaxed);
+        if (nDma <= 4 || (nDma % 64) == 0) {
+            const double rms = sampleCount ? std::sqrt(sumSq / (double)sampleCount) : 0.0;
+            char b[256];
+            snprintf(b, sizeof(b),
+                "[AIDMA] n=%llu samples=%u rate=%u peak=%u rms=%.1f nz=%u/%u firstR=%d firstL=%d",
+                (unsigned long long)nDma, sampleCount, sampleRate, peak, rms, nonzero, sampleCount,
+                sampleCount > 0 ? (int)(int16_t)WII_BYTESWAP16((uint16_t)samples[0]) : 0,
+                sampleCount > 1 ? (int)(int16_t)WII_BYTESWAP16((uint16_t)samples[1]) : 0);
+            Log(b);
+        }
         // AI_VOL: byte basso = L, byte alto = R (0xFF = pieno). aiVol==0 non
         // scritto dal gioco: trattato come unity per non azzerare titoli/homebrew.
         float gainL = 1.0f, gainR = 1.0f;
@@ -476,6 +507,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         const ULONGLONG powerDeadline = g_StmPowerDeadlineMs.load();
         if (powerDeadline != 0 && GetTickCount64() >= powerDeadline) {
             Log("[STM] Timeout attesa shutdown ospite; chiusura runtime.");
+            g_IsRunning = false;
+            break;
+        }
+        if (g_Memory.guestExitRequested.load(std::memory_order_acquire)) {
+            Log("[EXIT] Uscita ospite richiesta: chiusura runtime.");
             g_IsRunning = false;
             break;
         }
@@ -832,8 +868,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                 }
                 return stk;
             };
-            Log("[HEARTBEAT] PC=" + HexStr(g_GameContext.pc) + " FB=" + HexStr(g_Memory.currentFramebufferAddress) +
+            Log("[HEARTBEAT] PC=" + HexStr(g_GameContext.pc) + " LR=" + HexStr(g_GameContext.lr) +
+                " r3=" + HexStr(g_GameContext.r[3]) + " FB=" + HexStr(g_Memory.currentFramebufferAddress) +
                 " nonBlack=" + std::to_string(nonBlackPixels) + " curTh=" + HexStr(curTh) +
+                " vq=" + HexStr(g_Memory.Read32(0x801B5834u)) +
+                " rc=" + HexStr(g_Memory.Read32(0x801B583Cu)) +
+                " qu=" + HexStr(g_Memory.Read32(0x801B57F0u)) + ":" + HexStr(g_Memory.Read32(0x801B57F4u)) +
                 " fifoSz=" + std::to_string(g_Memory.gx.fifoStream.size() - g_Memory.gx.fifoReadPos) +
                 " peSr=" + HexStr(g_Memory.gx.peStatus) + " stack=" + WalkStack(g_GameContext.r[1]));
         }
@@ -861,6 +901,28 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     Log("[PHASE 8/9] Arresto input...");
     g_Input.Shutdown();
     Log("[INPUT] Input arrestato");
+    {
+        const uint64_t aiN = g_AiDmaCount.load(std::memory_order_relaxed);
+        const uint64_t aiS = g_AiDmaSamples.load(std::memory_order_relaxed);
+        const uint64_t aiNz = g_AiDmaNonZero.load(std::memory_order_relaxed);
+        const uint64_t aiPk = g_AiDmaPeak.load(std::memory_order_relaxed);
+        const double aiSq = g_AiDmaSumSq.load(std::memory_order_relaxed);
+        const double aiRms = aiS ? std::sqrt(aiSq / (double)aiS) : 0.0;
+        Log("[DSPSTAT] bootSync=" + std::to_string(g_Memory.dspBootSyncCount) +
+            " initTok=" + std::to_string(g_Memory.dspInitTokenCount) +
+            " axResume=" + std::to_string(g_Memory.dspResumeCount) +
+            " asndCmd=" + std::to_string(g_Memory.dspAsndCmdCount) +
+            " replyDeliv=" + std::to_string(g_Memory.dspReplyDeliveredCount) +
+            " csr=" + HexStr(g_Memory.dspCsr) +
+            " asndMode=" + std::to_string(g_Memory.dspAsndMode ? 1 : 0) +
+            " repliesPending=" + std::to_string(g_Memory.dspAsndReplies.size()) +
+            " outMails=" + std::to_string(g_Memory.dspOutMails.size()) +
+            " aiDma=" + std::to_string(aiN) +
+            " aiSamples=" + std::to_string(aiS) +
+            " aiNz=" + std::to_string(aiNz) +
+            " aiPeak=" + std::to_string(aiPk) +
+            " aiRms=" + std::to_string(aiRms));
+    }
     Log("[PHASE 8/9] Arresto audio...");
     g_Audio.Shutdown();
     Log("[PHASE 9/9] Chiusura completata con successo.");

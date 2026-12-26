@@ -42,7 +42,7 @@ HOOKS = {
     "wpad_d":          0x80007904,
     "ipc_a":           0x8001C5E0,
     "ipc_b":           0x8001C57C,
-    "ipc_init":        0x8001D5EC,
+    "si_init":         0x8001D5EC,
     "dsp_init":        0x8001B744,
     "sys_init":        0x8001B8FC,
     "memalign":        0x80032D44,

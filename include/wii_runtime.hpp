@@ -4,11 +4,14 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <csetjmp>
 #include <cmath>
 #include <string>
 #include <deque>
@@ -74,6 +77,7 @@ public:
     bool frameReady = false;
     std::atomic<uint64_t> xfbSeq{0};
     std::atomic<uint16_t> wpadButtons{0};
+    std::atomic<bool> guestExitRequested{false}; // exit() ospite: il main loop chiude il runtime
     uint32_t arenaLo = 0x80130000;   // inizio arena MEM1 libera (dopo il bss del DOL)
 
     // Dimensioni XFB correnti (aggiornate dinamicamente da VI/GX; YUYV 4:2:2, 2 byte per pixel)
@@ -101,6 +105,27 @@ public:
     uint64_t aiDmaStartTb = 0;
     uint64_t aiDmaReadyTb = 0;
     uint64_t aiDmaPeriodTb = 182250ULL;
+    struct DspAsndReply { uint32_t value; uint64_t readyTb; };
+    std::deque<DspAsndReply> dspAsndReplies;
+    bool dspAsndMode = false;
+    bool dspAsndExpectVect = false;
+    uint32_t dspAsndVectPhys = 0;
+    uint16_t dspAsndReg[32] = {};
+    uint16_t dspAsndSamp[16] = {};
+    uint16_t dspAsndSnd[2048] = {};
+    uint16_t dspAsndReturn = 4;
+    uint32_t dspBootSyncCount = 0;
+    uint32_t dspInitTokenCount = 0;
+    uint32_t dspResumeCount = 0;
+    uint32_t dspReplyDeliveredCount = 0;
+    uint32_t dspAsndCmdCount = 0;
+    uint32_t dspAxResumeCount = 0;
+    uint32_t dspMailLogCount = 0;
+    uint32_t dspCmdLogCount = 0;
+    uint32_t dspStructLogCount = 0;
+    uint32_t dspCsrLogCount = 0;
+    uint32_t dspReplyLogCount = 0;
+    uint32_t dspMixLogCount = 0;
     std::function<void(const int16_t*, uint32_t, uint32_t)> onAiDma; // campioni, conteggio, sample rate AI
     uint32_t ipcPpcMsg = 0;
     uint32_t ipcArmMsg = 0;
@@ -116,6 +141,9 @@ public:
     uint32_t decStartVal = 0xFFFFFFFFu;
     bool     decArmed = false;
     uint32_t pollCounter = 0;
+    struct TempThrDiag { uint64_t pumps = 0; uint32_t lastPc = 0; uint32_t switches = 0; };
+    std::unordered_map<uint32_t, TempThrDiag> tempThrDiag;
+    uint64_t tempThrLastLogTb = 0;
     uint32_t diagLogCount = 0;
     int32_t  diFd = -1;
     struct DelayedIpcReply { uint32_t msgAddr; uint64_t readyTb; };
@@ -239,7 +267,7 @@ public:
         if (((siComCsr & 0xC0000000u) == 0xC0000000u) || ((siComCsr & 0x18000000u) == 0x18000000u)) {
             sr |= 0x00000008u; // PI_SI (TCINT | RDSTINT masked)
         }
-        if (HwIrqEnabled() && ((dspCsr & 0x0088u) || ((dspCsr & 0x0060u) == 0x0060u))) sr |= 0x00000040u; // PI_DSP (AIDINT/DSPINT/masked ARINT)
+        if (HwIrqEnabled() && ((((dspCsr >> 1) & dspCsr) & 0x00A8u) != 0u)) sr |= 0x00000040u; // PI_DSP (AI/DSP/AR interrupt & mask)
         return sr;
     }
 
@@ -252,6 +280,7 @@ public:
         bool hasSavedFpu = false;
         PairedSingle fpr[32]{};
         uint32_t fpscr = 0;
+        bool suspendedInIrq = false; // tuxedo: fiber sospeso dentro un dispatch IRQ (stack host integro)
     };
     void SaveFiberFpu(uint32_t tid, const PPCContext* c) {
         if (tid == 0 || !c) return;
@@ -270,6 +299,8 @@ public:
     }
     LPVOID bootFiber = nullptr;
     LPVOID idleFiber = nullptr;
+    std::jmp_buf bootFiberJmp;
+    std::unordered_map<LPVOID, std::jmp_buf*> fiberJmpBufs;
     uint32_t activeGuestThread = 0;
     // true quando un DOL e' stato caricato: gli IRQ hardware (VI retrace, decrementer,
     // IPC) vanno consegnati anche senza disco, altrimenti VIDEO_WaitVSync non ritorna mai.
@@ -278,7 +309,10 @@ public:
     uint64_t lastSpinPumpTb = 0;
     uint32_t pendingFiberStartPc = 0;
     bool deliveringIrq = false;
+    uint32_t deliveringIrqPc = 0; // tuxedo: PC salvato in srr0 all'ingresso della prelazione IRQ
     bool rfiUnwind = false;
+    bool inSystemCall = false;
+    uint32_t syscallReturnPc = 0;
     bool wokeFromIdle = false;
     uint32_t wokeResumePc = 0;
     uint32_t idleResumePc = 0;
@@ -286,7 +320,24 @@ public:
     std::unordered_map<uint32_t, LPVOID> switchedContexts;
     uint32_t activeSwitchedContext = 0;
 
+    // Watchpoint diagnostico (temporaneo): intercetta scritture su indirizzi guest.
+    static constexpr int kMaxWatchAddrs = 32;
+    uint32_t watchAddrs[kMaxWatchAddrs] = {};
+    int watchAddrCount = 0;
+    bool watchActive = false;
+    int watchLogBudget = 0;
+    void AddWatch(uint32_t addr) {
+        if (watchAddrCount < kMaxWatchAddrs) {
+            watchAddrs[watchAddrCount++] = addr & ~3u;
+            watchActive = true;
+            watchLogBudget = 200;
+        }
+    }
+    void WatchWrite(uint32_t addr, uint32_t val, int width);
+
     void SwitchGuestContext(PPCContext* ctx);
+    inline void ResumeCurrentFiberFromGuestContext();
+    inline void RunResumedFiberLoop(PPCContext* ctx);
 
     void EnsureBootFiber() {
         if (!bootFiber) {
@@ -314,17 +365,7 @@ public:
         siPadInput[0].connected = true;
     }
 
-    void Reset() {
-        std::memset(mmioStore, 0, sizeof(mmioStore));
-        currentFramebufferAddress = 0;
-        frameReady = false;
-        xfbSeq = 0;
-        wpadButtons.store(0, std::memory_order_relaxed);
-        xfbWidth = 640;
-        xfbHeight = 480;
-        xfbChangeLogCount = 0;
-        // ARINT is raised when a DMA completes, never at reset.
-        dspCsr = disc.isOpen ? 0x0004u : 0u;
+    void ResetDspOperationalState(bool clearCounters) {
         dspDmaDone = false;
         dspMailReady = false;
         dspOutMails.clear();
@@ -337,13 +378,50 @@ public:
         dspInitReadyTb = 0;
         dspResumeArmed = false;
         dspResumeReadyTb = 0;
+        dspAsndReplies.clear();
+        dspAsndMode = false;
+        dspAsndExpectVect = false;
+        dspAsndVectPhys = 0;
+        std::memset(dspAsndReg, 0, sizeof(dspAsndReg));
+        std::memset(dspAsndSamp, 0, sizeof(dspAsndSamp));
+        std::memset(dspAsndSnd, 0, sizeof(dspAsndSnd));
+        dspAsndReturn = 4;
+        if (clearCounters) {
+            dspBootSyncCount = 0;
+            dspInitTokenCount = 0;
+            dspResumeCount = 0;
+            dspReplyDeliveredCount = 0;
+            dspAsndCmdCount = 0;
+            dspAxResumeCount = 0;
+            dspMailLogCount = 0;
+            dspCmdLogCount = 0;
+            dspStructLogCount = 0;
+            dspCsrLogCount = 0;
+            dspReplyLogCount = 0;
+            dspMixLogCount = 0;
+        }
+    }
+
+    void Reset() {
+        std::memset(mmioStore, 0, sizeof(mmioStore));
+        currentFramebufferAddress = 0;
+        frameReady = false;
+        xfbSeq = 0;
+        wpadButtons.store(0, std::memory_order_relaxed);
+        guestExitRequested.store(false, std::memory_order_relaxed);
+        xfbWidth = 640;
+        xfbHeight = 480;
+        xfbChangeLogCount = 0;
+        // ARINT is raised when a DMA completes, never at reset.
+        dspCsr = disc.isOpen ? 0x0004u : 0u;
+        ResetDspOperationalState(true);
         aiDmaArmed = false;
         aiDmaStartTb = 0;
         aiDmaReadyTb = 0;
         aiDmaPeriodTb = 182250ULL;
         ipcPpcMsg = 0;
         ipcArmMsg = 0;
-        ipcCtrl = disc.isOpen ? 0u : 0x00000036u;
+        ipcCtrl = 0u;
         ipcProcessedMsg = 0;
         pendingIpcReplies.clear();
         delayedIpcReplies.clear();
@@ -380,7 +458,9 @@ public:
         piIntSr = 0;
         piIntMr = 0;
         hwIrqFlag = 0;
-        hwIrqMask = 0;
+        // Su Hollywood PPCIRQMASK parte con il bit IPC_BROADWAY (bit 30) abilitato
+        // (Dolphin WiiIPC::InitState: m_ppc_irq_masks |= INT_CAUSE_IPC_BROADWAY).
+        hwIrqMask = 0x40000000u;
         lastViTbTicks = GetTimeBaseTicks();
         viBeamEpochTb = 0;
         decStartTb = 0;
@@ -389,12 +469,24 @@ public:
         pollCounter = 0;
         activeGuestThread = 0;
         deliveringIrq = false;
+        deliveringIrqPc = 0;
+        rfiUnwind = false;
+        inSystemCall = false;
+        syscallReturnPc = 0;
+        wokeFromIdle = false;
+        wokeResumePc = 0;
+        idleResumePc = 0;
+        pendingFiberStartPc = 0;
+        fiberJmpBufs.clear();
         fibers.clear();
         for (const auto& entry : switchedContexts) {
             if (entry.second != bootFiber && (!IsThreadAFiber() || entry.second != GetCurrentFiber())) DeleteFiber(entry.second);
         }
         switchedContexts.clear();
         activeSwitchedContext = 0;
+        watchAddrCount = 0;
+        watchActive = false;
+        watchLogBudget = 0;
         ResetSi();
         gx.ResetState();
         jit.Reset();
@@ -673,10 +765,12 @@ public:
                 Write32(0x80003108, 0x01800000u);
                 Write32(0x80003118, 0x04000000u);
                 Write32(0x8000311C, 0x04000000u);
-                Write32(0x80003120, 0x90000000u);
-                Write32(0x80003124, 0x93400000u);
-                Write32(0x80003128, 0x933E0000u);
-                Write32(0x80003130, 0x933E0000u);
+                Write32(0x80003120, 0x90000000u);  // MEM2 usable start
+                Write32(0x80003124, 0x90000800u);  // MEM2 ArenaLo (deve essere < ArenaHi)
+                Write32(0x80003128, 0x933E0000u);  // MEM2 ArenaHi
+                Write32(0x8000312C, 0x935E0000u);  // MEM2 usable end
+                Write32(0x80003130, 0x933E0000u);  // IPCBufferLo
+                Write32(0x80003134, 0x93400000u);  // IPCBufferHi (128 KB IPC buffer)
                 Log("[RUNTIME] Low-memory: struct OS 0x80003100 scritta");
             } else {
                 Log("[RUNTIME] Low-memory: struct OS 0x80003100 sovrapposta al DOL, salto");
@@ -781,8 +875,15 @@ public:
         return Read32Slow(addr);
     }
 
+    // libogc devkitPro 3.x (tuxedo): il vettore IRQ a 0x80000500 e' la copia di
+    // PPCExcptEntryGeneral e inizia con "mtsprg0 r11; mtsprg1 r12".
+    bool IsTuxedoKernel() {
+        return Read32(0x80000500u) == 0x7D7043A6u && Read32(0x80000504u) == 0x7D9143A6u;
+    }
+
     WII_FORCEINLINE void Write32(uint32_t addr, uint32_t val) {
         if ((addr - 0x80000000u) < MEM1_SIZE) {
+            if (watchActive) WatchWrite(addr, val, 4);
             uint32_t offset = addr - 0x80000000u;
             if (offset == 0x000000E4u) MaybeBootstrapBootFiber(val);
             *reinterpret_cast<uint32_t*>(mem1 + offset) = WII_BYTESWAP32(val);
@@ -790,6 +891,7 @@ public:
             return;
         }
         if ((addr - 0x90000000u) < MEM2_SIZE) {
+            if (watchActive) WatchWrite(addr, val, 4);
             uint32_t offset = addr - 0x90000000u;
             *reinterpret_cast<uint32_t*>(mem2 + offset) = WII_BYTESWAP32(val);
             jit.InvalidateMem2OffsetFast(offset);
@@ -810,12 +912,14 @@ public:
 
     WII_FORCEINLINE void Write16(uint32_t addr, uint16_t val) {
         if ((addr - 0x80000000u) < MEM1_SIZE) {
+            if (watchActive) WatchWrite(addr, val, 2);
             uint32_t offset = addr - 0x80000000u;
             *reinterpret_cast<uint16_t*>(mem1 + offset) = WII_BYTESWAP16(val);
             jit.InvalidateMem1OffsetFast(offset);
             return;
         }
         if ((addr - 0x90000000u) < MEM2_SIZE) {
+            if (watchActive) WatchWrite(addr, val, 2);
             uint32_t offset = addr - 0x90000000u;
             *reinterpret_cast<uint16_t*>(mem2 + offset) = WII_BYTESWAP16(val);
             jit.InvalidateMem2OffsetFast(offset);
@@ -836,12 +940,14 @@ public:
 
     WII_FORCEINLINE void Write8(uint32_t addr, uint8_t val) {
         if ((addr - 0x80000000u) < MEM1_SIZE) {
+            if (watchActive) WatchWrite(addr, val, 1);
             uint32_t offset = addr - 0x80000000u;
             mem1[offset] = val;
             jit.InvalidateMem1OffsetFast(offset);
             return;
         }
         if ((addr - 0x90000000u) < MEM2_SIZE) {
+            if (watchActive) WatchWrite(addr, val, 1);
             uint32_t offset = addr - 0x90000000u;
             mem2[offset] = val;
             jit.InvalidateMem2OffsetFast(offset);
@@ -1105,8 +1211,8 @@ public:
         if (addr == 0xCC003000) return ComputePiIntSr() | (ios.IsStmResetHeld() ? 0u : 0x00010000u);
         if (addr == 0xCC003004) return piIntMr;
 
-        // Audio Interface Registers (0xCD006C00..0C on Wii)
-        if (disc.isOpen && (addr & 0xFFFFFFF0u) == 0xCD006C00u) {
+        // Audio Interface Registers (0xCD006C00..0C on Wii, sempre AI anche in modalita DOL)
+        if ((addr & 0xFFFFFFF0u) == 0xCD006C00u) {
             if (addr == 0xCD006C00u) return aiCtrl;
             if (addr == 0xCD006C04u) return aiVol;
             if (addr == 0xCD006C08u) {
@@ -1117,12 +1223,12 @@ public:
             return 0;
         }
 
-        // Hollywood IPC Registers (0xCD000000..0C, 0xCD800000..0C, legacy 0xCD006C00..0C per !disc.isOpen)
-        if (addr == 0xCD000000 || addr == 0xCD800000 || (!disc.isOpen && addr == 0xCD006C00)) return ipcPpcMsg;
-        if (addr == 0xCD000004 || addr == 0xCD800004 || (!disc.isOpen && addr == 0xCD006C04)) {
-            return disc.isOpen ? ipcCtrl : ((ipcCtrl & ~0x09u) | 0x00000036u);
+        // Hollywood IPC Registers (0xCD000000..0C, 0xCD800000..0C)
+        if (addr == 0xCD000000 || addr == 0xCD800000) return ipcPpcMsg;
+        if (addr == 0xCD000004 || addr == 0xCD800004) {
+            return ipcCtrl;
         }
-        if (addr == 0xCD000008 || addr == 0xCD800008 || (!disc.isOpen && addr == 0xCD006C08)) {
+        if (addr == 0xCD000008 || addr == 0xCD800008) {
             if (ipcArmMsg != 0) return ipcArmMsg;
             static uint32_t s_ipc_ack = 0;
             s_ipc_ack ^= 0x00000001u;
@@ -1130,7 +1236,7 @@ public:
         }
         if (addr == 0xCD000030 || addr == 0xCD800030) return hwIrqFlag;
         if (addr == 0xCD000034 || addr == 0xCD800034) return hwIrqMask;
-        if (addr == 0xCD00000C || addr == 0xCD80000C || (!disc.isOpen && addr == 0xCD006C0C)) return 0x00000036u;
+        if (addr == 0xCD00000C || addr == 0xCD80000C) return 0x00000036u;
         if ((addr & 0xFE00FF00u) == 0xCC006400u) return HandleSiRead(addr, width);
         return mmioStore[(addr & 0xFFFF) >> 1];
     }
@@ -1264,6 +1370,741 @@ public:
             }
         }
         RecordWg();
+    }
+
+    // Esegue l'ucode mixer ASND (dsp_mixer.s) con stato registro fresco per comando.
+    inline void AsndRunMixer() {
+        uint16_t ar[4] = {0, 0, 0, 0};
+        uint16_t ix[4] = {0, 0, 0, 0};
+        uint16_t wr[4] = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu};
+        uint16_t st[4] = {0, 0, 0, 0};
+        uint16_t axl[2] = {0, 0};
+        uint16_t axh[2] = {0, 0};
+        uint64_t acVal[2] = {0, 0};
+        uint32_t sr = 0x2000u; // s16 + clr15 + m0
+        uint16_t prodL = 0, prodM = 0, prodH = 0, prodM2 = 0;
+
+        auto getAC = [&](int r) -> int64_t { return (int64_t)acVal[r]; };
+        auto setAC = [&](int r, int64_t v) { acVal[r] = (uint64_t)DspS40(v); };
+        auto getACL = [&](int r) -> uint16_t { return (uint16_t)(acVal[r] & 0xFFFFu); };
+        auto getACM = [&](int r) -> uint16_t { return (uint16_t)((acVal[r] >> 16) & 0xFFFFu); };
+        auto setACL = [&](int r, uint16_t v) { acVal[r] = (acVal[r] & ~0xFFFFULL) | (uint64_t)v; };
+        auto setACM = [&](int r, uint16_t v) { acVal[r] = (acVal[r] & ~0xFFFF0000ULL) | ((uint64_t)v << 16); };
+
+        auto readReg = [&](int reg) -> uint16_t {
+            reg &= 0x1F;
+            if (reg <= 3) return ar[reg];
+            if (reg <= 7) return ix[reg - 4];
+            if (reg <= 11) return wr[reg - 8];
+            if (reg <= 0x0F) return st[reg - 0x0C];
+            if (reg == 0x10) return (uint16_t)(acVal[0] >> 32);
+            if (reg == 0x11) return (uint16_t)(acVal[1] >> 32);
+            if (reg == 0x13) return (uint16_t)(sr & 0xFFFFu);
+            if (reg == 0x14) return prodL;
+            if (reg == 0x15) return prodM;
+            if (reg == 0x16) return prodH;
+            if (reg == 0x17) return prodM2;
+            if (reg == 0x18) return axl[0];
+            if (reg == 0x19) return axl[1];
+            if (reg == 0x1A) return axh[0];
+            if (reg == 0x1B) return axh[1];
+            if (reg == 0x1C) return getACL(0);
+            if (reg == 0x1D) return getACL(1);
+            if (reg == 0x1E) {
+                if (sr & 0x4000u) {
+                    int64_t a = getAC(0);
+                    if (a != (int64_t)(int32_t)a) return a > 0 ? 0x7FFFu : 0x8000u;
+                }
+                return getACM(0);
+            }
+            if (reg == 0x1F) {
+                if (sr & 0x4000u) {
+                    int64_t a = getAC(1);
+                    if (a != (int64_t)(int32_t)a) return a > 0 ? 0x7FFFu : 0x8000u;
+                }
+                return getACM(1);
+            }
+            return 0;
+        };
+        auto writeReg = [&](int reg, uint16_t val) {
+            reg &= 0x1F;
+            if (reg <= 3) { ar[reg] = val; return; }
+            if (reg <= 7) { ix[reg - 4] = val; return; }
+            if (reg <= 11) { wr[reg - 8] = val; return; }
+            if (reg <= 0x0F) { st[reg - 0x0C] = val; return; }
+            if (reg == 0x10 || reg == 0x11) {
+                int r = reg - 0x10;
+                uint32_t h = (uint32_t)(int32_t)(int8_t)(val & 0xFFu);
+                acVal[r] = (acVal[r] & 0xFFFFFFFFULL) | ((uint64_t)h << 32);
+                return;
+            }
+            if (reg == 0x13) { sr = (uint32_t)(val & ~0x0100u); return; }
+            if (reg == 0x14) { prodL = val; return; }
+            if (reg == 0x15) { prodM = val; return; }
+            if (reg == 0x16) { prodH = (uint16_t)(val & 0xFFu); return; }
+            if (reg == 0x17) { prodM2 = val; return; }
+            if (reg == 0x18) { axl[0] = val; return; }
+            if (reg == 0x19) { axl[1] = val; return; }
+            if (reg == 0x1A) { axh[0] = val; return; }
+            if (reg == 0x1B) { axh[1] = val; return; }
+            if (reg == 0x1C) { setACL(0, val); return; }
+            if (reg == 0x1D) { setACL(1, val); return; }
+            if (reg == 0x1E || reg == 0x1F) {
+                int r = reg - 0x1E;
+                setACM(r, val);
+                if (sr & 0x4000u) {
+                    uint32_t h = (uint32_t)(int32_t)(int16_t)val;
+                    acVal[r] = (acVal[r] & 0xFFFF0000ULL) | ((uint64_t)h << 32);
+                }
+                return;
+            }
+        };
+
+        auto dmemRead = [&](uint16_t addr) -> uint16_t {
+            if (addr >= 0x10u && addr < 0x30u) return dspAsndReg[addr - 0x10u];
+            if (addr >= 0x34u && addr < 0x44u) return dspAsndSamp[addr - 0x34u];
+            if (addr >= 0x54u && addr < 0x854u) return dspAsndSnd[addr - 0x54u];
+            return 0;
+        };
+        auto dmemWrite = [&](uint16_t addr, uint16_t v) {
+            if (addr >= 0x10u && addr < 0x30u) { dspAsndReg[addr - 0x10u] = v; return; }
+            if (addr >= 0x34u && addr < 0x44u) { dspAsndSamp[addr - 0x34u] = v; return; }
+            if (addr >= 0x54u && addr < 0x854u) { dspAsndSnd[addr - 0x54u] = v; return; }
+            if (addr == 0x0002u) dspAsndReturn = v;
+        };
+
+        auto updSR64 = [&](int64_t value, bool carry, bool overflow) {
+            sr &= ~0x003Fu;
+            if (carry) sr |= 0x0001u;
+            if (overflow) sr |= 0x0082u;
+            if (value == 0) sr |= 0x0004u;
+            if (value < 0) sr |= 0x0008u;
+            if (value != (int64_t)(int32_t)value) sr |= 0x0010u;
+            int64_t top = value & 0xC0000000LL;
+            if (top == 0 || top == 0xC0000000LL) sr |= 0x0020u;
+        };
+        auto updSR16 = [&](int16_t value, bool carry, bool overflow, bool overS32) {
+            sr &= ~0x003Fu;
+            if (carry) sr |= 0x0001u;
+            if (overflow) sr |= 0x0082u;
+            if (value == 0) sr |= 0x0004u;
+            if (value < 0) sr |= 0x0008u;
+            if (overS32) sr |= 0x0010u;
+            uint16_t uv = (uint16_t)value;
+            if ((uv >> 14) == 0u || (uv >> 14) == 3u) sr |= 0x0020u;
+        };
+        auto isOverflow = [](int64_t a, int64_t b, int64_t res) -> bool { return (((a ^ res) & (b ^ res)) < 0); };
+        auto updSR64Add = [&](int64_t a, int64_t b, int64_t res) { updSR64(res, (uint64_t)a > (uint64_t)res, isOverflow(a, b, res)); };
+        auto updSR64Sub = [&](int64_t a, int64_t b, int64_t res) { updSR64(res, (uint64_t)a >= (uint64_t)res, isOverflow(a, -b, res)); };
+        auto checkCond = [&](int cc) -> bool {
+            bool carry = (sr & 0x01u) != 0, over = (sr & 0x02u) != 0, zero = (sr & 0x04u) != 0;
+            bool sign = (sr & 0x08u) != 0, over32 = (sr & 0x10u) != 0, top2 = (sr & 0x20u) != 0;
+            bool lz = (sr & 0x40u) != 0;
+            bool less = (over != sign);
+            bool condB = (!(over32 || top2)) || zero;
+            switch (cc & 0xF) {
+                case 0x0: return !less;
+                case 0x1: return less;
+                case 0x2: return !less && !zero;
+                case 0x3: return less || zero;
+                case 0x4: return !zero;
+                case 0x5: return zero;
+                case 0x6: return !carry;
+                case 0x7: return carry;
+                case 0x8: return !over32;
+                case 0x9: return over32;
+                case 0xA: return !condB;
+                case 0xB: return condB;
+                case 0xC: return !lz;
+                case 0xD: return lz;
+                case 0xE: return over;
+                default: return true;
+            }
+        };
+
+        auto clrAcc = [&](int r) { setAC(r, 0); updSR64(0, false, false); };
+        auto tstAcc = [&](int r) { updSR64(getAC(r), false, false); };
+        auto andfAcc = [&](int r, uint16_t imm) { if ((getACM(r) & imm) == 0u) sr |= 0x40u; else sr &= ~0x40u; };
+        auto andcfAcc = [&](int r, uint16_t imm) { if ((getACM(r) & imm) == imm) sr |= 0x40u; else sr &= ~0x40u; };
+        auto isOverS32 = [&](int r) { int64_t a = getAC(r); return a != (int64_t)(int32_t)a; };
+        auto andiAcc = [&](int r, uint16_t imm) {
+            uint16_t m = (uint16_t)(getACM(r) & imm);
+            setACM(r, m);
+            updSR16((int16_t)m, false, false, isOverS32(r));
+        };
+        auto xoriAcc = [&](int r, uint16_t imm) {
+            uint16_t m = (uint16_t)(getACM(r) ^ imm);
+            setACM(r, m);
+            updSR16((int16_t)m, false, false, isOverS32(r));
+        };
+        auto lslAcc = [&](int r, int sh) {
+            uint64_t acc = (uint64_t)getAC(r);
+            acc <<= sh;
+            setAC(r, (int64_t)acc);
+            updSR64(getAC(r), false, false);
+        };
+        auto lsrAcc = [&](int r, int sh) {
+            uint64_t acc = ((uint64_t)getAC(r)) & 0xFFFFFFFFFFULL;
+            acc >>= sh;
+            setAC(r, (int64_t)acc);
+            updSR64(getAC(r), false, false);
+        };
+        auto asrAcc = [&](int r, int sh) {
+            int64_t acc = getAC(r) >> sh;
+            setAC(r, acc);
+            updSR64(getAC(r), false, false);
+        };
+        auto addAcc = [&](int d) {
+            int64_t a = getAC(d), b = getAC(1 - d);
+            setAC(d, a + b);
+            updSR64Add(a, b, getAC(d));
+        };
+        auto subAcc = [&](int d) {
+            int64_t a = getAC(d), b = getAC(1 - d);
+            setAC(d, a - b);
+            updSR64Sub(a, b, getAC(d));
+        };
+        auto addaxlAcc = [&](int d, int s) {
+            int64_t a = getAC(d);
+            int64_t ax = (int64_t)(uint16_t)axl[s];
+            setAC(d, (int64_t)((uint64_t)a + (uint64_t)ax));
+            updSR64Add(a, ax, getAC(d));
+        };
+        auto decmAcc = [&](int d) {
+            int64_t a = getAC(d);
+            setAC(d, a - 0x10000);
+            updSR64Sub(a, 0x10000, getAC(d));
+        };
+        auto addiAcc = [&](int d, uint16_t imm16) {
+            int64_t imm = ((int64_t)(int16_t)imm16) * 65536;
+            int64_t a = getAC(d);
+            setAC(d, a + imm);
+            updSR64Add(a, imm, getAC(d));
+        };
+        auto cmpiAcc = [&](int r, uint16_t imm16) {
+            int64_t imm = ((int64_t)(int16_t)imm16) * 65536;
+            int64_t a = getAC(r);
+            int64_t res = DspS40(a - imm);
+            updSR64Sub(a, imm, res);
+        };
+        auto cmpAcc = [&]() {
+            int64_t a = getAC(0), b = getAC(1);
+            int64_t res = DspS40(a - b);
+            updSR64Sub(a, b, res);
+        };
+        auto movaxAcc = [&](int d, int s) {
+            uint32_t u = ((uint32_t)axh[s] << 16) | axl[s];
+            int64_t v = (int64_t)(int32_t)u;
+            setAC(d, v);
+            updSR64(v, false, false);
+        };
+        auto setLongProduct = [&](int64_t v) {
+            uint64_t u = (uint64_t)v & 0xFFFFFFFFFFULL;
+            prodL = (uint16_t)u;
+            prodM = (uint16_t)(u >> 16);
+            prodH = (uint16_t)((u >> 32) & 0xFFu);
+            prodM2 = (uint16_t)(u >> 48);
+        };
+        auto getLongProduct = [&]() -> int64_t {
+            int64_t v = (int64_t)(int8_t)(uint8_t)prodH;
+            v *= 4294967296LL;
+            int64_t low = (int64_t)prodM + (int64_t)prodM2;
+            low *= 65536;
+            low |= (int64_t)prodL;
+            return v + low;
+        };
+        auto mulAcc = [&](int s) {
+            int64_t p = (int64_t)(int16_t)axh[s] * (int64_t)(int16_t)axl[s];
+            if (!(sr & 0x2000u)) p *= 2;
+            setLongProduct(p);
+        };
+        auto movpAcc = [&](int d) {
+            int64_t acc = getLongProduct();
+            setAC(d, acc);
+            updSR64(acc, false, false);
+        };
+
+        auto loadSmpAlign = [&]() {
+            writeReg(0x1C, ix[3]); // mrr ACL0, IX3
+            lsrAcc(0, 5);
+            lslAcc(0, 5);
+            AsndLoadSamp(ix[2], ix[3], true);
+            ar[2] = 0x34u;
+        };
+        auto changeBuffer = [&]() {
+            clrAcc(0);
+            writeReg(0x1E, dmemRead(0x10u + 22u));
+            writeReg(0x1C, dmemRead(0x10u + 23u));
+            dmemWrite(0x10u + 16u, readReg(0x1E));
+            dmemWrite(0x10u + 17u, readReg(0x1C));
+            writeReg(0x04, readReg(0x1E));
+            writeReg(0x05, readReg(0x1C));
+            writeReg(0x1E, dmemRead(0x10u + 20u));
+            writeReg(0x1C, dmemRead(0x10u + 21u));
+            dmemWrite(0x10u + 8u, readReg(0x1E));
+            dmemWrite(0x10u + 9u, readReg(0x1C));
+            writeReg(0x0A, readReg(0x1E));
+            writeReg(0x0B, readReg(0x1C));
+            writeReg(0x1E, dmemRead(0x10u + 18u));
+            writeReg(0x1C, dmemRead(0x10u + 19u));
+            dmemWrite(0x10u + 6u, readReg(0x1E));
+            dmemWrite(0x10u + 7u, readReg(0x1C));
+            dmemWrite(0x10u + 24u, readReg(0x1E));
+            dmemWrite(0x10u + 25u, readReg(0x1C));
+            writeReg(0x06, readReg(0x1E));
+            writeReg(0x07, readReg(0x1C));
+            writeReg(0x1F, dmemRead(0x10u + 5u));
+            andcfAcc(1, 0x0100u);
+            if (checkCond(0xD)) return; // retlz (SETLOOP)
+            uint16_t h0 = readReg(0x10);
+            dmemWrite(0x10u + 18u, h0);
+            dmemWrite(0x10u + 19u, h0);
+            dmemWrite(0x10u + 20u, h0);
+            dmemWrite(0x10u + 21u, h0);
+        };
+        auto storeDatasEnd = [&]() {
+            dmemWrite(0x10u + 6u, ix[2]);
+            dmemWrite(0x10u + 7u, ix[3]);
+            dmemWrite(0x10u + 13u, axh[0]);
+            dmemWrite(0x10u + 12u, axh[1]);
+        };
+
+        const int fmt = (int)(dspAsndReg[5] & 7u);
+
+        // start_main
+        writeReg(0x08, 48000u);
+        writeReg(0x1A, dmemRead(0x10u + 13u)); // AXH0 <- SMP_R
+        writeReg(0x1B, dmemRead(0x10u + 12u)); // AXH1 <- SMP_L
+        clrAcc(0);
+        writeReg(0x1E, dmemRead(0x10u + 5u)); // FLAGSL
+        andcfAcc(0, 0x0200u);
+        if (checkCond(0xD)) { // jlz end_main (PAUSE)
+            AsndStoreStruct();
+            QueueAsndReply(0xDCD10000u | dspAsndReturn);
+            if (dspMixLogCount < 8u) { ++dspMixLogCount; Log("[DSP] mixer pause vect=" + HexStr(dspAsndVectPhys) + " flags=" + HexStr((uint32_t)dspAsndReg[5])); }
+            return;
+        }
+        writeReg(0x1E, dmemRead(0x10u + 6u)); // ADDRH_SMP
+        writeReg(0x1C, dmemRead(0x10u + 7u)); // ADDRL_SMP
+        tstAcc(0);
+        if (checkCond(0x5)) { // addr == 0
+            writeReg(0x18, 4u);
+            dspAsndReturn = readReg(0x18);
+            changeBuffer();
+            tstAcc(0);
+            if (checkCond(0x5)) { // save_datas_end
+                storeDatasEnd();
+                AsndStoreStruct();
+                QueueAsndReply(0xDCD10000u | dspAsndReturn);
+                return;
+            }
+        }
+        writeReg(0x06, readReg(0x1E)); // IX2
+        writeReg(0x07, readReg(0x1C)); // IX3
+        writeReg(0x0A, dmemRead(0x10u + 8u)); // r0a = ADDREH
+        writeReg(0x0B, dmemRead(0x10u + 9u)); // r0b = ADDREL
+        ar[1] = 0x54u; // AR1 = MEM_SND
+        writeReg(0x18, 1024u); // AXL0 = NUM_SAMPLES
+
+        // delay section
+        clrAcc(0);
+        clrAcc(1);
+        writeReg(0x10, dmemRead(0x10u + 2u)); // ACH0 = DELAYH
+        writeReg(0x1E, dmemRead(0x10u + 3u)); // ACM0 = DELAYL
+        tstAcc(0);
+        if (!checkCond(0x5)) { // delay != 0
+            writeReg(0x1A, 0u);
+            writeReg(0x1B, 0u);
+            writeReg(0x1F, readReg(0x18)); // ACM1 = AXL0 (1024)
+            for (;;) {
+                ar[1] = (uint16_t)(ar[1] + 1u);
+                ar[1] = (uint16_t)(ar[1] + 1u);
+                decmAcc(1);
+                if (checkCond(0x5)) { // exit_delay1
+                    decmAcc(0);
+                    dmemWrite(0x10u + 2u, readReg(0x10));
+                    dmemWrite(0x10u + 3u, readReg(0x1E));
+                    writeReg(0x18, 0u);
+                    break;
+                }
+                decmAcc(0);
+                if (checkCond(0x5)) { // exit_delay2
+                    dmemWrite(0x10u + 2u, readReg(0x10));
+                    dmemWrite(0x10u + 3u, readReg(0x1E));
+                    writeReg(0x18, getACL(1));
+                    break;
+                }
+            }
+        }
+
+        // no_delay
+        loadSmpAlign();
+        writeReg(0x04, dmemRead(0x10u + 16u)); // IX0 = LEFT_VOLUME
+        writeReg(0x05, dmemRead(0x10u + 17u)); // IX1 = RIGHT_VOLUME
+        clrAcc(0);
+        writeReg(0x10, dmemRead(0x10u + 10u)); // ACH0 = FREQH
+        writeReg(0x1E, dmemRead(0x10u + 11u)); // ACM0 = FREQL
+        clrAcc(1);
+        writeReg(0x1F, readReg(0x08)); // ACM1 = 48000
+        cmpAcc();
+        const bool slowFetch = checkCond(0x2); // G: freq > 48000
+        const int mixCount = (int)readReg(0x18); // bloop AXL0
+
+        for (int si = 0; si < mixCount; ++si) {
+            // Mix right sample
+            writeReg(0x1C, dmemRead(ar[1]));
+            movaxAcc(1, 1);
+            lslAcc(0, 24);
+            asrAcc(0, 8);
+            addAcc(0);
+            cmpiAcc(0, 32767u);
+            if (checkCond(0x3)) {
+                cmpiAcc(0, 0x8000u);
+                if (checkCond(0x3)) writeReg(0x1E, 0x8000u);
+            } else {
+                writeReg(0x1E, 32767u);
+            }
+            dmemWrite(ar[1], readReg(0x1E));
+            ar[1] = (uint16_t)(ar[1] + 1u);
+
+            // Mix left sample
+            writeReg(0x1C, dmemRead(ar[1]));
+            movaxAcc(1, 0);
+            lslAcc(0, 24);
+            asrAcc(0, 8);
+            addAcc(0);
+            cmpiAcc(0, 32767u);
+            if (checkCond(0x3)) {
+                cmpiAcc(0, 0x8000u);
+                if (checkCond(0x3)) writeReg(0x1E, 0x8000u);
+            } else {
+                writeReg(0x1E, 32767u);
+            }
+            dmemWrite(ar[1], readReg(0x1E));
+            ar[1] = (uint16_t)(ar[1] + 1u);
+
+            // counter += freq; fetch only if S > 48000<<16 (or S < 0)
+            clrAcc(1);
+            writeReg(0x11, dmemRead(0x10u + 14u)); // COUNTERH
+            writeReg(0x1F, dmemRead(0x10u + 15u)); // COUNTERL
+            clrAcc(0);
+            writeReg(0x10, dmemRead(0x10u + 10u)); // FREQH
+            writeReg(0x1E, dmemRead(0x10u + 11u)); // FREQL
+            addAcc(1);
+            clrAcc(0);
+            writeReg(0x1E, readReg(0x08)); // 48000
+            cmpAcc();
+            if (!checkCond(0x6)) { // jrnc not taken
+                dmemWrite(0x10u + 14u, readReg(0x11));
+                dmemWrite(0x10u + 15u, readReg(0x1F));
+                continue;
+            }
+
+            bool goNewBuffer = false;
+            if (!slowFetch) {
+                // get_sample
+                subAcc(1);
+                dmemWrite(0x10u + 14u, readReg(0x11));
+                dmemWrite(0x10u + 15u, readReg(0x1F));
+                clrAcc(0);
+                writeReg(0x1E, ix[2]);
+                writeReg(0x1C, ix[3]);
+                writeReg(0x19, dmemRead(0x10u + 4u)); // AXL1 = FLAGSH
+                addaxlAcc(0, 1);
+                clrAcc(1);
+                writeReg(0x1F, readReg(0x0A));
+                writeReg(0x1D, readReg(0x0B));
+                cmpAcc();
+                if (checkCond(0x7)) { // jc get_new_buffer
+                    goNewBuffer = true;
+                } else {
+                    writeReg(0x06, readReg(0x1E));
+                    writeReg(0x07, readReg(0x1C));
+                }
+            } else {
+                // get_sample2
+                subAcc(1);
+                for (int guard = 0; ; ++guard) {
+                    if (guard > 100000) {
+                        if (dspMixLogCount < 8u) {
+                            ++dspMixLogCount;
+                            Log("[DSP] get_sample2 guard exceeded freq=" + HexStr(((uint32_t)dspAsndReg[10] << 16) | dspAsndReg[11]));
+                        }
+                        break;
+                    }
+                    clrAcc(0);
+                    writeReg(0x1E, ix[2]);
+                    writeReg(0x1C, ix[3]);
+                    writeReg(0x19, dmemRead(0x10u + 4u));
+                    addaxlAcc(0, 1);
+                    writeReg(0x06, readReg(0x1E));
+                    writeReg(0x07, readReg(0x1C));
+                    writeReg(0x1E, readReg(0x1C));
+                    andfAcc(0, 0x001Fu);
+                    if (checkCond(0xD)) loadSmpAlign();
+                    clrAcc(0);
+                    writeReg(0x1E, readReg(0x08));
+                    cmpAcc();
+                    if (!checkCond(0x3)) break; // jle get_sample2
+                }
+                dmemWrite(0x10u + 14u, readReg(0x11));
+                dmemWrite(0x10u + 15u, readReg(0x1F));
+                writeReg(0x1E, ix[2]);
+                writeReg(0x1C, ix[3]);
+                clrAcc(1);
+                writeReg(0x1F, readReg(0x0A));
+                writeReg(0x1D, readReg(0x0B));
+                cmpAcc();
+                if (checkCond(0x7)) goNewBuffer = true;
+            }
+
+            bool zeroSamples = false;
+            if (goNewBuffer) {
+                writeReg(0x18, 4u);
+                dspAsndReturn = readReg(0x18);
+                changeBuffer();
+                tstAcc(0);
+                if (checkCond(0x5)) { // jeq zero_samples
+                    zeroSamples = true;
+                } else {
+                    loadSmpAlign();
+                }
+            }
+            if (zeroSamples) {
+                writeReg(0x1A, 0u);
+                writeReg(0x1B, 0u);
+            } else {
+                // jump_load_smp_addr
+                acVal[0] = ((uint64_t)ix[3] << 16) | (uint64_t)ix[3];
+                asrAcc(0, 1);
+                andiAcc(0, 0x000Fu);
+                if (checkCond(0xD)) { // jeq jump_load_smp_dma
+                    AsndLoadSamp(ix[2], ix[3], false);
+                    ar[2] = 0x34u;
+                } else {
+                    addiAcc(0, 0x0034u);
+                    ar[2] = readReg(0x1E);
+                }
+                switch (fmt) {
+                    case 0: { // mono_8bits
+                        writeReg(0x1F, ix[3]);
+                        writeReg(0x1C, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        andfAcc(1, 0x0001u);
+                        if (checkCond(0xD)) lsrAcc(0, 8);
+                        lslAcc(0, 8);
+                        writeReg(0x1B, getACL(0));
+                        writeReg(0x1A, getACL(0));
+                        break;
+                    }
+                    case 4: { // mono_8bits_unsigned
+                        writeReg(0x1F, ix[3]);
+                        writeReg(0x1C, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        andfAcc(1, 0x0001u);
+                        if (checkCond(0xD)) lsrAcc(0, 8);
+                        lslAcc(0, 24);
+                        xoriAcc(0, 0x8000u);
+                        writeReg(0x1B, readReg(0x1E));
+                        writeReg(0x1A, readReg(0x1E));
+                        break;
+                    }
+                    case 1: { // mono_16bits
+                        writeReg(0x1B, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        writeReg(0x1A, readReg(0x1B));
+                        break;
+                    }
+                    case 5: { // mono_16bits_le
+                        writeReg(0x1E, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        writeReg(0x1C, readReg(0x1E));
+                        lslAcc(0, 8);
+                        writeReg(0x1B, readReg(0x1E));
+                        writeReg(0x1A, readReg(0x1E));
+                        break;
+                    }
+                    case 2: { // stereo_8bits
+                        writeReg(0x1C, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        writeReg(0x1E, readReg(0x1C));
+                        andiAcc(0, 0xFF00u);
+                        writeReg(0x1A, readReg(0x1E));
+                        lslAcc(0, 8);
+                        writeReg(0x1B, getACL(0));
+                        break;
+                    }
+                    case 6: { // stereo_8bits_unsigned
+                        writeReg(0x1E, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        xoriAcc(0, 0x8080u);
+                        writeReg(0x1C, readReg(0x1E));
+                        andiAcc(0, 0xFF00u);
+                        writeReg(0x1A, readReg(0x1E));
+                        lslAcc(0, 8);
+                        writeReg(0x1B, getACL(0));
+                        break;
+                    }
+                    case 3: { // stereo_16bits
+                        writeReg(0x1A, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        writeReg(0x1B, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        break;
+                    }
+                    case 7: { // stereo_16bits_le
+                        writeReg(0x1E, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        writeReg(0x1F, dmemRead(ar[2]));
+                        ar[2] = (uint16_t)(ar[2] + 1u);
+                        writeReg(0x1D, readReg(0x1F));
+                        writeReg(0x1C, readReg(0x1E));
+                        lslAcc(1, 8);
+                        lslAcc(0, 8);
+                        writeReg(0x1B, readReg(0x1F));
+                        writeReg(0x1A, readReg(0x1E));
+                        break;
+                    }
+                    default:
+                        writeReg(0x1A, 0u);
+                        writeReg(0x1B, 0u);
+                        break;
+                }
+            }
+            // out_samp
+            writeReg(0x18, ix[0]); // AXL0 = IX0
+            mulAcc(0);
+            movpAcc(0);
+            asrAcc(0, 8);
+            writeReg(0x1A, getACL(0)); // AXH0
+            writeReg(0x19, ix[1]); // AXL1 = IX1
+            mulAcc(1);
+            movpAcc(0);
+            asrAcc(0, 8);
+            writeReg(0x1B, getACL(0)); // AXH1
+        }
+
+        // end_process
+        clrAcc(0);
+        writeReg(0x1E, ix[2]);
+        writeReg(0x1C, ix[3]);
+        tstAcc(0);
+        if (checkCond(0x5)) {
+            writeReg(0x18, 4u);
+            dspAsndReturn = readReg(0x18);
+            changeBuffer();
+        }
+        // save_datas_end + end_main
+        storeDatasEnd();
+        AsndStoreStruct();
+        QueueAsndReply(0xDCD10000u | dspAsndReturn);
+    }
+
+    // ================= DSP ASND (mixer software libogc) =================
+    static inline uint16_t DspBe16(const uint8_t* p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+    static inline void DspPutBe16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+    static inline int64_t DspS40(int64_t v) {
+        uint64_t u = (uint64_t)v & 0xFFFFFFFFFFULL;
+        if (u & 0x8000000000ULL) u |= 0xFFFFFF0000000000ULL;
+        return (int64_t)u;
+    }
+    bool AsndLoadStruct() {
+        if (dspAsndVectPhys == 0u) return false;
+        const uint8_t* p = GuestToHost(dspAsndVectPhys, 64u);
+        if (!p) return false;
+        for (int i = 0; i < 32; ++i) dspAsndReg[i] = DspBe16(p + i * 2);
+        if (dspStructLogCount < 8u) {
+            ++dspStructLogCount;
+            uint32_t out = ((uint32_t)dspAsndReg[0] << 16) | dspAsndReg[1];
+            uint32_t freq = ((uint32_t)dspAsndReg[10] << 16) | dspAsndReg[11];
+            Log("[DSP] struct load vect=" + HexStr(dspAsndVectPhys) + " out=" + HexStr(out) +
+                " flags=" + HexStr((uint32_t)dspAsndReg[5]) + " fmt=" + std::to_string(dspAsndReg[5] & 7u) +
+                " freq=" + HexStr(freq) + " delay=" + HexStr(((uint32_t)dspAsndReg[2] << 16) | dspAsndReg[3]));
+        }
+        return true;
+    }
+    bool AsndStoreStruct() {
+        if (dspAsndVectPhys == 0u) return false;
+        uint8_t* p = const_cast<uint8_t*>(GuestToHost(dspAsndVectPhys, 64u));
+        if (!p) return false;
+        for (int i = 0; i < 32; ++i) DspPutBe16(p + i * 2, dspAsndReg[i]);
+        return true;
+    }
+    bool AsndDmaGuestToSnd() {
+        uint32_t addr = ((((uint32_t)dspAsndReg[0] << 16) | dspAsndReg[1]) & ~1u);
+        const uint8_t* p = GuestToHost(addr, 4096u);
+        if (!p) return false;
+        for (int i = 0; i < 2048; ++i) dspAsndSnd[i] = DspBe16(p + i * 2);
+        return true;
+    }
+    bool AsndDmaSndToGuest() {
+        uint32_t addr = ((((uint32_t)dspAsndReg[0] << 16) | dspAsndReg[1]) & ~1u);
+        if (addr == 0u) return false;
+        uint8_t* p = const_cast<uint8_t*>(GuestToHost(addr, 4096u));
+        if (!p) return false;
+        for (int i = 0; i < 2048; ++i) DspPutBe16(p + i * 2, dspAsndSnd[i]);
+        return true;
+    }
+    void AsndLoadSamp(uint32_t ix2, uint32_t ix3, bool align32) {
+        uint32_t mask = align32 ? ~0x1Fu : ~1u;
+        uint32_t phys = ((ix2 & 0xFFFFu) << 16) | (ix3 & mask);
+        const uint8_t* p = GuestToHost(phys, 32u);
+        if (!p) { std::memset(dspAsndSamp, 0, sizeof(dspAsndSamp)); return; }
+        for (int i = 0; i < 16; ++i) dspAsndSamp[i] = DspBe16(p + i * 2);
+    }
+    void QueueAsndReply(uint32_t value) {
+        dspAsndReplies.push_back({ value, GetTimeBaseTicks() + 3000ULL });
+    }
+    void TryPushDspBootSync() {
+        if (dspIromBootPending && !dspTaskBooted && !(dspCsr & 0x0004u) && dspOutMails.empty() && !(dspCsr & 0x0080u)) {
+            dspIromBootPending = false;
+            dspOutMails.push_back(0x8071FEEDu);
+            ++dspBootSyncCount;
+            if (dspBootSyncCount <= 8u) {
+                Log("[DSP] boot sync 0x8071FEED #" + std::to_string(dspBootSyncCount) + " csr=" + HexStr(dspCsr));
+            }
+        }
+    }
+    inline void ProcessAsndCommand(uint16_t cmd) {
+        ++dspAsndCmdCount;
+        if (dspCmdLogCount < 40u || (dspAsndCmdCount & 511u) == 0u) {
+            if (dspCmdLogCount < 40u) ++dspCmdLogCount;
+            uint32_t out = ((uint32_t)dspAsndReg[0] << 16) | dspAsndReg[1];
+            Log("[DSP] cmd=" + HexStr((uint32_t)cmd) + " n=" + std::to_string(dspAsndCmdCount) +
+                " vect=" + HexStr(dspAsndVectPhys) + " out=" + HexStr(out));
+        }
+        switch (cmd) {
+            case 0x111:
+                dspAsndReturn = 4;
+                AsndLoadStruct();
+                std::memset(dspAsndSnd, 0, sizeof(dspAsndSnd));
+                AsndRunMixer();
+                break;
+            case 0x112:
+                dspAsndReturn = 4;
+                AsndLoadStruct();
+                AsndDmaGuestToSnd();
+                AsndRunMixer();
+                break;
+            case 0x222:
+                dspAsndReturn = 4;
+                AsndLoadStruct();
+                AsndRunMixer();
+                break;
+            case 0x666:
+                AsndDmaSndToGuest();
+                QueueAsndReply(0xDCD10004u);
+                break;
+            case 0x999:
+                QueueAsndReply(0xDCD10003u);
+                break;
+            case 0x777:
+            case 0x888:
+                break;
+            default:
+                QueueAsndReply(0xDCD10004u);
+                break;
+        }
     }
 
     // DMA ARAM <-> MRAM (0xCC005020..0xCC00502A): su Wii ARAM = MEM2 (EXRAM).
@@ -1799,30 +2640,29 @@ public:
             return;
         }
         if (addr == 0xCC00500A) {
-            uint16_t curInt = (dspCsr & 0x00A8u) & ~(uint16_t)(val & 0x00A8u);
-            bool reset = (val & 0x0001u) != 0;
-            bool piInt = (val & 0x0002u) != 0;
-            bool halt  = (val & 0x0004u) != 0;
+            const uint16_t oldCsr = dspCsr;
+            const uint16_t curInt = (oldCsr & 0x00A8u) & ~(uint16_t)(val & 0x00A8u);
+            const bool reset = (val & 0x0001u) != 0;
+            const bool piInt = (val & 0x0002u) != 0;
+            const bool initBit = (val & 0x0800u) != 0;
             dspCsr = (uint16_t)((val & ~0x06ABu) | curInt);
             if (reset) {
-                dspOutMails.clear();
-                dspTaskBooted = false;
-                dspBootExpectVec = false;
-                dspAxCmdListNext = false;
-                dspIromBootPending = ((val & 0x0800u) != 0);
-                dspInitMailArmed = false;
-                dspResumeArmed = false;
-            } else {
-                if (val & 0x0800u) dspIromBootPending = true;
-                if (!halt && dspIromBootPending && !dspTaskBooted) {
-                    dspIromBootPending = false;
-                    dspOutMails.push_back(0x8071FEEDu);
-                }
-                if (piInt && dspTaskBooted) {
-                    dspResumeArmed = true;
-                    dspResumeReadyTb = GetTimeBaseTicks() + 1500ULL;
-                }
+                ResetDspOperationalState(false);
+                dspIromBootPending = initBit;
+            } else if (initBit && !(oldCsr & 0x0800u)) {
+                dspIromBootPending = true;
             }
+            if (piInt && dspTaskBooted && !dspAsndMode) {
+                dspResumeArmed = true;
+                dspResumeReadyTb = GetTimeBaseTicks() + 1500ULL;
+            }
+            if (dspCsrLogCount < 32u) {
+                ++dspCsrLogCount;
+                Log("[DSP] csr wr=" + HexStr((uint32_t)(val & 0xFFFFu)) + " w=" + std::to_string(width) +
+                    " csr " + HexStr(oldCsr) + "->" + HexStr(dspCsr) +
+                    " bootPend=" + std::to_string(dspIromBootPending ? 1 : 0));
+            }
+            TryPushDspBootSync();
             return;
         }
         if (addr == 0xCC005020u) {
@@ -1856,24 +2696,63 @@ public:
         if (addr == 0xCC005004 || addr == 0xCC005000 || addr == 0xCC005002) {
             if (addr == 0xCC005004) return;
             auto HandleMailWord = [&](uint32_t w) {
+                if (dspMailLogCount < 96u) {
+                    ++dspMailLogCount;
+                    Log("[DSP] mail in " + HexStr(w) + " booted=" + std::to_string(dspTaskBooted ? 1 : 0) +
+                        " asnd=" + std::to_string(dspAsndMode ? 1 : 0) +
+                        " expectVect=" + std::to_string(dspAsndExpectVect ? 1 : 0));
+                }
+                if (dspAsndExpectVect) {
+                    dspAsndExpectVect = false;
+                    dspAsndVectPhys = w;
+                    return;
+                }
+                if ((w >> 16) == 0xCDD1u) return;
+                if ((w & 0xFFFFu) == 0x0123u) {
+                    dspAsndMode = true;
+                    dspAsndExpectVect = true;
+                    dspResumeArmed = false;
+                    dspAxCmdListNext = false;
+                    dspInitMailArmed = false;
+                    ++dspAsndCmdCount;
+                    return;
+                }
+                if (w == 0x80F3A001u) {
+                    dspTaskBooted = false;
+                    dspBootExpectVec = false;
+                    dspAsndMode = false;
+                    dspAxCmdListNext = false;
+                    dspInitMailArmed = false;
+                    dspResumeArmed = false;
+                    dspAsndReplies.clear();
+                    dspAsndExpectVect = false;
+                    return;
+                }
+                if (dspAsndMode) {
+                    ProcessAsndCommand((uint16_t)(w & 0xFFFFu));
+                    return;
+                }
                 if (!dspTaskBooted) {
                     if (dspBootExpectVec) {
                         dspBootExpectVec = false;
                         dspTaskBooted = true;
                         dspInitMailArmed = true;
                         dspInitReadyTb = GetTimeBaseTicks() + 4000ULL;
+                        dspOutMails.erase(std::remove(dspOutMails.begin(), dspOutMails.end(), 0x8071FEEDu),
+                                          dspOutMails.end());
                     } else if (w == 0x80F3D001u || w == 0x80F4D001u) {
                         dspBootExpectVec = true;
                     }
-                } else {
-                    if (dspAxCmdListNext) {
-                        dspAxCmdListNext = false;
-                        ProcessAxCommandList(w);
-                        dspResumeArmed = true;
-                        dspResumeReadyTb = GetTimeBaseTicks() + 1500ULL;
-                    } else if ((w & 0xFFFF0000u) == 0xBABE0000u) {
-                        dspAxCmdListNext = true;
-                    }
+                    return;
+                }
+                if (dspAxCmdListNext) {
+                    dspAxCmdListNext = false;
+                    ProcessAxCommandList(w);
+                    dspResumeArmed = true;
+                    dspResumeReadyTb = GetTimeBaseTicks() + 1500ULL;
+                    ++dspAxResumeCount;
+                } else if ((w & 0xFFFF0000u) == 0xBABE0000u) {
+                    dspAxCmdListNext = true;
                 }
             };
             if (addr == 0xCC005000) {
@@ -1963,7 +2842,7 @@ public:
         // Hollywood PPCIRQFLAG / PPCIRQMASK (0xCD000030 / 0xCD000034)
         if (addr == 0xCD000030 || addr == 0xCD800030) {
             hwIrqFlag &= ~val;
-            if (disc.isOpen && (((ipcCtrl & 0x14u) == 0x14u) || ((ipcCtrl & 0x22u) == 0x22u))) {
+            if (((ipcCtrl & 0x14u) == 0x14u) || ((ipcCtrl & 0x22u) == 0x22u)) {
                 hwIrqFlag |= 0x40000000u;
             }
             if ((hwIrqFlag & hwIrqMask) == 0) piIntSr &= ~0x00004000u;
@@ -1976,8 +2855,8 @@ public:
             return;
         }
 
-        // 2. Audio Interface Registers (0xCD006C00..0C su Wii) e Hollywood Mailbox IPC
-        if (disc.isOpen && (addr & 0xFFFFFFF0u) == 0xCD006C00u) {
+        // 2. Audio Interface Registers (0xCD006C00..0C su Wii, sempre AI anche in modalita DOL) e Hollywood Mailbox IPC
+        if ((addr & 0xFFFFFFF0u) == 0xCD006C00u) {
             if (addr == 0xCD006C00u) {
                 if (val & 0x08u) aiCtrl &= ~0x08u;
                 if (val & 0x20u) aiSampleCnt = 0;
@@ -1991,27 +2870,31 @@ public:
             }
             return;
         }
-        if (addr == 0xCD000000 || addr == 0xCD800000 || (!disc.isOpen && addr == 0xCD006C00)) {
+        if (addr == 0xCD000000 || addr == 0xCD800000) {
             ipcPpcMsg = val;
-            if (!disc.isOpen && val != 0 && (val >= 0x80000000u || (val >= 0x00010000u && val < MEM1_SIZE) || ((val >> 24) == 0x10))) {
-                ios.ProcessRequest(mem1, MEM1_SIZE, mem2, MEM2_SIZE, val);
-                ipcArmMsg = val;
-                ipcProcessedMsg = val;
-            }
             return;
         }
-        if (addr == 0xCD000004 || addr == 0xCD800004 || (!disc.isOpen && addr == 0xCD006C04)) {
+        if (addr == 0xCD000004 || addr == 0xCD800004) {
+            static int s_ipcTraceCount = 0;
+            bool traceIpc = (s_ipcTraceCount < 500);
+            uint32_t traceOldCtrl = ipcCtrl;
+            uint32_t traceMsg = ipcPpcMsg;
+            if (traceIpc) {
+                ++s_ipcTraceCount;
+                Log("[IPCTRACE] write reg1 val=" + HexStr(val) + " ctrl=" + HexStr(traceOldCtrl) +
+                    " msg=" + HexStr(traceMsg) + " pend=" + std::to_string(pendingIpcReplies.size()));
+            }
             uint32_t nextCtrl = ipcCtrl;
             nextCtrl = (nextCtrl & ~0x30u) | (val & 0x30u); // preserva IY1 (0x10) e IY2 (0x20)
             if (val & 0x02u) nextCtrl &= ~0x02u;             // Y2 clear on write 1
             if (val & 0x04u) nextCtrl &= ~0x04u;             // Y1 clear on write 1
             if (val & 0x08u) nextCtrl &= ~0x01u;             // X2 clear X1
             auto FlushIpcQueue = [&]() {
-                if (!disc.isOpen) return;
                 if ((ipcCtrl & 0x04u) == 0 && !pendingIpcReplies.empty()) {
                     uint32_t replyAddr = pendingIpcReplies.front();
                     pendingIpcReplies.pop_front();
                     ipcArmMsg = replyAddr;
+                    if (s_ipcTraceCount <= 500) Log("[IPCTRACE] arm reply=" + HexStr(replyAddr) + " ctrl=" + HexStr(ipcCtrl));
                     ipcCtrl |= 0x04u;
                     if (ipcCtrl & 0x30u) {
                         hwIrqFlag |= 0x40000000u;
@@ -2022,11 +2905,17 @@ public:
             if ((val & 0x01u) && ipcPpcMsg != 0) {
                 bool readyNow = true;
                 std::vector<uint32_t> extraReady;
-                if (disc.isOpen || ipcProcessedMsg != ipcPpcMsg) {
-                    readyNow = ios.ProcessRequest(mem1, MEM1_SIZE, mem2, MEM2_SIZE, ipcPpcMsg, &extraReady);
-                    ipcProcessedMsg = ipcPpcMsg;
-                }
+                readyNow = ios.ProcessRequest(mem1, MEM1_SIZE, mem2, MEM2_SIZE, ipcPpcMsg, &extraReady);
+                ipcProcessedMsg = ipcPpcMsg;
                 uint32_t ipcCmd = Read32(ipcPpcMsg);
+                if (s_ipcTraceCount <= 500) {
+                    Log("[IPCTRACE] proc msg=" + HexStr(ipcPpcMsg) + " cmd=" + std::to_string(ipcCmd) +
+                        " fd=" + std::to_string((int32_t)Read32(ipcPpcMsg + 8)) +
+                        " arg=" + HexStr(Read32(ipcPpcMsg + 12)) +
+                        " ret=" + std::to_string((int32_t)Read32(ipcPpcMsg + 4)) +
+                        " ready=" + std::to_string(readyNow ? 1 : 0) +
+                        " extra=" + std::to_string(extraReady.size()));
+                }
                 int32_t  ipcRet = (int32_t)Read32(ipcPpcMsg + 4);
                 uint32_t ipcFd  = Read32(ipcPpcMsg + 8);
                 uint32_t ipcArg = Read32(ipcPpcMsg + 12);
@@ -2046,31 +2935,21 @@ public:
                 bool deferDi = (disc.isOpen && ipcCmd == 6 && (int32_t)ipcFd == diFd && diFd >= 0 &&
                                 (ipcArg == 0x71u || ipcArg == 0x8Du || ipcArg == 0x70u));
                 nextCtrl = (nextCtrl & ~0x01u) | 0x02u;      // imposta Y2 (ACK X1)
-                if (!disc.isOpen) {
-                    ipcArmMsg = ipcPpcMsg;
-                    nextCtrl |= 0x06u;
-                    if (nextCtrl & 0x30u) {
-                        hwIrqFlag |= 0x40000000u;
-                        if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
+                ipcCtrl = nextCtrl;
+                if (readyNow) {
+                    if (deferDi) {
+                        delayedIpcReplies.push_back({ ipcPpcMsg, GetTimeBaseTicks() + 12000ULL });
+                    } else {
+                        pendingIpcReplies.push_back(ipcPpcMsg);
                     }
                 }
-                ipcCtrl = disc.isOpen ? nextCtrl : ((nextCtrl & ~0x09u) | 0x36u);
-                if (disc.isOpen) {
-                    if (readyNow) {
-                        if (deferDi) {
-                            delayedIpcReplies.push_back({ ipcPpcMsg, GetTimeBaseTicks() + 12000ULL });
-                        } else {
-                            pendingIpcReplies.push_back(ipcPpcMsg);
-                        }
-                    }
-                    for (uint32_t r : extraReady) {
-                        if (r != 0) pendingIpcReplies.push_back(r);
-                    }
-                    FlushIpcQueue();
-                    if ((ipcCtrl & 0x02u) && (ipcCtrl & 0x20u)) {
-                        hwIrqFlag |= 0x40000000u;            // ACK Y2 IRQ
-                        if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
-                    }
+                for (uint32_t r : extraReady) {
+                    if (r != 0) pendingIpcReplies.push_back(r);
+                }
+                FlushIpcQueue();
+                if ((ipcCtrl & 0x02u) && (ipcCtrl & 0x20u)) {
+                    hwIrqFlag |= 0x40000000u;            // ACK Y2 IRQ
+                    if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
                 }
                 static int s_ipcLogCount = 0;
                 static int s_ipcOpenLogCount = 0;
@@ -2102,7 +2981,7 @@ public:
                 }
                 return;
             }
-            ipcCtrl = disc.isOpen ? nextCtrl : ((nextCtrl & ~0x09u) | 0x36u);
+            ipcCtrl = nextCtrl;
             FlushIpcQueue();
             return;
         }
@@ -2228,6 +3107,51 @@ public:
         // a ogni dispatch: tra un dispatch e il successivo in rfi lo SPRG2 non cambia, quindi
         // PPC_HandleRfi puo' rilevare il cambio thread confrontandolo col valore host.
         if (uint32_t curThread = ctx->sprg[2]) activeGuestThread = curThread;
+        // Sonde mirate su entry KTickTaskRun/KTickTaskReschedule (tick task list).
+        if (targetAddress == 0x800A6A48u || targetAddress == 0x800A6B90u || targetAddress == 0x800A6B98u) {
+            static int s_ktickDbg = 0;
+            if (s_ktickDbg < 256) {
+                ++s_ktickDbg;
+                const uint32_t sft = Read32(0x801B57ECu);
+                std::string s = "[KTICK] dispatch target=" + HexStr(targetAddress) +
+                    " pc=" + HexStr(ctx->pc) + " lr=" + HexStr(ctx->lr) +
+                    " r3=" + HexStr(ctx->r[3]) + " r4=" + HexStr(ctx->r[4]) +
+                    " r13=" + HexStr(ctx->r[13]) + " sprg2=" + HexStr(ctx->sprg[2]) +
+                    " activeTh=" + HexStr(activeGuestThread) + " s_firstTask=" + HexStr(sft);
+                if (sft >= 0x80000000u && (sft - 0x80000000u) + 0x30u < MEM1_SIZE) {
+                    s += " | task[0] next=" + HexStr(Read32(sft + 0)) +
+                        " fn=" + HexStr(Read32(sft + 4)) +
+                        " target=" + HexStr(Read32(sft + 8)) +
+                        " period=" + HexStr(Read32(sft + 12));
+                    uint32_t nxt = Read32(sft + 0);
+                    if (nxt >= 0x80000000u && (nxt - 0x80000000u) + 0x30u < MEM1_SIZE) {
+                        s += " -> task[1] next=" + HexStr(Read32(nxt + 0)) +
+                            " fn=" + HexStr(Read32(nxt + 4)) +
+                            " target=" + HexStr(Read32(nxt + 8)) +
+                            " period=" + HexStr(Read32(nxt + 12));
+                    }
+                }
+                Log(s);
+            }
+        }
+        // Diagnostica temporanea: fast path di LWP_ThreadSleep (thequeue==0 oppure -1).
+        if (targetAddress >= 0x800A76A4u && targetAddress <= 0x800A76A8u) {
+            static int s_lwp63Logs = 0;
+            if (s_lwp63Logs < 64) {
+                ++s_lwp63Logs;
+                Log("[LWP63] target=" + HexStr(targetAddress) + " from=" + HexStr(ctx->pc) +
+                    " lr=" + HexStr(ctx->lr) + " r3=" + HexStr(ctx->r[3]) +
+                    " r1=" + HexStr(ctx->r[1]) + " msr=" + HexStr(ctx->msr) +
+                    " thr=" + HexStr(activeGuestThread) + " isGameCtx=" + (ctx == &g_GameContext ? "1" : "0") +
+                    " r2=" + HexStr(ctx->r[2]) + " r13=" + HexStr(ctx->r[13]) +
+                    " r30=" + HexStr(ctx->r[30]) + " r31=" + HexStr(ctx->r[31]) +
+                    " sprg2=" + HexStr(ctx->sprg[2]) + " cr=" + HexStr(ctx->cr) +
+                    " srr0=" + HexStr(ctx->srr0) + " srr1=" + HexStr(ctx->srr1) +
+                    " vq=" + HexStr(Read32(0x801B5834u)) +
+                    " rc=" + HexStr(Read32(0x801B583Cu)) +
+                    " qu=" + HexStr(Read32(0x801B57F0u)) + ":" + HexStr(Read32(0x801B57F4u)));
+            }
+        }
         bool isMem1Phys = (targetAddress >= 0x00000100u && targetAddress < 0x01800000u);
         bool isMem1Virt = (targetAddress >= 0x80000100u && targetAddress < 0x88000000u);
         bool isMem2Phys = (targetAddress >= 0x10000000u && targetAddress < 0x13400000u);
@@ -2278,6 +3202,16 @@ public:
             return false;
         };
         while (ctx->pc != 0 && ctx->pc != MAGIC_IRQ_RETURN) {
+            if (ctx->pc >= 0x800A7668u && ctx->pc <= 0x800A76ACu) {
+                static int s_trace76 = 0;
+                if (s_trace76 < 40) {
+                    ++s_trace76;
+                    Log("[TRACE76] interp pc=" + HexStr(ctx->pc) + " lr=" + HexStr(ctx->lr) +
+                        " r1=" + HexStr(ctx->r[1]) + " r3=" + HexStr(ctx->r[3]) +
+                        " depth=" + std::to_string(interpCallStack.size()) +
+                        " th=" + HexStr(activeGuestThread));
+                }
+            }
             if (interpCallStack.size() >= 90 && interpCallStack.size() <= 91) {
                 Log("[CALL-STACK] size=" + std::to_string(interpCallStack.size()) + " pc=" + HexStr(ctx->pc) +
                     " lr=" + HexStr(ctx->lr));
@@ -2463,6 +3397,58 @@ inline void NativeWiiRuntime::Write8Slow(uint32_t addr, uint8_t val) {
 extern NativeWiiRuntime g_Memory;
 extern PPCContext g_GameContext;
 
+inline void NativeWiiRuntime::WatchWrite(uint32_t addr, uint32_t val, int width) {
+    uint32_t base = addr & ~3u;
+    for (int i = 0; i < watchAddrCount; ++i) {
+        if (watchAddrs[i] == base) {
+            if (watchLogBudget > 0) {
+                --watchLogBudget;
+                Log("[WATCH] w" + std::to_string(width * 8) + " addr=" + HexStr(addr) +
+                    " val=" + HexStr(val) + " pc=" + HexStr(g_GameContext.pc) +
+                    " lr=" + HexStr(g_GameContext.lr) + " thr=" + HexStr(activeGuestThread) +
+                    " r1=" + HexStr(g_GameContext.r[1]) + " r3=" + HexStr(g_GameContext.r[3]));
+            }
+            return;
+        }
+    }
+}
+
+// Trampolino per i thread libogc tuxedo (3.x). Ogni thread guest ha un fiber Win32 con il
+// proprio stack host; le riprese dopo uno switch volontario passano da setjmp/longjmp e
+// ricominciano dal PC salvato nel KThread.ctx (0x800A5CE4 per KThreadSwitchTo).
+inline void CALLBACK GuestTuxedoFiberTrampoline(LPVOID) {
+    std::jmp_buf localJmp;
+    LPVOID selfFiber = GetCurrentFiber();
+    g_Memory.fiberJmpBufs[selfFiber] = &localJmp;
+    if (setjmp(localJmp) == 0) {
+        static int s_tuxStartLog = 0;
+        if (s_tuxStartLog < 64) {
+            ++s_tuxStartLog;
+            Log("[FIBER] tuxedo start thread=" + HexStr(g_Memory.activeGuestThread) +
+                " pc=" + HexStr(g_GameContext.pc) + " lr=" + HexStr(g_GameContext.lr) +
+                " r1=" + HexStr(g_GameContext.r[1]) + " r3=" + HexStr(g_GameContext.r[3]));
+        }
+    } else {
+        static int s_tuxResumeLog = 0;
+        if (s_tuxResumeLog < 64) {
+            ++s_tuxResumeLog;
+            Log("[FIBER] tuxedo longjmp-resume thread=" + HexStr(g_Memory.activeGuestThread) +
+                " pc=" + HexStr(g_GameContext.pc) + " lr=" + HexStr(g_GameContext.lr) +
+                " r1=" + HexStr(g_GameContext.r[1]) + " r3=" + HexStr(g_GameContext.r[3]));
+        }
+    }
+    g_Memory.RunResumedFiberLoop(&g_GameContext);
+    g_Memory.fiberJmpBufs.erase(selfFiber);
+    static int s_tuxEndLog = 0;
+    if (s_tuxEndLog < 16) {
+        ++s_tuxEndLog;
+        Log("[FIBER] tuxedo fiber terminato thread=" + HexStr(g_Memory.activeGuestThread) +
+            " pc=" + HexStr(g_GameContext.pc));
+    }
+    // Non terminare il fiber: altri contesti potrebbero ancora puntarvi.
+    for (;;) Sleep(1000);
+}
+
 inline void CALLBACK GuestContextTrampoline(LPVOID pc) {
     g_Memory.DispatchIndirectBranch(&g_GameContext, (uint32_t)(uintptr_t)pc);
     if (g_Memory.bootFiber && GetCurrentFiber() != g_Memory.bootFiber) SwitchToFiber(g_Memory.bootFiber);
@@ -2521,6 +3507,131 @@ inline void NativeWiiRuntime::EnsureIdleFiber() {
     }
 }
 
+inline void NativeWiiRuntime::ResumeCurrentFiberFromGuestContext() {
+    LPVOID curFiber = GetCurrentFiber();
+    auto it = fiberJmpBufs.find(curFiber);
+    {
+        static int s_swdbgLj = 0;
+        if (s_swdbgLj < 256) {
+            ++s_swdbgLj;
+            Log("[SWDBG] LJ fiber=" + HexStr((uint32_t)(uintptr_t)curFiber) +
+                " thr=" + HexStr(activeGuestThread) + " hasJmp=" + (it != fiberJmpBufs.end() && it->second ? "1" : "0") +
+                " pc=" + HexStr(g_GameContext.pc) + " lr=" + HexStr(g_GameContext.lr) +
+                " msr=" + HexStr(g_GameContext.msr) + " srr0=" + HexStr(g_GameContext.srr0) +
+                " srr1=" + HexStr(g_GameContext.srr1) + " r1=" + HexStr(g_GameContext.r[1]) +
+                " r2=" + HexStr(g_GameContext.r[2]) + " r3=" + HexStr(g_GameContext.r[3]) +
+                " r9=" + HexStr(g_GameContext.r[9]) + " r12=" + HexStr(g_GameContext.r[12]) +
+                " r13=" + HexStr(g_GameContext.r[13]) + " r14=" + HexStr(g_GameContext.r[14]) +
+                " r30=" + HexStr(g_GameContext.r[30]) + " r31=" + HexStr(g_GameContext.r[31]) +
+                " cr=" + HexStr(g_GameContext.cr) + " sprg2=" + HexStr(g_GameContext.sprg[2]));
+        }
+    }
+    if (it != fiberJmpBufs.end() && it->second) {
+        static int s_tuxLjLog = 0;
+        if (s_tuxLjLog < 64) {
+            ++s_tuxLjLog;
+            Log("[FIBER] longjmp thread=" + HexStr(activeGuestThread) +
+                " pc=" + HexStr(g_GameContext.pc) + " lr=" + HexStr(g_GameContext.lr) +
+                " r1=" + HexStr(g_GameContext.r[1]) + " r3=" + HexStr(g_GameContext.r[3]));
+        }
+        std::longjmp(*it->second, 1);
+    }
+    static int s_tuxLjMiss = 0;
+    if (s_tuxLjMiss < 16) {
+        ++s_tuxLjMiss;
+        Log("[FIBER] longjmp impossibile: fiber=" + HexStr((uint32_t)(uintptr_t)curFiber) +
+            " thread=" + HexStr(activeGuestThread) + " pc=" + HexStr(g_GameContext.pc));
+    }
+    rfiUnwind = true;
+}
+
+inline void NativeWiiRuntime::RunResumedFiberLoop(PPCContext* ctx) {
+    static int s_resumeLoopLog = 0;
+    while (!guestExitRequested.load(std::memory_order_relaxed)) {
+        uint32_t pc = ctx->pc;
+        if (pc == 0 || pc == MAGIC_IRQ_RETURN) return;
+        deliveringIrq = false;
+        deliveringIrqPc = 0;
+        inSystemCall = false;
+        syscallReturnPc = 0;
+        rfiUnwind = false;
+        if (ctx->sprg[2] != 0) activeGuestThread = ctx->sprg[2];
+        if (s_resumeLoopLog < 4096) {
+            ++s_resumeLoopLog;
+            Log("[FIBER] resume-loop thread=" + HexStr(activeGuestThread) +
+                " pc=" + HexStr(pc) + " lr=" + HexStr(ctx->lr) +
+                " r1=" + HexStr(ctx->r[1]) + " r3=" + HexStr(ctx->r[3]));
+        }
+        {
+            static int s_swdbgEnter = 0;
+            if (s_swdbgEnter < 6000) {
+                ++s_swdbgEnter;
+                Log("[SWDBG] ENTER fiber=" + HexStr((uint32_t)(uintptr_t)GetCurrentFiber()) +
+                    " thr=" + HexStr(activeGuestThread) + " sprg2=" + HexStr(ctx->sprg[2]) +
+                    " osThr=" + HexStr(Read32(0x800000E4u)) +
+                    " pc=" + HexStr(pc) + " lr=" + HexStr(ctx->lr) +
+                    " msr=" + HexStr(ctx->msr) + " srr0=" + HexStr(ctx->srr0) + " srr1=" + HexStr(ctx->srr1) +
+                    " r0=" + HexStr(ctx->r[0]) + " r1=" + HexStr(ctx->r[1]) +
+                    " r2=" + HexStr(ctx->r[2]) + " r3=" + HexStr(ctx->r[3]) +
+                    " r9=" + HexStr(ctx->r[9]) + " r12=" + HexStr(ctx->r[12]) +
+                    " r13=" + HexStr(ctx->r[13]) + " r14=" + HexStr(ctx->r[14]) +
+                    " r30=" + HexStr(ctx->r[30]) + " r31=" + HexStr(ctx->r[31]) +
+                    " cr=" + HexStr(ctx->cr) + " ctr=" + HexStr(ctx->ctr));
+            }
+            if (ctx->r[1] < 0x80000000u || ctx->msr == 0u || ctx->r[13] != 0x801BD4A0u) {
+                static int s_swdbgBad = 0;
+                if (s_swdbgBad < 300) {
+                    ++s_swdbgBad;
+                    Log("[SWDBG] BADSTATE fiber=" + HexStr((uint32_t)(uintptr_t)GetCurrentFiber()) +
+                        " thr=" + HexStr(activeGuestThread) + " sprg2=" + HexStr(ctx->sprg[2]) +
+                        " pc=" + HexStr(pc) + " lr=" + HexStr(ctx->lr) +
+                        " msr=" + HexStr(ctx->msr) + " srr0=" + HexStr(ctx->srr0) + " srr1=" + HexStr(ctx->srr1) +
+                        " r0=" + HexStr(ctx->r[0]) + " r1=" + HexStr(ctx->r[1]) +
+                        " r2=" + HexStr(ctx->r[2]) + " r3=" + HexStr(ctx->r[3]) +
+                        " r9=" + HexStr(ctx->r[9]) + " r12=" + HexStr(ctx->r[12]) +
+                        " r13=" + HexStr(ctx->r[13]) + " r14=" + HexStr(ctx->r[14]) +
+                        " r30=" + HexStr(ctx->r[30]) + " r31=" + HexStr(ctx->r[31]) +
+                        " cr=" + HexStr(ctx->cr) + " ctr=" + HexStr(ctx->ctr));
+                }
+            }
+        }
+        bool dispatchedNative = false;
+        if (IsValidCodeTarget(pc)) {
+            uint8_t top = (pc >> 24) & 0xF8;
+            if (top == 0x80 || top == 0x00 || top == 0xC0 || top == 0xE0) {
+                uint32_t idx = (pc & (MEM1_SIZE - 1)) >> 2;
+                if (idx < (MEM1_SIZE / 4) && dispatchTable[idx]) {
+                    uint64_t ds0 = ProfCyc(), dg0 = g_Prof.cycGxProc, dw0 = g_Prof.cycWgPipe;
+                    dispatchTable[idx](ctx);
+                    uint64_t dt = ProfCyc() - ds0;
+                    uint64_t sub = (g_Prof.cycGxProc - dg0) + (g_Prof.cycWgPipe - dw0);
+                    g_Prof.cycDispStat += (dt > sub) ? (dt - sub) : 0ULL;
+                    dispatchedNative = true;
+                }
+            }
+        }
+        if (!dispatchedNative) {
+            DispatchIndirectBranch(ctx, pc);
+            if (rfiUnwind) { rfiUnwind = false; continue; }
+            if (ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) return;
+            if (ctx->pc == pc) {
+                static int s_noProg = 0;
+                if (s_noProg < 16) {
+                    ++s_noProg;
+                    Log("[FIBER] resume-loop senza progresso thread=" + HexStr(activeGuestThread) +
+                        " pc=" + HexStr(pc) + " msr=" + HexStr(ctx->msr));
+                }
+                return;
+            }
+            continue;
+        }
+        // Funzione registrata eseguita nativamente: se ritorna, l'istruzione blr riporta a LR.
+        if (rfiUnwind) { rfiUnwind = false; continue; }
+        if (ctx->pc == 0 || ctx->pc == MAGIC_IRQ_RETURN) return;
+        ctx->pc = ctx->lr;
+    }
+}
+
 inline bool NativeWiiRuntime::ConsumeWokeFromIdle(PPCContext* ctx) {
     if (!wokeFromIdle) return false;
     wokeFromIdle = false;
@@ -2544,6 +3655,32 @@ inline bool NativeWiiRuntime::ShouldUnwindRfi(PPCContext* ctx) {
 }
 
 inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
+    {
+        auto& d = tempThrDiag[activeGuestThread];
+        d.pumps++;
+        d.lastPc = ctx ? ctx->pc : 0;
+        uint64_t nowDiagTb = GetTimeBaseTicks();
+        if (nowDiagTb - tempThrLastLogTb >= 121500000ULL) {
+            tempThrLastLogTb = nowDiagTb;
+            std::string line = "[THRDIAG] active=" + HexStr(activeGuestThread) + " pc=" + HexStr(ctx ? ctx->pc : 0) +
+                               " msr=" + HexStr(ctx ? ctx->msr : 0);
+            for (auto& kv : tempThrDiag) {
+                line += " | th=" + HexStr(kv.first) + " pumps=" + std::to_string(kv.second.pumps) +
+                        " sw=" + std::to_string(kv.second.switches) + " pc=" + HexStr(kv.second.lastPc);
+                const uint32_t t = kv.first;
+                if (t >= 0x80000000u && t + 0x300u < 0x81800000u && (t & 3u) == 0) {
+                    line += " nx=" + HexStr(Read32(t + 0x2c0)) +
+                            " st=" + std::to_string(Read16(t + 0x2c8)) +
+                            " su=" + std::to_string(Read16(t + 0x2ca)) +
+                            " pr=" + std::to_string(Read16(t + 0x2cc)) +
+                            " bp=" + std::to_string(Read16(t + 0x2ce)) +
+                            " wq=" + HexStr(Read32(t + 0x2e0)) +
+                            " wt=" + HexStr(Read32(t + 0x2e4));
+                }
+            }
+            Log(line);
+        }
+    }
     if (!HwIrqEnabled() || deliveringIrq || !(ctx->msr & 0x8000u)) return;
 
     uint64_t nowTb = GetTimeBaseTicks();
@@ -2599,7 +3736,7 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
                 bt->debugLogs.erase(bt->debugLogs.begin());
             }
         }
-        if (disc.isOpen && (((ipcCtrl & 0x14u) == 0x14u) || ((ipcCtrl & 0x22u) == 0x22u))) {
+        if (((ipcCtrl & 0x14u) == 0x14u) || ((ipcCtrl & 0x22u) == 0x22u)) {
             hwIrqFlag |= 0x40000000u;
             if (hwIrqMask & 0x40000000u) piIntSr |= 0x00004000u;
         }
@@ -2607,19 +3744,44 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
             cpBpArmed = false;
             if (cpCr & 0x0002u) cpSr |= 0x0010u;
         }
-        if (dspInitMailArmed && nowTb >= dspInitReadyTb) {
+        TryPushDspBootSync();
+        if (dspInitMailArmed && nowTb >= dspInitReadyTb && dspOutMails.empty() &&
+            !(dspCsr & 0x0080u) && !dspAsndMode) {
             dspInitMailArmed = false;
             dspOutMails.push_back(0xDCD10000u);
             dspCsr |= 0x0080u;
+            ++dspInitTokenCount;
+            if (dspInitTokenCount <= 4u) {
+                Log("[DSP] init token 0xDCD10000 #" + std::to_string(dspInitTokenCount));
+            }
         }
-        if (dspResumeArmed && nowTb >= dspResumeReadyTb) {
+        if (!dspAsndReplies.empty() && nowTb >= dspAsndReplies.front().readyTb &&
+            dspOutMails.empty() && !(dspCsr & 0x0080u) && !dspInitMailArmed &&
+            !dspResumeArmed && !dspAsndExpectVect) {
+            const uint32_t rv = dspAsndReplies.front().value;
+            dspAsndReplies.pop_front();
+            dspOutMails.push_back(rv);
+            dspCsr |= 0x0080u;
+            ++dspReplyDeliveredCount;
+            if (dspReplyLogCount < 40u || (dspReplyDeliveredCount & 255u) == 0u) {
+                if (dspReplyLogCount < 40u) ++dspReplyLogCount;
+                Log("[DSP] reply delivered " + HexStr(rv) + " n=" + std::to_string(dspReplyDeliveredCount) +
+                    " pending=" + std::to_string(dspAsndReplies.size()));
+            }
+        }
+        if (dspResumeArmed && nowTb >= dspResumeReadyTb && !dspAsndMode) {
             dspResumeArmed = false;
             dspOutMails.push_back(0xDCD10001u);
             dspCsr |= 0x0080u;
+            ++dspResumeCount;
+            if (dspResumeCount <= 8u) {
+                Log("[DSP] AX resume token 0xDCD10001 #" + std::to_string(dspResumeCount));
+            }
         }
         if (aiDmaArmed && nowTb >= aiDmaReadyTb) {
-            if (dspResumeArmed || (dspCsr & 0x0080u)) {
-                aiDmaReadyTb = nowTb + 2000ULL; // Consegna prima DSPINT (0xDCD10001) di AIDINT
+            if (dspResumeArmed || dspInitMailArmed || (dspCsr & 0x0080u) || !dspAsndReplies.empty() ||
+                dspAsndExpectVect || !dspOutMails.empty()) {
+                aiDmaReadyTb = nowTb + 2000ULL; // Consegna prima token DSP di AIDINT
             } else {
                 uint16_t lenCtrl = (uint16_t)(mmioStore[0x5036u >> 1] & 0xFFFFu);
                 if (lenCtrl & 0x8000u) {
@@ -2653,21 +3815,34 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
         if (elapsed >= (uint64_t)decStartVal) {
             decArmed = false;
             ctx->dec = 0xFFFFFFFFu;
+            const bool tuxedo = IsTuxedoKernel();
             uint32_t preDecThread = activeGuestThread;
             if (preDecThread != 0) SaveFiberFpu(preDecThread, ctx);
             deliveringIrq = true;
             rfiUnwind = false;
             if (diagLogCount < 48) {
                 ++diagLogCount;
-                Log("[IRQ] DEC 0x80000900 fire, curThread=" + HexStr(Read32(0x800000E4u)));
+                Log("[IRQ] DEC 0x80000900 fire, curThread=" + HexStr(Read32(0x800000E4u)) +
+                    " tux=" + (tuxedo ? "1" : "0") + " activeTh=" + HexStr(preDecThread) +
+                    " pc=" + HexStr(ctx->pc) + " msr=" + HexStr(ctx->msr));
             }
             uint32_t savedPc = ctx->pc;
-            ctx->srr0 = MAGIC_IRQ_RETURN;
-            ctx->srr1 = ctx->msr;
-            ctx->msr &= ~0x8000u;
+            if (tuxedo) {
+                // libogc tuxedo: SRR0 = PC interrotto reale, SRR1 = MSR originale (RI=1 per il
+                // test nested in PPCExcptEntryGeneral), live MSR senza EE e senza RI (handler in eccezione).
+                ctx->srr0 = savedPc;
+                ctx->srr1 = ctx->msr;
+                ctx->msr &= ~(0x8000u | 0x0002u);
+                deliveringIrqPc = savedPc;
+            } else {
+                ctx->srr0 = MAGIC_IRQ_RETURN;
+                ctx->srr1 = ctx->msr;
+                ctx->msr &= ~0x8000u;
+            }
             DispatchIndirectBranch(ctx, 0x80000900u);
             rfiUnwind = false;
             ctx->pc = savedPc;
+            if (tuxedo) deliveringIrqPc = 0;
             deliveringIrq = false;
             if (preDecThread != 0 && activeGuestThread == preDecThread) {
                 RestoreFiberFpu(preDecThread, ctx);
@@ -2675,11 +3850,20 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
         }
     }
 
-    if (Read32(0x80000500u) == 0u) return; // OSExceptionInit non ancora eseguito
+    if (Read32(0x80000500u) == 0u) {
+        static int s_vecNullLog = 0;
+        uint32_t pendVec = ComputePiIntSr() & piIntMr;
+        if (pendVec != 0 && s_vecNullLog++ < 8) {
+            Log("[IRQ] vettore 0x80000500 nullo, pending=" + HexStr(pendVec) + " msr=" + HexStr(ctx->msr) +
+                " ipcCtrl=" + HexStr(ipcCtrl) + " hwFlag=" + HexStr(hwIrqFlag) + " hwMask=" + HexStr(hwIrqMask));
+        }
+        return; // OSExceptionInit non ancora eseguito
+    }
 
     uint32_t activeSr = ComputePiIntSr();
     if ((activeSr & piIntMr) == 0) return;
 
+    const bool tuxedo = IsTuxedoKernel();
     deliveringIrq = true;
     for (int iter = 0; iter < 32; ++iter) {
         deliveringIrq = true;
@@ -2692,7 +3876,9 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
             Log("[IRQ] ExtInt pending=" + HexStr(pending) + " piSr=" + HexStr(srNow) + " piMr=" + HexStr(piIntMr) +
                 " peSr=" + HexStr(gx.peStatus) + " hwFlag=" + HexStr(hwIrqFlag) + " hwMask=" + HexStr(hwIrqMask) +
                 " osMaskC4=" + HexStr(Read32(0x800000C4u)) + " C8=" + HexStr(Read32(0x800000C8u)) +
-                " ipcCtrl=" + HexStr(ipcCtrl) + " curCtx=" + HexStr(Read32(0x800000D4u)));
+                " ipcCtrl=" + HexStr(ipcCtrl) + " curCtx=" + HexStr(Read32(0x800000D4u)) +
+                " tux=" + (tuxedo ? "1" : "0") + " activeTh=" + HexStr(activeGuestThread) +
+                " pc=" + HexStr(ctx->pc) + " msr=" + HexStr(ctx->msr));
         }
 
         uint32_t beforeArm  = ipcArmMsg;
@@ -2707,12 +3893,20 @@ inline void NativeWiiRuntime::CheckPendingInterrupts(PPCContext* ctx) {
         if (preIrqThread != 0) SaveFiberFpu(preIrqThread, ctx);
         rfiUnwind = false;
         uint32_t savedPc = ctx->pc;
-        ctx->srr0 = MAGIC_IRQ_RETURN;
-        ctx->srr1 = ctx->msr;
-        ctx->msr &= ~0x8000u;
+        if (tuxedo) {
+            ctx->srr0 = savedPc;
+            ctx->srr1 = ctx->msr;
+            ctx->msr &= ~(0x8000u | 0x0002u);
+            deliveringIrqPc = savedPc;
+        } else {
+            ctx->srr0 = MAGIC_IRQ_RETURN;
+            ctx->srr1 = ctx->msr;
+            ctx->msr &= ~0x8000u;
+        }
         DispatchIndirectBranch(ctx, 0x80000500u);
         rfiUnwind = false;
         ctx->pc = savedPc;
+        if (tuxedo) deliveringIrqPc = 0;
         if (preIrqThread != 0 && activeGuestThread == preIrqThread) {
             RestoreFiberFpu(preIrqThread, ctx);
         }
@@ -2761,7 +3955,8 @@ inline void PPC_SetMSR(PPCContext* ctx, uint32_t newMsr) {
             Sleep(0);
         }
     }
-    if ((newMsr & 0x8000u) && g_Memory.disc.isOpen && g_Memory.Read32(0x800000E4u) == 0u &&
+    if ((newMsr & 0x8000u) && g_Memory.disc.isOpen && !g_Memory.IsTuxedoKernel() &&
+        g_Memory.Read32(0x800000E4u) == 0u &&
         g_Memory.activeGuestThread != 0 && GetCurrentFiber() != g_Memory.idleFiber) {
         uint32_t sleepingThread = g_Memory.activeGuestThread;
         g_Memory.EnsureBootFiber();
@@ -2790,7 +3985,19 @@ inline void PPC_SystemCall(PPCContext* ctx, uint32_t nextPc) {
     ctx->srr0 = nextPc;
     ctx->srr1 = ctx->msr;
     ctx->msr &= ~0x8000u;
+    if (g_Memory.IsTuxedoKernel()) ctx->msr &= ~0x0002u; // tuxedo: handler in eccezione (RI=0)
+    // Il vettore syscall (tuxedo 0x80000C00 -> PPCExcptDefaultScHandler) termina con rfi
+    // verso nextPc: senza marcatore il DispatchIndirectBranch continuerebbe a interpretare
+    // il codice interrotto dopo l'rfi (eseguendo l'epilogo del chiamante con r1 sbagliato).
+    const bool prevInSyscall = g_Memory.inSystemCall;
+    const uint32_t prevSyscallPc = g_Memory.syscallReturnPc;
+    g_Memory.inSystemCall = true;
+    g_Memory.syscallReturnPc = nextPc;
+    g_Memory.rfiUnwind = false;
     g_Memory.DispatchIndirectBranch(ctx, 0x80000C00u);
+    g_Memory.inSystemCall = prevInSyscall;
+    g_Memory.syscallReturnPc = prevSyscallPc;
+    g_Memory.rfiUnwind = false;
     ctx->pc = nextPc;
 }
 
@@ -2798,6 +4005,154 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
     uint32_t targetPc = ctx->srr0;
     ctx->msr = ctx->srr1;
     ctx->pc = targetPc;
+
+    // libogc tuxedo (3.x) con threading: vera commutazione di fiber Win32.
+    // Riconoscimento switch: SPRG2 = KThread* del nuovo thread, allineato in MEM1, e
+    // Read32(SPRG2) == SRR0 (il campo +0 di KThread e' ctx.pc, caricato da .Lirq_return).
+    if (g_Memory.IsTuxedoKernel()) {
+        uint32_t newThread = ctx->sprg[2];
+        if (newThread != 0 && newThread != g_Memory.activeGuestThread &&
+            (newThread & 3u) == 0 && (newThread - 0x80000000u) < MEM1_SIZE &&
+            targetPc != MAGIC_IRQ_RETURN && g_Memory.Read32(newThread) == targetPc) {
+            g_Memory.EnsureBootFiber();
+            const bool wasDelivering = g_Memory.deliveringIrq;
+            const uint32_t prevThread = g_Memory.activeGuestThread;
+            LPVOID currentFiber = GetCurrentFiber();
+            if (prevThread != 0 && prevThread != newThread) {
+                auto pit = g_Memory.fibers.find(prevThread);
+                if (pit == g_Memory.fibers.end()) {
+                    NativeWiiRuntime::GuestFiber gf;
+                    gf.handle = currentFiber;
+                    pit = g_Memory.fibers.emplace(prevThread, gf).first;
+                } else if (!pit->second.handle) {
+                    pit->second.handle = currentFiber;
+                }
+                if (!pit->second.parkedInIdle && !wasDelivering) {
+                    g_Memory.SaveFiberFpu(prevThread, ctx);
+                }
+                pit->second.suspendedInIrq = wasDelivering;
+            }
+            g_Memory.activeGuestThread = newThread;
+            g_Memory.tempThrDiag[newThread].switches++;
+            g_Memory.deliveringIrq = false;
+            g_Memory.deliveringIrqPc = 0;
+            g_Memory.inSystemCall = false;
+            g_Memory.syscallReturnPc = 0;
+            g_Memory.rfiUnwind = false;
+            {
+                auto fit = g_Memory.fibers.find(newThread);
+                if (fit != g_Memory.fibers.end() && fit->second.hasSavedFpu) {
+                    std::memcpy(ctx->f, fit->second.fpr, sizeof(ctx->f));
+                    ctx->fpscr = fit->second.fpscr;
+                } else {
+                    std::memset(ctx->f, 0, sizeof(ctx->f));
+                    ctx->fpscr = 0;
+                }
+            }
+            NativeWiiRuntime::GuestFiber& nf = g_Memory.fibers[newThread];
+            if (!nf.handle) {
+                nf.startPc = targetPc;
+                nf.handle = CreateFiber(2 * 1024 * 1024, GuestTuxedoFiberTrampoline, nullptr);
+                static int s_tuxCreateLog = 0;
+                if (s_tuxCreateLog < 64) {
+                    ++s_tuxCreateLog;
+                    Log("[FIBER] create tuxedo thread=" + HexStr(newThread) +
+                        " pc=" + HexStr(targetPc) + " fiber=" + HexStr((uint32_t)(uintptr_t)nf.handle));
+                }
+            }
+            if (nf.handle && nf.handle != currentFiber) {
+                static int s_tuxSwitchLog = 0;
+                if (s_tuxSwitchLog < 20000) {
+                    ++s_tuxSwitchLog;
+                    Log("[FIBER] switch " + HexStr(prevThread) + " -> " + HexStr(newThread) +
+                        " pc=" + HexStr(targetPc) + " inIrq=" + (wasDelivering ? "1" : "0") +
+                        " srr1=" + HexStr(ctx->srr1));
+                }
+                LPVOID targetFiber = nf.handle;
+                {
+                    static int s_swdbgSw = 0;
+                    if (s_swdbgSw < 3000) {
+                        ++s_swdbgSw;
+                        std::string s = "[SWDBG] SW prev=" + HexStr(prevThread) + " new=" + HexStr(newThread) +
+                            " tgtPc=" + HexStr(targetPc) + " wasDeliv=" + (wasDelivering ? "1" : "0") +
+                            " curFiber=" + HexStr((uint32_t)(uintptr_t)currentFiber) +
+                            " tgtFiber=" + HexStr((uint32_t)(uintptr_t)targetFiber) +
+                            " ctxPc=" + HexStr(ctx->pc) + " msr=" + HexStr(ctx->msr) +
+                            " lr=" + HexStr(ctx->lr) + " r1=" + HexStr(ctx->r[1]) +
+                            " r2=" + HexStr(ctx->r[2]) + " r3=" + HexStr(ctx->r[3]) +
+                            " r12=" + HexStr(ctx->r[12]) + " r13=" + HexStr(ctx->r[13]) +
+                            " sprg2=" + HexStr(ctx->sprg[2]) + " srr0=" + HexStr(ctx->srr0) +
+                            " srr1=" + HexStr(ctx->srr1) + " suspNew=" + (nf.suspendedInIrq ? "1" : "0");
+                        if ((newThread - 0x80000000u) + 0x300u < MEM1_SIZE) {
+                            s += " | NEWK pc=" + HexStr(g_Memory.Read32(newThread)) + " msr=" + HexStr(g_Memory.Read32(newThread + 4)) +
+                                 " lr=" + HexStr(g_Memory.Read32(newThread + 12)) + " r1=" + HexStr(g_Memory.Read32(newThread + 0x1c)) +
+                                 " r2=" + HexStr(g_Memory.Read32(newThread + 0x20)) + " r3=" + HexStr(g_Memory.Read32(newThread + 0x24)) +
+                                 " r12=" + HexStr(g_Memory.Read32(newThread + 0x48)) + " r13=" + HexStr(g_Memory.Read32(newThread + 0x4c)) +
+                                 " r14=" + HexStr(g_Memory.Read32(newThread + 0x50)) + " r31=" + HexStr(g_Memory.Read32(newThread + 0x94));
+                        }
+                        if (prevThread != 0 && (prevThread - 0x80000000u) + 0x300u < MEM1_SIZE) {
+                            s += " | PREVK pc=" + HexStr(g_Memory.Read32(prevThread)) + " msr=" + HexStr(g_Memory.Read32(prevThread + 4)) +
+                                 " r1=" + HexStr(g_Memory.Read32(prevThread + 0x1c)) + " r13=" + HexStr(g_Memory.Read32(prevThread + 0x4c));
+                        }
+                        Log(s);
+                    }
+                }
+                SwitchToFiber(targetFiber);
+                {
+                    static int s_swdbgRet = 0;
+                    if (s_swdbgRet < 3000) {
+                        ++s_swdbgRet;
+                        uint32_t curThread = g_Memory.activeGuestThread;
+                        auto rit = g_Memory.fibers.find(curThread);
+                        bool resumedInIrq = (rit != g_Memory.fibers.end()) && rit->second.suspendedInIrq;
+                        Log("[SWDBG] SWRET me=" + HexStr(prevThread) + " active=" + HexStr(curThread) +
+                            " resumedInIrq=" + (resumedInIrq ? "1" : "0") +
+                            " ctxPc=" + HexStr(ctx->pc) + " msr=" + HexStr(ctx->msr) +
+                            " srr0=" + HexStr(ctx->srr0) + " srr1=" + HexStr(ctx->srr1) +
+                            " lr=" + HexStr(ctx->lr) + " r1=" + HexStr(ctx->r[1]) +
+                            " r2=" + HexStr(ctx->r[2]) + " r3=" + HexStr(ctx->r[3]) +
+                            " r12=" + HexStr(ctx->r[12]) + " r13=" + HexStr(ctx->r[13]) +
+                            " sprg2=" + HexStr(ctx->sprg[2]));
+                    }
+                }
+                // Al ritorno su questo fiber: il contesto del nostro thread e' stato ricaricato
+                // in g_GameContext dal path di switch (rfi). Se questo fiber era sospeso dentro
+                // la gestione di un IRQ (prelazione), lo stack host contiene i frame nativi
+                // interrotti (es. funzione ricompilata -> EvaluateCondition -> CheckPendingInterrupts
+                // -> DispatchIndirectBranch -> rfi): NON va abbandonato con longjmp. Si segnala
+                // solo rfiUnwind, cosi' l'IRQ si srotola fino al punto di interruzione e il codice
+                // nativo riprende con lo stato guest ripristinato dal context switch.
+                // Per gli switch volontari (fuori IRQ) invece il contesto KThread punta a un
+                // punto di ripresa interpretabile (es. 0x800A5CE4) e si usa longjmp.
+                uint32_t curThread = g_Memory.activeGuestThread;
+                auto rit = g_Memory.fibers.find(curThread);
+                bool resumedInIrq = (rit != g_Memory.fibers.end()) && rit->second.suspendedInIrq;
+                if (resumedInIrq) {
+                    static int s_tuxPreemptLog = 0;
+                    if (s_tuxPreemptLog < 512) {
+                        ++s_tuxPreemptLog;
+                        Log("[FIBER] preempt-resume thread=" + HexStr(curThread) +
+                            " pc=" + HexStr(ctx->pc) + " (unwind stack IRQ)");
+                    }
+                    g_Memory.rfiUnwind = true;
+                    return;
+                }
+                g_Memory.ResumeCurrentFiberFromGuestContext();
+                g_Memory.rfiUnwind = true;
+                return;
+            }
+            return;
+        }
+        // Nessuno switch: uscita da IRQ prelazione (stesso thread, PC salvato) o da syscall.
+        if ((g_Memory.inSystemCall && targetPc == g_Memory.syscallReturnPc) ||
+            (g_Memory.deliveringIrq && g_Memory.deliveringIrqPc != 0 &&
+             targetPc == g_Memory.deliveringIrqPc && ctx->sprg[2] == g_Memory.activeGuestThread)) {
+            g_Memory.rfiUnwind = true;
+            return;
+        }
+        // RFI generico (vettore/entry exception): prosegue nell'interprete verso targetPc.
+        return;
+    }
 
     // libogc tuxedo (3.x): sia gli switch da codice normale (__PPCContextJump) sia quelli
     // in contesto IRQ (epilogo eccezione con __ppc_next_ctx) caricando il contesto del nuovo
@@ -2817,6 +4172,7 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
                 g_Memory.fibers[prevThread] = { GetCurrentFiber(), 0, false, 0 };
             }
             g_Memory.activeGuestThread = newThread;
+            g_Memory.tempThrDiag[newThread].switches++;
             g_Memory.deliveringIrq = false;
             auto it = g_Memory.fibers.find(newThread);
             if (it == g_Memory.fibers.end() || it->second.handle == nullptr) {
@@ -2883,7 +4239,8 @@ inline void PPC_HandleRfi(PPCContext* ctx) {
         return;
     }
 
-    if (targetPc == MAGIC_IRQ_RETURN) {
+    if (targetPc == MAGIC_IRQ_RETURN ||
+        (g_Memory.inSystemCall && targetPc == g_Memory.syscallReturnPc)) {
         g_Memory.rfiUnwind = true;
     }
 }
@@ -3284,9 +4641,20 @@ inline bool NativeWiiRuntime::Step(PPCContext* ctx, bool* outReturned, NativeWii
         if (interpCallStack) {
             if (!IsValidCodeTarget(target)) {
                 static uint32_t s_badStepLogs = 0;
-                if (s_badStepLogs < 16) {
+                if (s_badStepLogs < 32) {
                     ++s_badStepLogs;
-                    Log("[WARN] Branch indiretto non valido: target=" + HexStr(target) + " LR=" + HexStr(ctx->lr));
+                    const uint32_t sft = Read32(0x801B57ECu);
+                    Log("[WARN] Branch indiretto non valido: target=" + HexStr(target) + " LR=" + HexStr(ctx->lr) +
+                        " r3=" + HexStr(ctx->r[3]) + " r13=" + HexStr(ctx->r[13]) + " r1=" + HexStr(ctx->r[1]) +
+                        " pc=" + HexStr(ctx->pc) + " activeTh=" + HexStr(activeGuestThread) +
+                        " deliveringIrq=" + std::to_string(deliveringIrq ? 1 : 0) +
+                        " s_firstTask=" + HexStr(sft));
+                    if (sft >= 0x80000000u && (sft - 0x80000000u) + 0x30u < MEM1_SIZE) {
+                        Log("  | task[0] next=" + HexStr(Read32(sft + 0)) +
+                            " fn=" + HexStr(Read32(sft + 4)) +
+                            " target=" + HexStr(Read32(sft + 8)) +
+                            " period=" + HexStr(Read32(sft + 12)));
+                    }
                 }
                 return 0;
             }

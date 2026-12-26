@@ -26,11 +26,11 @@
 #include <fstream>
 #include <iostream>
 #include <algorithm>
+#include <cmath>
 #include "wii_types.hpp"
 #include "wbfs_reader.hpp"
 #include "recompiler_api.hpp"
 #include "build_log.hpp"
-#include "studio_log_view.hpp"
 #include "studio_version.hpp"
 
 #pragma comment(lib, "comctl32.lib")
@@ -41,6 +41,15 @@
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
 #endif
 
 // Custom Window Messages
@@ -53,46 +62,30 @@
 // UI IDs
 #define IDC_BTN_BROWSE      102
 #define IDC_BTN_RUN         104
-#define IDC_EDIT_CONSOLE    105
 #define IDC_BTN_COMPILE     107
 #define IDC_CHECK_UPDATES   108
-#define IDC_LOG_INFO        109
-#define IDC_LOG_WARNING     110
-#define IDC_LOG_ERROR       111
 #define IDC_LOG_COPY        112
 #define IDC_LOG_CLEAR       113
 #define IDT_MARQUEE         1
 
-// Palette della scheda (proposta E)
-static const COLORREF kColorBg        = RGB(0xF7, 0xF4, 0xEE);
-static const COLORREF kColorLogBg     = RGB(0xEB, 0xE6, 0xDC);
-static const COLORREF kColorText      = RGB(0x24, 0x21, 0x1C);
-static const COLORREF kColorSecondary = RGB(0x6E, 0x67, 0x5C);
-static const COLORREF kColorBorder    = RGB(0xD8, 0xD2, 0xC6);
-static const COLORREF kColorAccent    = RGB(0x1F, 0x6B, 0x45);
-static const COLORREF kColorAccentDim = RGB(0x18, 0x56, 0x37);
-static const COLORREF kColorWhite     = RGB(0xFF, 0xFF, 0xFF);
-
-// Metriche del layout (px a 96 DPI)
-static const int kMargin       = 40;
-static const int kCardSize     = 440;
-static const int kCardGap      = 40;
-static const int kTitleHeight  = 34;
-static const int kRowHeight    = 44;
-static const int kButtonHeight = 38;
-static const int kButtonGap    = 16;
-static const int kLogGap       = 48;
-
-struct LogButtonSpec { int id; const wchar_t* label; int width; };
-static constexpr std::array<LogButtonSpec, 5> kLogButtons{{
-    {IDC_LOG_INFO, L"Info", 72}, {IDC_LOG_WARNING, L"Warning", 92},
-    {IDC_LOG_ERROR, L"Errori", 76}, {IDC_LOG_COPY, L"Copia log", 96},
-    {IDC_LOG_CLEAR, L"Pulisci log", 104}
-}};
+// Palette minimal dark (mockup minimal_dark.png)
+static const COLORREF kColorBg        = RGB(12, 13, 15);     // #0C0D0F
+static const COLORREF kColorCard      = RGB(18, 19, 22);     // #121316
+static const COLORREF kColorCardLine  = RGB(34, 36, 41);     // #222429
+static const COLORREF kColorText      = RGB(236, 236, 238);  // #ECECEE
+static const COLORREF kColorSecondary = RGB(139, 141, 148);  // #8B8D94
+static const COLORREF kColorMuted     = RGB(98, 101, 109);   // #62656D
+static const COLORREF kColorTag       = RGB(85, 88, 95);     // #55585F
+static const COLORREF kColorSubtle    = RGB(124, 127, 135);  // #7C7F87
+static const COLORREF kColorAccent    = RGB(145, 201, 219);  // #91C9DB
+static const COLORREF kColorBtnDark   = RGB(23, 24, 28);     // #17181C
+static const COLORREF kColorWarn      = RGB(196, 160, 90);   // #C4A05A
+static const COLORREF kColorError     = RGB(212, 106, 106);  // #D46A6A
 
 // DPI corrente della finestra (96 = 100%).
 static UINT g_Dpi = 96;
 static inline int Dp(int v) { return MulDiv(v, (int)g_Dpi, 96); }
+static inline float Dpf(float v) { return v * (float)g_Dpi / 96.0f; }
 static inline UINT QueryWindowDpi(HWND hwnd) {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (user32) {
@@ -115,25 +108,23 @@ HWND g_hWndMain = nullptr;
 HWND g_hBtnBrowse = nullptr;
 HWND g_hBtnCompile = nullptr;
 HWND g_hBtnRun = nullptr;
-HWND g_hBtnUpdate = nullptr;
-HWND g_hEditConsole = nullptr;
 
-HFONT g_hFontUI = nullptr;
-HFONT g_hFontTitle = nullptr;
-HFONT g_hFontCardTitle = nullptr;
-HFONT g_hFontConsole = nullptr;
+HFONT g_hFontHeading = nullptr;
+HFONT g_hFontButton = nullptr;
+HFONT g_hFontStatus = nullptr;
+HFONT g_hFontLabel = nullptr;
+HFONT g_hFontFooter = nullptr;
+HFONT g_hFontMono = nullptr;
 HBRUSH g_hBgBrush = nullptr;
-HBRUSH g_hLogBrush = nullptr;
 HBRUSH g_hBorderBrush = nullptr;
 HBRUSH g_hAccentBrush = nullptr;
-HBRUSH g_hAccentDimBrush = nullptr;
-HPEN g_hBorderPen = nullptr;
-HPEN g_hDashPen = nullptr;
+HBRUSH g_hThumbBrush = nullptr;
 
 bool g_Compiling = false;
 bool g_RunReady = false;
 UINT_PTR g_MarqueeTimer = 0;
 int g_MarqueePos = 0;
+int g_HoverButton = 0;
 enum class StatusKind { None, Info, Success, Error };
 std::wstring g_StatusText;
 StatusKind g_StatusKind = StatusKind::None;
@@ -142,8 +133,25 @@ std::mutex g_LogMutex;
 std::queue<std::wstring> g_LogQueue;
 bool g_LogMessagePending = false;
 std::ofstream g_BuildLog;
-StudioLogView g_StudioLog;
-std::array<HWND, kLogButtons.size()> g_hLogButtons{};
+
+// Output disegnato direttamente in main_gui.cpp (studio_log_view.hpp resta per i test).
+struct LogEntry {
+    std::wstring text;
+    BuildLogLevel level;
+};
+struct LogRow {
+    std::wstring text;
+    bool first;
+    BuildLogLevel level;
+};
+std::vector<LogEntry> g_LogLines;
+std::vector<LogRow> g_LogRows;
+unsigned long long g_LogVersion = 0;
+unsigned long long g_LogRowsVersion = ~0ull;
+int g_LogRowsWidth = -1;
+int g_LogScroll = 0;
+bool g_LogFollow = true;
+
 std::thread g_WorkerThread;
 std::thread g_UpdateThread;
 std::wstring g_UpdateResult;
@@ -572,74 +580,45 @@ static bool LogAndRun(const std::wstring& tag, const std::wstring& cmdLine, cons
     return RunProcessCapture(cmdLine, workingDir);
 }
 
-// --- UI: risorse, layout e disegno (proposta E) --------------------------
+// --- UI: risorse, layout e disegno (minimal dark) -------------------------
 static HFONT MakeUiFont(int px, int weight, const wchar_t* face) {
     return CreateFontW(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
         DEFAULT_PITCH | FF_DONTCARE, face);
 }
 
-static int CALLBACK FontPresenceProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) {
-    *reinterpret_cast<bool*>(lp) = true;
-    return 0;
-}
-
-static bool FontInstalled(const wchar_t* face) {
-    HDC dc = GetDC(nullptr);
-    if (!dc) return false;
-    LOGFONTW lf = {};
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lstrcpynW(lf.lfFaceName, face, LF_FACESIZE);
-    bool found = false;
-    EnumFontFamiliesExW(dc, &lf, FontPresenceProc, reinterpret_cast<LPARAM>(&found), 0);
-    ReleaseDC(nullptr, dc);
-    return found;
-}
-
 static void CreateUiResources() {
-    g_hFontUI = MakeUiFont(Dp(14), FW_NORMAL, L"Segoe UI");
-    g_hFontTitle = MakeUiFont(Dp(24), 600, L"Segoe UI");
-    g_hFontCardTitle = MakeUiFont(Dp(16), 600, L"Segoe UI");
-    const wchar_t* mono = FontInstalled(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas";
-    g_hFontConsole = MakeUiFont(Dp(13), FW_NORMAL, mono);
-
+    g_hFontHeading = MakeUiFont(Dp(26), 600, L"Segoe UI");
+    g_hFontButton  = MakeUiFont(Dp(12), 600, L"Segoe UI");
+    g_hFontStatus  = MakeUiFont(Dp(14), FW_NORMAL, L"Segoe UI");
+    g_hFontLabel   = MakeUiFont(Dp(13), 600, L"Segoe UI");
+    g_hFontFooter  = MakeUiFont(Dp(12), FW_NORMAL, L"Segoe UI");
+    g_hFontMono    = MakeUiFont(Dp(13), FW_NORMAL, L"Consolas");
     g_hBgBrush = CreateSolidBrush(kColorBg);
-    g_hLogBrush = CreateSolidBrush(kColorLogBg);
-    g_hBorderBrush = CreateSolidBrush(kColorBorder);
+    g_hBorderBrush = CreateSolidBrush(kColorCardLine);
     g_hAccentBrush = CreateSolidBrush(kColorAccent);
-    g_hAccentDimBrush = CreateSolidBrush(kColorAccentDim);
-    g_hBorderPen = CreatePen(PS_SOLID, std::max(1, Dp(1)), kColorBorder);
-
-    LOGBRUSH lb = {};
-    lb.lbStyle = BS_SOLID;
-    lb.lbColor = kColorBorder;
-    DWORD pattern[2] = {(DWORD)Dp(4), (DWORD)Dp(4)};
-    g_hDashPen = ExtCreatePen(PS_GEOMETRIC | PS_USERSTYLE | PS_ENDCAP_FLAT, std::max(1, Dp(1)), &lb, 2, pattern);
-    if (!g_hDashPen) g_hDashPen = CreatePen(PS_DASH, 1, kColorBorder);
+    g_hThumbBrush = CreateSolidBrush(RGB(45, 48, 55));
+    g_LogRowsVersion = ~0ull;
+    g_LogRowsWidth = -1;
 }
 
 static void ApplyUiFonts() {
-    if (g_hBtnBrowse) SendMessageW(g_hBtnBrowse, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
-    if (g_hBtnCompile) SendMessageW(g_hBtnCompile, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
-    if (g_hBtnRun) SendMessageW(g_hBtnRun, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
-    if (g_hBtnUpdate) SendMessageW(g_hBtnUpdate, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
-    for (HWND button : g_hLogButtons)
-        if (button) SendMessageW(button, WM_SETFONT, (WPARAM)g_hFontUI, TRUE);
-    g_StudioLog.SetFont(g_hFontConsole, g_Dpi);
+    if (g_hBtnBrowse) SendMessageW(g_hBtnBrowse, WM_SETFONT, (WPARAM)g_hFontButton, TRUE);
+    if (g_hBtnCompile) SendMessageW(g_hBtnCompile, WM_SETFONT, (WPARAM)g_hFontButton, TRUE);
+    if (g_hBtnRun) SendMessageW(g_hBtnRun, WM_SETFONT, (WPARAM)g_hFontButton, TRUE);
 }
 
 static void DestroyUiResources() {
-    if (g_hFontUI) { DeleteObject(g_hFontUI); g_hFontUI = nullptr; }
-    if (g_hFontTitle) { DeleteObject(g_hFontTitle); g_hFontTitle = nullptr; }
-    if (g_hFontCardTitle) { DeleteObject(g_hFontCardTitle); g_hFontCardTitle = nullptr; }
-    if (g_hFontConsole) { DeleteObject(g_hFontConsole); g_hFontConsole = nullptr; }
+    if (g_hFontHeading) { DeleteObject(g_hFontHeading); g_hFontHeading = nullptr; }
+    if (g_hFontButton) { DeleteObject(g_hFontButton); g_hFontButton = nullptr; }
+    if (g_hFontStatus) { DeleteObject(g_hFontStatus); g_hFontStatus = nullptr; }
+    if (g_hFontLabel) { DeleteObject(g_hFontLabel); g_hFontLabel = nullptr; }
+    if (g_hFontFooter) { DeleteObject(g_hFontFooter); g_hFontFooter = nullptr; }
+    if (g_hFontMono) { DeleteObject(g_hFontMono); g_hFontMono = nullptr; }
     if (g_hBgBrush) { DeleteObject(g_hBgBrush); g_hBgBrush = nullptr; }
-    if (g_hLogBrush) { DeleteObject(g_hLogBrush); g_hLogBrush = nullptr; }
     if (g_hBorderBrush) { DeleteObject(g_hBorderBrush); g_hBorderBrush = nullptr; }
     if (g_hAccentBrush) { DeleteObject(g_hAccentBrush); g_hAccentBrush = nullptr; }
-    if (g_hAccentDimBrush) { DeleteObject(g_hAccentDimBrush); g_hAccentDimBrush = nullptr; }
-    if (g_hBorderPen) { DeleteObject(g_hBorderPen); g_hBorderPen = nullptr; }
-    if (g_hDashPen) { DeleteObject(g_hDashPen); g_hDashPen = nullptr; }
+    if (g_hThumbBrush) { DeleteObject(g_hThumbBrush); g_hThumbBrush = nullptr; }
 }
 
 static bool HasSelectedFile() {
@@ -680,176 +659,373 @@ static bool RunButtonAvailable() {
     return std::filesystem::exists(g_LastBuiltExe, ec);
 }
 
-// Un solo pulsante pieno: quello del passo attivo.
-static int FilledButtonId() {
-    if (g_Compiling) return IDC_BTN_COMPILE;
-    if (RunButtonAvailable()) return IDC_BTN_RUN;
-    if (g_HasRepoSources && HasSelectedFile()) return IDC_BTN_COMPILE;
-    return IDC_BTN_BROWSE;
+static std::wstring DefaultStatusText() {
+    return HasSelectedFile() ? L"File pronto: avvia Ricompila in EXE." : L"Scegli un file per iniziare";
+}
+
+static bool EqualsNoCase(const std::wstring& a, const wchar_t* b) {
+    const size_t n = wcslen(b);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (towlower(a[i]) != towlower(b[i])) return false;
+    }
+    return true;
+}
+
+// I tag interni di Studio ([INFO], [PROC], [BOOT]...) non vengono mostrati: resta il messaggio.
+static LogEntry NormalizeLogLine(const std::wstring& raw) {
+    LogEntry entry{raw, ClassifyBuildLogLine(raw)};
+    if (!raw.empty() && raw[0] == L'[') {
+        const size_t close = raw.find(L']');
+        if (close != std::wstring::npos && close <= 24) {
+            const std::wstring tag = raw.substr(1, close - 1);
+            static const wchar_t* kStudioTags[] = {
+                L"info", L"errore", L"attenzione", L"fatale", L"warn", L"warning",
+                L"error", L"fatal", L"boot", L"gui", L"log", L"disc", L"proc",
+                L"recomp", L"run", L"build", L"cmake-cfg",
+                L"step 1/3", L"step 2/3", L"step 3/3"
+            };
+            bool studioTag = false;
+            for (const wchar_t* t : kStudioTags) {
+                if (EqualsNoCase(tag, t)) { studioTag = true; break; }
+            }
+            if (studioTag) {
+                size_t start = close + 1;
+                while (start < raw.size() && raw[start] == L' ') ++start;
+                entry.text = raw.substr(start);
+            }
+        }
+    }
+    return entry;
+}
+
+static const wchar_t* LevelTag(BuildLogLevel level) {
+    if (level == BuildLogLevel::Warning) return L"warn";
+    if (level == BuildLogLevel::Error) return L"error";
+    return L"info";
+}
+
+static COLORREF LevelTagColor(BuildLogLevel level) {
+    if (level == BuildLogLevel::Warning) return kColorWarn;
+    if (level == BuildLogLevel::Error) return kColorError;
+    return kColorTag;
+}
+
+static COLORREF LevelMsgColor(BuildLogLevel level) {
+    if (level == BuildLogLevel::Warning) return RGB(166, 158, 140);
+    if (level == BuildLogLevel::Error) return RGB(208, 134, 134);
+    return kColorSecondary;
+}
+
+static inline float Clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+// Rettangolo arrotondato con antialiasing 1px, composto sopra un fondo tinta unita.
+static void FillRoundedAA(HDC dc, const RECT& rc, int radius, COLORREF fill, COLORREF border,
+                          int borderW, COLORREF backdrop) {
+    const int w = (int)(rc.right - rc.left);
+    const int h = (int)(rc.bottom - rc.top);
+    if (w <= 0 || h <= 0) return;
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits) {
+        if (mem) DeleteDC(mem);
+        if (bmp) DeleteObject(bmp);
+        HBRUSH fallback = CreateSolidBrush(fill);
+        HGDIOBJ oldBr = SelectObject(dc, fallback);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBr);
+        DeleteObject(fallback);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    const float hx = (float)w * 0.5f, hy = (float)h * 0.5f;
+    const float rad = (float)std::min(radius, std::min(w, h) / 2);
+    const float bw = (float)std::max(0, borderW);
+    const float backR = (float)GetRValue(backdrop), backG = (float)GetGValue(backdrop), backB = (float)GetBValue(backdrop);
+    const float fillR = (float)GetRValue(fill), fillG = (float)GetGValue(fill), fillB = (float)GetBValue(fill);
+    const float lineR = (float)GetRValue(border), lineG = (float)GetGValue(border), lineB = (float)GetBValue(border);
+    unsigned char* dst = static_cast<unsigned char*>(bits);
+    for (int y = 0; y < h; ++y) {
+        const float py = (float)y + 0.5f - hy;
+        const float qy = std::fabs(py) - (hy - rad);
+        unsigned char* row = dst + (size_t)y * w * 4;
+        for (int x = 0; x < w; ++x) {
+            const float px = (float)x + 0.5f - hx;
+            const float qx = std::fabs(px) - (hx - rad);
+            const float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
+            const float d = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rad;
+            const float aOut = Clamp01(0.5f - d);
+            const float aIn = bw > 0.0f ? Clamp01(0.5f - (d + bw)) : aOut;
+            const float aLine = aOut - aIn;
+            const float aBack = 1.0f - aOut;
+            unsigned char* p = row + x * 4;
+            p[0] = (unsigned char)std::clamp((int)(backB * aBack + lineB * aLine + fillB * aIn + 0.5f), 0, 255);
+            p[1] = (unsigned char)std::clamp((int)(backG * aBack + lineG * aLine + fillG * aIn + 0.5f), 0, 255);
+            p[2] = (unsigned char)std::clamp((int)(backR * aBack + lineR * aLine + fillR * aIn + 0.5f), 0, 255);
+            p[3] = 255;
+        }
+    }
+    BitBlt(dc, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+// Icona della scheda: cerchio esterno, alone e anello cyan, campionati 4x4 per pixel.
+static void DrawCardIcon(HDC dc, int cx, int cy) {
+    int size = Dp(80);
+    if (size < 40) size = 40;
+    if (size & 1) ++size;
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (!mem || !bmp || !bits) {
+        if (mem) DeleteDC(mem);
+        if (bmp) DeleteObject(bmp);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    const float outerIn = Dpf(34.55f), outerOut = Dpf(35.55f);
+    const float ringIn = Dpf(8.7f), ringOut = Dpf(10.3f);
+    const float glowEnd = Dpf(23.5f);
+    const float half = (float)size * 0.5f;
+    const float cardR = 18.0f, cardG = 19.0f, cardB = 22.0f;
+    const float glowR = 31.0f, glowG = 37.0f, glowB = 42.0f;
+    unsigned char* dst = static_cast<unsigned char*>(bits);
+    const int ss = 4;
+    for (int y = 0; y < size; ++y) {
+        unsigned char* row = dst + (size_t)y * size * 4;
+        for (int x = 0; x < size; ++x) {
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+            for (int sy = 0; sy < ss; ++sy) {
+                const float dy = (float)y + (sy + 0.5f) / ss - half;
+                for (int sx = 0; sx < ss; ++sx) {
+                    const float dx = (float)x + (sx + 0.5f) / ss - half;
+                    const float d = std::sqrt(dx * dx + dy * dy);
+                    float r = cardR, g = cardG, b = cardB;
+                    if (d >= ringIn && d <= ringOut) {
+                        r = 145.0f; g = 201.0f; b = 219.0f;
+                    } else if (d > ringOut && d < glowEnd) {
+                        const float t = Clamp01((glowEnd - d) / (glowEnd - ringOut));
+                        r = cardR + (glowR - cardR) * t;
+                        g = cardG + (glowG - cardG) * t;
+                        b = cardB + (glowB - cardB) * t;
+                    } else if (d >= outerIn && d <= outerOut) {
+                        r = 81.0f; g = 84.0f; b = 91.0f;
+                    }
+                    sr += r; sg += g; sb += b;
+                }
+            }
+            const float inv = 1.0f / (float)(ss * ss);
+            unsigned char* p = row + x * 4;
+            p[0] = (unsigned char)std::clamp((int)(sb * inv + 0.5f), 0, 255);
+            p[1] = (unsigned char)std::clamp((int)(sg * inv + 0.5f), 0, 255);
+            p[2] = (unsigned char)std::clamp((int)(sr * inv + 0.5f), 0, 255);
+            p[3] = 255;
+        }
+    }
+    BitBlt(dc, cx - size / 2, cy - size / 2, size, size, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
 }
 
 struct UiLayout {
     RECT card;
-    RECT right;
-    RECT title;
+    int iconCx;
+    int iconCy;
+    RECT browse;
+    RECT action;
     RECT status;
-    RECT table;
-    RECT buttons;
-    RECT progress;
-    RECT logBand;
-    RECT logEdit;
-    RECT updateButton;
-    RECT filterLabel;
-    std::array<RECT, kLogButtons.size()> logButtons;
-    int labelWidth;
+    RECT compile;
+    RECT run;
+    int separatorY;
+    RECT marquee;
+    RECT outputLabel;
+    int contentLeft;
+    int contentRight;
+    RECT logView;
+    int logTop;
+    int rowPitch;
+    int msgX;
+    RECT footerLeft;
+    RECT footerRight;
 };
 
 static UiLayout ComputeLayout(HWND hwnd) {
     RECT rc = {};
-    GetClientRect(hwnd, &rc);
+    if (hwnd) GetClientRect(hwnd, &rc);
     const int w = std::max(1, (int)(rc.right - rc.left));
     const int h = std::max(1, (int)(rc.bottom - rc.top));
-    const int m = Dp(kMargin);
-
-    int card = Dp(kCardSize);
-    const int maxCardW = w - 2 * m - Dp(kCardGap) - Dp(320);
-    if (card > maxCardW) card = maxCardW;
-    if (card < Dp(240)) card = std::max(1, w - 2 * m);
-
-    // Spazio verticale: il log deve restare visibile.
-    const int minBand = Dp(190);
-    const int maxCardH = h - 2 * m - Dp(20) - minBand;
-    if (card > maxCardH) card = std::max(Dp(200), maxCardH);
+    const int sideMin = Dp(24);
+    int cw = Dp(880);
+    if (cw > w - 2 * sideMin) cw = std::max(1, w - 2 * sideMin);
+    const int cx0 = (w - cw) / 2;
+    const int cx1 = cx0 + cw;
 
     UiLayout L = {};
-    L.card = {m, m, m + card, m + card};
-    int rightX = L.card.right + Dp(kCardGap);
-    if (rightX > w - m - Dp(200)) rightX = std::max((int)L.card.right + Dp(20), w - m - Dp(200));
-    L.right = {rightX, m, w - m, m + card};
-
-    L.title = {rightX, m + Dp(4), w - m, m + Dp(4) + Dp(kTitleHeight)};
-    const int tableTop = m + Dp(54);
-    L.table = {rightX, tableTop, w - m, tableTop + 4 * Dp(kRowHeight)};
-    L.status = {rightX, L.table.bottom + Dp(18), w - m, L.table.bottom + Dp(18) + Dp(24)};
-
-    const int btnY = L.card.bottom - Dp(kButtonHeight);
-    L.buttons = {rightX, btnY, w - m, L.card.bottom};
-    L.progress = {rightX, btnY - Dp(22), w - m, btnY - Dp(18)};
-
-    int bandTop = L.card.bottom + Dp(kLogGap);
-    if (bandTop > h - minBand) bandTop = h - minBand;
-    if (bandTop < L.card.bottom + Dp(20)) bandTop = L.card.bottom + Dp(20);
-    if (bandTop < 0) bandTop = 0;
-    if (bandTop > h) bandTop = h;
-    L.logBand = {0, bandTop, w, h};
-    L.updateButton = {w - m - Dp(184), bandTop + Dp(5), w - m, bandTop + Dp(35)};
-    L.filterLabel = {m, bandTop + Dp(40), m + Dp(52), bandTop + Dp(70)};
-    int x = m + Dp(56);
-    for (size_t i = 0; i < kLogButtons.size(); ++i) {
-        const int right = x + Dp(kLogButtons[i].width);
-        L.logButtons[i] = {x, bandTop + Dp(40), right, bandTop + Dp(70)};
-        x = right + Dp(8);
-    }
-    const int logTop = bandTop + Dp(80);
-    L.logEdit = {m, logTop, w - m, std::max(logTop + Dp(10), h - Dp(16))};
-    L.labelWidth = (w - m - rightX >= Dp(520)) ? Dp(136) : Dp(92);
+    L.contentLeft = cx0;
+    L.contentRight = cx1;
+    L.card = {cx0, Dp(57), cx1, Dp(57) + Dp(376)};
+    L.iconCx = (cx0 + cx1) / 2;
+    L.iconCy = L.card.top + Dp(102);
+    L.browse = {L.iconCx - Dp(61), L.card.top + Dp(266), L.iconCx + Dp(61), L.card.top + Dp(310)};
+    L.action = {cx0, L.card.bottom + Dp(20), cx1, L.card.bottom + Dp(64)};
+    const int runW = Dp(127), compileW = Dp(160), gap = Dp(12);
+    L.run = {cx1 - runW, L.action.top, cx1, L.action.bottom};
+    L.compile = {L.run.left - gap - compileW, L.action.top, L.run.left - gap, L.action.bottom};
+    L.status = {cx0, L.action.top + Dp(12), L.compile.left - Dp(16), L.action.bottom};
+    L.separatorY = L.action.bottom + Dp(56);
+    L.marquee = {cx0, L.separatorY - Dp(1), cx1, L.separatorY + Dp(3)};
+    L.outputLabel = {cx0, L.separatorY + Dp(21), cx1, L.separatorY + Dp(60)};
+    L.rowPitch = Dp(32);
+    L.logTop = L.separatorY + Dp(55);
+    L.msgX = cx0 + Dp(52);
+    const int footerTop = h - Dp(26);
+    L.footerLeft = {Dp(24), footerTop, std::max(Dp(24), cx1), footerTop + Dp(24)};
+    L.footerRight = {cx0, footerTop, std::max(cx0 + 1, w - Dp(25)), footerTop + Dp(24)};
+    const int logBottom = std::max(L.logTop, footerTop - Dp(10));
+    L.logView = {cx0, L.logTop, std::max(cx0, cx1 - Dp(12)), logBottom};
     return L;
-}
-
-static RECT BrowseRect(const UiLayout& L, bool hasFile) {
-    const int cx = (L.card.left + L.card.right) / 2;
-    const int bw = Dp(104);
-    const int bh = Dp(kButtonHeight);
-    if (!hasFile) {
-        const int cardH = (int)(L.card.bottom - L.card.top);
-        const int top = L.card.top + MulDiv(cardH, 277, 440);
-        return {cx - bw / 2, top, cx + (bw - bw / 2), top + bh};
-    }
-    const int top = L.card.bottom - Dp(82);
-    return {cx - bw / 2, top, cx + (bw - bw / 2), top + bh};
 }
 
 static void LayoutUi(HWND hwnd) {
     if (!hwnd) return;
     const UiLayout L = ComputeLayout(hwnd);
-    const bool hasFile = HasSelectedFile();
-
-    if (g_hBtnBrowse) {
-        const RECT b = BrowseRect(L, hasFile);
-        MoveWindow(g_hBtnBrowse, b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE);
-    }
-    const int bh = Dp(kButtonHeight);
-    if (g_hBtnUpdate) {
-        const RECT b = L.updateButton;
-        MoveWindow(g_hBtnUpdate, b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE);
-    }
-    for (size_t i = 0; i < g_hLogButtons.size(); ++i) {
-        const RECT b = L.logButtons[i];
-        if (g_hLogButtons[i]) MoveWindow(g_hLogButtons[i], b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE);
-    }
-    int bw = (int)(L.buttons.right - L.buttons.left - Dp(kButtonGap)) / 2;
-    if (bw < Dp(80)) bw = Dp(80);
-    if (g_hBtnCompile) {
-        MoveWindow(g_hBtnCompile, L.buttons.left, L.buttons.top, bw, bh, TRUE);
-    }
-    if (g_hBtnRun) {
-        MoveWindow(g_hBtnRun, L.buttons.left + bw + Dp(kButtonGap), L.buttons.top, bw, bh, TRUE);
-    }
-    if (g_hEditConsole) {
-        const int ew = std::max(10, (int)(L.logEdit.right - L.logEdit.left));
-        const int eh = std::max(10, (int)(L.logEdit.bottom - L.logEdit.top));
-        MoveWindow(g_hEditConsole, L.logEdit.left, L.logEdit.top, ew, eh, TRUE);
-    }
+    auto place = [](HWND child, const RECT& r) {
+        if (!child) return;
+        MoveWindow(child, r.left, r.top, std::max(1, (int)(r.right - r.left)),
+                   std::max(1, (int)(r.bottom - r.top)), TRUE);
+    };
+    place(g_hBtnBrowse, L.browse);
+    place(g_hBtnCompile, L.compile);
+    place(g_hBtnRun, L.run);
 }
 
-static BuildLogLevel LogFilterLevel(int id) {
-    if (id == IDC_LOG_WARNING) return BuildLogLevel::Warning;
-    if (id == IDC_LOG_ERROR) return BuildLogLevel::Error;
-    return BuildLogLevel::Info;
+static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                           UINT_PTR uIdSubclass, DWORD_PTR) {
+    if (msg == WM_MOUSEMOVE) {
+        if (g_HoverButton != (int)uIdSubclass) {
+            g_HoverButton = (int)uIdSubclass;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
+    } else if (msg == WM_MOUSELEAVE) {
+        if (g_HoverButton == (int)uIdSubclass) {
+            g_HoverButton = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    } else if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ButtonSubclassProc, uIdSubclass);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
-
-static bool IsLogFilter(int id) { return id >= IDC_LOG_INFO && id <= IDC_LOG_ERROR; }
 
 static void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
     if (!dis) return;
     HDC dc = dis->hDC;
     const RECT rc = dis->rcItem;
+    const int id = (int)dis->CtlID;
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0 && !disabled;
     const bool focused = (dis->itemState & ODS_FOCUS) != 0 && !disabled;
-    const bool filled = dis->CtlID == FilledButtonId() ||
-                        (IsLogFilter((int)dis->CtlID) && g_StudioLog.Enabled(LogFilterLevel((int)dis->CtlID)));
-    const int rad = Dp(8);
+    const bool hot = g_HoverButton == id && !disabled;
+    const bool primary = id == IDC_BTN_BROWSE;
 
-    HGDIOBJ oldPen = nullptr;
-    HGDIOBJ oldBrush = nullptr;
-    if (filled) {
-        oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        oldBrush = SelectObject(dc, pressed ? g_hAccentDimBrush : g_hAccentBrush);
+    COLORREF fill, border, text, backdrop;
+    int borderW = std::max(1, Dp(1));
+    if (primary && !disabled) {
+        backdrop = kColorCard;
+        fill = pressed ? RGB(210, 211, 214) : hot ? RGB(226, 227, 229) : kColorText;
+        border = fill;
+        borderW = 0;
+        text = kColorBg;
     } else {
-        oldPen = SelectObject(dc, g_hBorderPen);
-        oldBrush = SelectObject(dc, pressed ? g_hBorderBrush : g_hBgBrush);
+        backdrop = primary ? kColorCard : kColorBg;
+        fill = pressed ? RGB(16, 17, 20) : hot ? RGB(31, 33, 37) : kColorBtnDark;
+        border = disabled ? kColorCardLine : (hot || pressed) ? RGB(48, 51, 58) : RGB(42, 45, 51);
+        text = disabled ? kColorMuted : kColorText;
     }
-    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, rad, rad);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
+    FillRoundedAA(dc, rc, Dp(8), fill, border, borderW, backdrop);
 
-    wchar_t text[128] = {};
-    GetWindowTextW(dis->hwndItem, text, 128);
+    wchar_t label[128] = {};
+    GetWindowTextW(dis->hwndItem, label, 128);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, filled ? kColorWhite : (disabled ? kColorSecondary : kColorText));
-    HGDIOBJ oldFont = SelectObject(dc, g_hFontUI);
+    SetTextColor(dc, text);
+    HGDIOBJ oldFont = SelectObject(dc, g_hFontButton);
     RECT tr = rc;
-    if (pressed) OffsetRect(&tr, 0, 1);
-    DrawTextW(dc, text, -1, &tr, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    if (pressed) OffsetRect(&tr, 0, Dp(1));
+    DrawTextW(dc, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, oldFont);
 
     if (focused) {
         RECT fr = rc;
         InflateRect(&fr, -Dp(4), -Dp(4));
-        SetTextColor(dc, filled ? kColorWhite : kColorText);
         DrawFocusRect(dc, &fr);
     }
+}
+
+static void WrapLogText(HDC dc, const std::wstring& text, int maxWidth, std::vector<std::wstring>& out) {
+    if (text.empty()) {
+        out.push_back(L"");
+        return;
+    }
+    const int maxW = std::max(Dp(40), maxWidth);
+    const size_t n = text.size();
+    size_t pos = 0;
+    while (pos < n) {
+        while (pos < n && text[pos] == L' ') ++pos;
+        if (pos >= n) break;
+        int fit = 0;
+        SIZE sz = {};
+        GetTextExtentExPointW(dc, text.c_str() + pos, (int)(n - pos), maxW, &fit, nullptr, &sz);
+        if (fit <= 0) fit = 1;
+        if (pos + (size_t)fit < n) {
+            const size_t brk = text.rfind(L' ', pos + (size_t)fit - 1);
+            if (brk != std::wstring::npos && brk > pos) fit = (int)(brk - pos);
+        }
+        size_t len = (size_t)fit;
+        while (len > 0 && text[pos + len - 1] == L' ') --len;
+        out.push_back(text.substr(pos, len));
+        pos += (size_t)fit;
+    }
+    if (out.empty()) out.push_back(L"");
+}
+
+static void EnsureLogRows(HDC dc, int msgWidth) {
+    if (g_LogRowsVersion == g_LogVersion && g_LogRowsWidth == msgWidth) return;
+    g_LogRows.clear();
+    HGDIOBJ oldFont = g_hFontMono ? SelectObject(dc, g_hFontMono) : nullptr;
+    std::vector<std::wstring> wrapped;
+    for (const auto& entry : g_LogLines) {
+        wrapped.clear();
+        WrapLogText(dc, entry.text, msgWidth, wrapped);
+        const bool blank = entry.text.empty();
+        for (size_t i = 0; i < wrapped.size(); ++i) {
+            g_LogRows.push_back({ std::move(wrapped[i]), i == 0 && !blank, entry.level });
+        }
+    }
+    if (oldFont) SelectObject(dc, oldFont);
+    g_LogRowsVersion = g_LogVersion;
+    g_LogRowsWidth = msgWidth;
 }
 
 static void PaintUi(HWND hwnd, HDC dc) {
@@ -861,133 +1037,151 @@ static void PaintUi(HWND hwnd, HDC dc) {
     const bool hasFile = HasSelectedFile();
     SetBkMode(dc, TRANSPARENT);
 
-    // Riquadro di rilascio con bordo tratteggiato.
-    HGDIOBJ oldPen = SelectObject(dc, g_hDashPen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, L.card.left, L.card.top, L.card.right, L.card.bottom);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
+    // Scheda principale con icona, titolo e pulsante di scelta file.
+    FillRoundedAA(dc, L.card, Dp(16), kColorCard, kColorCardLine, std::max(1, Dp(1)), kColorBg);
+    DrawCardIcon(dc, L.iconCx, L.iconCy);
 
-    const int cardH = L.card.bottom - L.card.top;
+    HGDIOBJ oldFont = SelectObject(dc, g_hFontHeading);
     if (!hasFile) {
-        RECT t = {L.card.left + Dp(20), L.card.top + cardH * 42 / 100,
-                  L.card.right - Dp(20), L.card.top + cardH * 50 / 100};
-        HGDIOBJ f = SelectObject(dc, g_hFontCardTitle);
+        RECT hr = {L.card.left, L.card.top + Dp(168), L.card.right, L.card.top + Dp(220)};
         SetTextColor(dc, kColorText);
-        DrawTextW(dc, L"Trascina qui il gioco", -1, &t,
-                  DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        RECT s = {L.card.left + Dp(20), L.card.top + cardH * 51 / 100,
-                  L.card.right - Dp(20), L.card.top + cardH * 59 / 100};
-        SelectObject(dc, g_hFontUI);
-        SetTextColor(dc, kColorSecondary);
-        DrawTextW(dc, L".wbfs, .iso o .dol", -1, &s,
-                  DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        SelectObject(dc, f);
+        DrawTextW(dc, L"Trascina qui il tuo gioco", -1, &hr,
+                  DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, g_hFontMono);
+        SetTextColor(dc, kColorSubtle);
+        RECT sr = {L.card.left, L.card.top + Dp(216), L.card.right, L.card.top + Dp(250)};
+        DrawTextW(dc, L".wbfs  \u00b7  .iso  \u00b7  .dol", -1, &sr,
+                  DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
     } else {
-        std::wstring name = SelectedFileDisplayName();
-        RECT n = {L.card.left + Dp(32), L.card.top + cardH * 28 / 100,
-                  L.card.right - Dp(32), L.card.top + cardH * 48 / 100};
-        HGDIOBJ f = SelectObject(dc, g_hFontCardTitle);
+        const std::wstring name = SelectedFileDisplayName();
+        RECT hr = {L.card.left + Dp(32), L.card.top + Dp(168), L.card.right - Dp(32), L.card.top + Dp(220)};
         SetTextColor(dc, kColorText);
-        DrawTextW(dc, name.c_str(), -1, &n,
-                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
-        RECT fmt = {L.card.left + Dp(32), L.card.top + cardH * 50 / 100,
-                    L.card.right - Dp(32), L.card.top + cardH * 50 / 100 + Dp(26)};
-        SelectObject(dc, g_hFontUI);
-        SetTextColor(dc, kColorSecondary);
-        const std::wstring format = FormatLabel(g_SelectedDolPath);
-        DrawTextW(dc, format.c_str(), -1, &fmt,
-                  DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        SelectObject(dc, f);
-    }
-
-    // Titolo: nome del file oppure stato iniziale.
-    const std::wstring title = hasFile ? SelectedFileDisplayName()
-        : std::wstring(L"Nessun gioco selezionato");
-    HGDIOBJ oldFont = SelectObject(dc, g_hFontTitle);
-    SetTextColor(dc, kColorText);
-    RECT titleRect = L.title;
-    DrawTextW(dc, title.c_str(), -1, &titleRect,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-    // Riga di stato (sotto la tabella, nello spazio del passo attivo).
-    if (!g_StatusText.empty()) {
-        SelectObject(dc, g_hFontUI);
-        SetTextColor(dc, g_StatusKind == StatusKind::Success ? kColorAccent
-                           : g_StatusKind == StatusKind::Error ? kColorText
-                           : kColorSecondary);
-        RECT sr = L.status;
-        DrawTextW(dc, g_StatusText.c_str(), -1, &sr,
-                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-    }
-
-    // Tabella Percorso / Formato / Workspace / Requisiti.
-    const wchar_t* labels[4] = {L"Percorso", L"Formato", L"Workspace", L"Requisiti"};
-    std::wstring values[4];
-    values[0] = hasFile ? std::filesystem::path(g_SelectedDolPath).wstring() : std::wstring(L"\u2014");
-    values[1] = hasFile ? FormatLabel(g_SelectedDolPath) : std::wstring(L"\u2014");
-    values[2] = g_ProjectRoot.empty() ? std::wstring(L"\u2014") : g_ProjectRoot.wstring();
-    values[3] = L"CMake 3.20+, Visual Studio 2022 o MinGW-w64";
-
-    SelectObject(dc, g_hFontUI);
-    const int rowH = Dp(kRowHeight);
-    for (int i = 0; i < 4; ++i) {
-        const int top = L.table.top + i * rowH;
-        RECT lr = {L.table.left, top, L.table.left + L.labelWidth - Dp(12), top + rowH};
-        RECT vr = {L.table.left + L.labelWidth, top, L.table.right, top + rowH};
-        SetTextColor(dc, kColorSecondary);
-        DrawTextW(dc, labels[i], -1, &lr,
-                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        SetTextColor(dc, kColorText);
-        DrawTextW(dc, values[i].c_str(), -1, &vr,
-                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS | DT_NOPREFIX);
-
-        HGDIOBJ bp = SelectObject(dc, g_hBorderPen);
-        MoveToEx(dc, L.table.left, top + rowH - 1, nullptr);
-        LineTo(dc, L.table.right, top + rowH - 1);
-        SelectObject(dc, bp);
+        DrawTextW(dc, name.c_str(), -1, &hr,
+                  DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        const std::wstring sub = FormatLabel(g_SelectedDolPath) + L"  \u00b7  " +
+                                 std::filesystem::path(g_SelectedDolPath).wstring();
+        SelectObject(dc, g_hFontMono);
+        SetTextColor(dc, kColorSubtle);
+        RECT sr = {L.card.left + Dp(32), L.card.top + Dp(216), L.card.right - Dp(32), L.card.top + Dp(250)};
+        DrawTextW(dc, sub.c_str(), -1, &sr,
+                  DT_CENTER | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
     SelectObject(dc, oldFont);
 
-    // Barra indeterminata durante la compilazione.
+    // Riga azione: stato del passo a sinistra (i pulsanti sono figli owner-draw).
+    if (!g_StatusText.empty()) {
+        SelectObject(dc, g_hFontStatus);
+        SetTextColor(dc, g_StatusKind == StatusKind::Success ? kColorAccent
+                           : g_StatusKind == StatusKind::Error ? kColorError : kColorSecondary);
+        RECT sr = L.status;
+        DrawTextW(dc, g_StatusText.c_str(), -1, &sr,
+                  DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+    }
+
+    // Separatore con sottile barra indeterminata durante la compilazione.
+    RECT sep = {L.contentLeft, L.separatorY, L.contentRight, L.separatorY + std::max(1, Dp(1))};
+    FillRect(dc, &sep, g_hBorderBrush);
     if (g_Compiling) {
-        const int width = (int)(L.progress.right - L.progress.left);
-        if (width > 0) {
-            FillRect(dc, &L.progress, g_hBorderBrush);
-            const int seg = std::max(Dp(40), width / 4);
-            const int span = width + seg;
-            const int pos = span > 0 ? (g_MarqueePos % span) : 0;
-            const int x = L.progress.left + pos - seg;
-            RECT fill = {std::max((int)L.progress.left, x), L.progress.top,
-                         std::min((int)L.progress.right, x + seg), L.progress.bottom};
-            if (fill.right > fill.left) FillRect(dc, &fill, g_hAccentBrush);
+        const int width = (int)(L.contentRight - L.contentLeft);
+        const int seg = std::max(Dp(80), width / 6);
+        const int span = width + seg;
+        if (span > 0) {
+            const int pos = ((g_MarqueePos % span) + span) % span;
+            const int x0 = std::max((int)L.contentLeft, (int)L.contentLeft + pos - seg);
+            const int x1 = std::min((int)L.contentRight, (int)L.contentLeft + pos);
+            if (x1 > x0) {
+                RECT fill = {x0, L.separatorY, x1, L.separatorY + std::max(2, Dp(2))};
+                FillRect(dc, &fill, g_hAccentBrush);
+            }
         }
     }
 
-    // Fascia del log a tutta larghezza.
-    FillRect(dc, &L.logBand, g_hLogBrush);
-    RECT logTitle = {L.logBand.left + Dp(kMargin), L.logBand.top + Dp(5),
-                     L.updateButton.left - Dp(12), L.logBand.top + Dp(35)};
-    SelectObject(dc, g_hFontUI);
-    SetTextColor(dc, kColorSecondary);
-    DrawTextW(dc, L"Output di compilazione", -1, &logTitle,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    RECT filterLabel = L.filterLabel;
-    DrawTextW(dc, L"Mostra", -1, &filterLabel, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    HGDIOBJ lp = SelectObject(dc, g_hBorderPen);
-    MoveToEx(dc, L.logBand.left, L.logBand.top, nullptr);
-    LineTo(dc, L.logBand.right, L.logBand.top);
-    SelectObject(dc, lp);
+    // Etichetta e output.
+    SelectObject(dc, g_hFontLabel);
+    SetTextColor(dc, kColorText);
+    RECT ol = L.outputLabel;
+    DrawTextW(dc, L"Output", -1, &ol, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+
+    SelectObject(dc, g_hFontMono);
+    const int wrapWidth = (int)(L.contentRight - L.msgX);
+    EnsureLogRows(dc, wrapWidth);
+    const int viewH = (int)(L.logView.bottom - L.logView.top);
+    const int visibleRows = L.rowPitch > 0 ? std::max(0, viewH / L.rowPitch) : 0;
+    const int totalRows = (int)g_LogRows.size();
+    const int maxScroll = std::max(0, totalRows - visibleRows);
+    if (g_LogFollow) g_LogScroll = maxScroll;
+    g_LogScroll = std::clamp(g_LogScroll, 0, maxScroll);
+    if (visibleRows > 0 && totalRows > 0) {
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, L.logView.left, L.logView.top, L.logView.right + Dp(12), L.logView.bottom);
+        for (int r = 0; r < visibleRows; ++r) {
+            const int idx = g_LogScroll + r;
+            if (idx >= totalRows) break;
+            const LogRow& row = g_LogRows[(size_t)idx];
+            const int top = L.logTop + r * L.rowPitch;
+            if (row.first) {
+                SetTextColor(dc, LevelTagColor(row.level));
+                RECT tr = {L.logView.left, top, L.msgX, top + L.rowPitch};
+                DrawTextW(dc, LevelTag(row.level), -1, &tr,
+                          DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            SetTextColor(dc, LevelMsgColor(row.level));
+            RECT mr = {L.msgX, top, L.logView.right + Dp(12), top + L.rowPitch};
+            DrawTextW(dc, row.text.c_str(), -1, &mr,
+                      DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        RestoreDC(dc, saved);
+        if (maxScroll > 0) {
+            const int trackW = std::max(2, Dp(3));
+            const int x = (int)L.contentRight - trackW;
+            const int thumbH = std::max(Dp(24), (int)((long long)viewH * visibleRows / totalRows));
+            const int thumbY = (int)L.logView.top +
+                               (int)((long long)(viewH - thumbH) * g_LogScroll / maxScroll);
+            RECT thumb = {x, thumbY, x + trackW, thumbY + thumbH};
+            FillRect(dc, &thumb, g_hThumbBrush);
+        }
+    }
+    SelectObject(dc, oldFont);
+
+    // Piè di pagina.
+    SelectObject(dc, g_hFontFooter);
+    SetTextColor(dc, kColorMuted);
+    RECT fl = L.footerLeft;
+    DrawTextW(dc, L"Ricompilazione statica Wii \u2192 Windows (AOT)", -1, &fl,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    RECT fr = L.footerRight;
+    DrawTextW(dc, L"CMake 3.20+ \u00b7 Visual Studio 2022 o MinGW-w64", -1, &fr,
+              DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
+
+static void ScrollLog(HWND hwnd, int deltaRows) {
+    if (!hwnd || deltaRows == 0) return;
+    const UiLayout L = ComputeLayout(hwnd);
+    if (g_hFontMono) {
+        HDC dc = GetDC(hwnd);
+        if (dc) {
+            HGDIOBJ old = SelectObject(dc, g_hFontMono);
+            EnsureLogRows(dc, (int)(L.contentRight - L.msgX));
+            SelectObject(dc, old);
+            ReleaseDC(hwnd, dc);
+        }
+    }
+    const int viewH = (int)(L.logView.bottom - L.logView.top);
+    const int visibleRows = L.rowPitch > 0 ? std::max(0, viewH / L.rowPitch) : 0;
+    const int maxScroll = std::max(0, (int)g_LogRows.size() - visibleRows);
+    g_LogScroll = std::clamp(g_LogScroll + deltaRows, 0, maxScroll);
+    g_LogFollow = g_LogScroll >= maxScroll;
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 static void UpdateUiState() {
     const bool fileOk = HasSelectedFile();
-    if (g_hBtnUpdate) {
-        EnableWindow(g_hBtnUpdate, (!g_Compiling && !g_UpdateBusy) ? TRUE : FALSE);
-        InvalidateRect(g_hBtnUpdate, nullptr, FALSE);
-    }
+    if (g_Compiling || g_UpdateBusy) g_HoverButton = 0;
     if (g_hBtnBrowse) {
-        EnableWindow(g_hBtnBrowse, (g_Compiling || g_UpdateBusy) ? FALSE : TRUE);
+        EnableWindow(g_hBtnBrowse, (!g_Compiling && !g_UpdateBusy) ? TRUE : FALSE);
         InvalidateRect(g_hBtnBrowse, nullptr, FALSE);
     }
     if (g_hBtnCompile) {
@@ -1006,15 +1200,10 @@ static void SetSelectedFile(const std::wstring& path) {
     g_SelectedDolPath = path;
     g_AutoSelectedFallback = false;
     g_RunReady = false;
-    AppendConsoleLog(L"[GUI] File gioco selezionato: " + path);
+    AppendConsoleLog(L"[INFO] File gioco selezionato: " + path);
     RefreshSelectedDiscLabel();
-    if (HasSelectedFile()) {
-        g_StatusText = L"File pronto: avvia Ricompila in EXE.";
-        g_StatusKind = StatusKind::Info;
-    } else {
-        g_StatusText.clear();
-        g_StatusKind = StatusKind::None;
-    }
+    g_StatusText = DefaultStatusText();
+    g_StatusKind = StatusKind::Info;
     UpdateUiState();
 }
 
@@ -1038,7 +1227,13 @@ static void FlushConsoleQueueNow() {
         pending.swap(g_LogQueue);
         g_LogMessagePending = false;
     }
-    g_StudioLog.Append(pending);
+    bool changed = false;
+    while (!pending.empty()) {
+        g_LogLines.push_back(NormalizeLogLine(pending.front()));
+        pending.pop();
+        changed = true;
+    }
+    if (changed) ++g_LogVersion;
 }
 
 static void ClearConsoleNow() {
@@ -1048,12 +1243,25 @@ static void ClearConsoleNow() {
         g_LogQueue.swap(empty);
         g_LogMessagePending = false;
     }
-    g_StudioLog.Clear();
+    g_LogLines.clear();
+    ++g_LogVersion;
+    g_LogScroll = 0;
+    g_LogFollow = true;
 }
 
 static void CopyConsole() {
     FlushConsoleQueueNow();
-    const std::wstring text = g_StudioLog.VisibleText();
+    std::wstring text;
+    for (const auto& entry : g_LogLines) {
+        if (entry.text.empty()) {
+            text += L"\r\n";
+            continue;
+        }
+        text += LevelTag(entry.level);
+        text += L"   ";
+        text += entry.text;
+        text += L"\r\n";
+    }
     if (text.empty()) return;
     HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
     bool copied = false;
@@ -1068,7 +1276,7 @@ static void CopyConsole() {
         }
         if (!copied) GlobalFree(data);
     }
-    if (!copied) MessageBoxW(g_hWndMain, L"Impossibile copiare il log negli appunti.", L"Console", MB_OK | MB_ICONWARNING);
+    if (!copied) MessageBoxW(g_hWndMain, L"Impossibile copiare l'output negli appunti.", L"Output", MB_OK | MB_ICONWARNING);
 }
 
 // Esegue un comando da riga di comando e cattura stdout/stderr in streaming
@@ -1367,17 +1575,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CREATE: {
             g_hWndMain = hwnd;
             g_Dpi = QueryWindowDpi(hwnd);
-            if (!LoadLibraryW(L"Msftedit.dll")) {
-                MessageBoxW(hwnd, L"Impossibile inizializzare la console di Studio.", L"Studio", MB_OK | MB_ICONERROR);
-                return -1;
-            }
 
             // Barra del titolo nativa di Windows, tema scuro.
             BOOL darkMode = TRUE;
             DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
+            COLORREF borderColor = kColorCardLine;
+            COLORREF captionColor = kColorBg;
+            COLORREF textColor = kColorSecondary;
+            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
+            DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
+            DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &textColor, sizeof(textColor));
 
             CreateUiResources();
-            g_hBtnBrowse = CreateWindowW(L"BUTTON", L"Sfoglia...",
+            g_hBtnBrowse = CreateWindowW(L"BUTTON", L"Sfoglia file",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
                 hwnd, (HMENU)IDC_BTN_BROWSE, g_hInstance, nullptr);
             g_hBtnCompile = CreateWindowW(L"BUTTON", L"Ricompila in EXE",
@@ -1386,24 +1596,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hBtnRun = CreateWindowW(L"BUTTON", L"Avvia gioco",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
                 hwnd, (HMENU)IDC_BTN_RUN, g_hInstance, nullptr);
-            g_hBtnUpdate = CreateWindowW(L"BUTTON", L"Controlla aggiornamenti",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
-                hwnd, (HMENU)IDC_CHECK_UPDATES, g_hInstance, nullptr);
-            for (size_t i = 0; i < kLogButtons.size(); ++i) {
-                g_hLogButtons[i] = CreateWindowW(L"BUTTON", kLogButtons[i].label,
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0,
-                    hwnd, (HMENU)(INT_PTR)kLogButtons[i].id, g_hInstance, nullptr);
-            }
-
-            g_hEditConsole = CreateWindowExW(WS_EX_CLIENTEDGE, L"RICHEDIT50W", L"",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
-                ES_AUTOVSCROLL | ES_READONLY | ES_NOHIDESEL | ES_DISABLENOSCROLL,
-                0, 0, 0, 0, hwnd, (HMENU)IDC_EDIT_CONSOLE, g_hInstance, nullptr);
-            if (!g_hEditConsole) {
-                MessageBoxW(hwnd, L"Impossibile creare la console di Studio.", L"Studio", MB_OK | MB_ICONERROR);
-                return -1;
-            }
-            g_StudioLog.Attach(g_hEditConsole);
+            SetWindowSubclass(g_hBtnBrowse, ButtonSubclassProc, IDC_BTN_BROWSE, 0);
+            SetWindowSubclass(g_hBtnCompile, ButtonSubclassProc, IDC_BTN_COMPILE, 0);
+            SetWindowSubclass(g_hBtnRun, ButtonSubclassProc, IDC_BTN_RUN, 0);
             ApplyUiFonts();
 
             // Abilita Drag and Drop
@@ -1411,13 +1606,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Nessun repo trovato: estrai il runtime incorporato nella cartella di lavoro
             if (!g_HasRepoSources) {
-                AppendConsoleLog(L"[INFO] Cartella sorgenti del progetto non trovata: uso il runtime integrato nell'exe.");
+                AppendConsoleLog(L"Cartella sorgenti del progetto non trovata: uso il runtime integrato nell'exe.");
                 std::filesystem::path ws = WorkspacePath();
                 if (PrepareStudioWorkspace(ws)) {
                     g_ProjectRoot = ws;
                     g_HasRepoSources = true;
-                    AppendConsoleLog(L"[INFO] Runtime estratto in: " + ws.wstring());
-                    AppendConsoleLog(L"[INFO] Per compilare servono CMake 3.20+ e un compilatore C++ (Visual Studio 2022 o MinGW-w64 GCC).");
+                    AppendConsoleLog(L"Runtime estratto in: " + ws.wstring());
+                    AppendConsoleLog(L"Per compilare servono CMake 3.20+ e un compilatore C++ (Visual Studio 2022 o MinGW-w64 GCC).");
                 } else {
                     AppendConsoleLog(L"[ATTENZIONE] Impossibile estrarre il runtime integrato in '" + ws.wstring() + L"'. La ricompilazione non e' disponibile.");
                     g_StatusText = L"Runtime non disponibile: impossibile creare il workspace.";
@@ -1445,22 +1640,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 TrySelectDetectedDisc(true);
             }
 
-            if (g_SelectedDolPath.empty() && g_HasRepoSources) {
-                std::filesystem::path defaultDol = g_ProjectRoot / "channel-test" / "betterpii" / "apps" / "betterpii" / "boot.dol";
-                if (!std::filesystem::exists(defaultDol)) {
-                    defaultDol = g_ProjectRoot / "build" / "Release" / "boot.dol";
-                }
-                if (!std::filesystem::exists(defaultDol)) {
-                    defaultDol = g_ProjectRoot / "boot.dol";
-                }
-                if (std::filesystem::exists(defaultDol)) {
-                    g_SelectedDolPath = defaultDol.wstring();
-                    g_AutoSelectedFallback = true;
-                }
-            }
-
             if (HasSelectedFile()) {
                 g_StatusText = L"File pronto: avvia Ricompila in EXE.";
+                g_StatusKind = StatusKind::Info;
+            } else if (g_StatusText.empty()) {
+                g_StatusText = DefaultStatusText();
                 g_StatusKind = StatusKind::Info;
             }
 
@@ -1471,11 +1655,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (std::filesystem::exists(gameExe)) {
                     g_LastBuiltExe = gameExe;
                     g_RunReady = HasSelectedFile();
-                    AppendConsoleLog(L"[GUI] Game_Native.exe trovato: " + gameExe.wstring());
                 }
             }
 
-            AppendConsoleLog(L"[GUI] Finestra inizializzata (DPI=" + std::to_wstring((unsigned)g_Dpi) + L").");
             UpdateUiState();
             FlushConsoleQueueNow();
             return 0;
@@ -1496,8 +1678,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
             const UINT dpi = hwnd ? QueryWindowDpi(hwnd) : g_Dpi;
-            mmi->ptMinTrackSize.x = MulDiv(760, (int)dpi, 96);
-            mmi->ptMinTrackSize.y = MulDiv(620, (int)dpi, 96);
+            mmi->ptMinTrackSize.x = MulDiv(900, (int)dpi, 96);
+            mmi->ptMinTrackSize.y = MulDiv(800, (int)dpi, 96);
             return 0;
         }
 
@@ -1548,8 +1730,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DRAWITEM: {
             const int id = (int)wParam;
-            if (id == IDC_BTN_BROWSE || id == IDC_BTN_COMPILE || id == IDC_BTN_RUN ||
-                id == IDC_CHECK_UPDATES || (id >= IDC_LOG_INFO && id <= IDC_LOG_CLEAR)) {
+            if (id == IDC_BTN_BROWSE || id == IDC_BTN_COMPILE || id == IDC_BTN_RUN) {
                 DrawOwnerButton(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
                 return TRUE;
             }
@@ -1577,18 +1758,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
-            if (IsLogFilter(id)) {
-                g_StudioLog.Toggle(LogFilterLevel(id));
-                InvalidateRect((HWND)lParam, nullptr, FALSE);
+            if (id == IDC_LOG_COPY) { CopyConsole(); return 0; }
+            if (id == IDC_LOG_CLEAR) {
+                ClearConsoleNow();
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            if (id == IDC_LOG_COPY) { CopyConsole(); return 0; }
-            if (id == IDC_LOG_CLEAR) { ClearConsoleNow(); return 0; }
             if (id == IDC_CHECK_UPDATES) {
                 if (!g_Compiling && !g_UpdateBusy && !g_UpdateThread.joinable()) {
                     g_UpdateBusy = true;
                     g_UpdateCancel.store(false);
-                    SetWindowTextW(g_hBtnUpdate, L"Controllo...");
+                    g_StatusText = L"Controllo aggiornamenti...";
+                    g_StatusKind = StatusKind::Info;
                     UpdateUiState();
                     g_UpdateThread = std::thread(CheckStudioUpdates, hwnd);
                 }
@@ -1637,6 +1818,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_StatusKind = StatusKind::Info;
                 g_MarqueePos = 0;
                 ClearConsoleNow();
+                SetWindowTextW(g_hBtnCompile, L"Compilazione...");
                 if (!g_MarqueeTimer) g_MarqueeTimer = SetTimer(hwnd, IDT_MARQUEE, 30, nullptr);
                 UpdateUiState();
 
@@ -1677,9 +1859,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_TIMER: {
             if (wParam == IDT_MARQUEE && g_Compiling) {
-                g_MarqueePos += Dp(16);
+                g_MarqueePos += std::max(1, Dp(8));
                 if (g_MarqueePos > 1000000) g_MarqueePos = 0;
-                RECT pr = ComputeLayout(hwnd).progress;
+                const UiLayout L = ComputeLayout(hwnd);
+                RECT pr = L.marquee;
                 InflateRect(&pr, 0, Dp(2));
                 InvalidateRect(hwnd, &pr, FALSE);
                 return 0;
@@ -1687,8 +1870,42 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
+        case WM_MOUSEWHEEL: {
+            const int delta = (short)HIWORD(wParam);
+            ScrollLog(hwnd, -delta * 3 / WHEEL_DELTA);
+            return 0;
+        }
+
+        case WM_CONTEXTMENU: {
+            if ((HWND)wParam != hwnd) return DefWindowProcW(hwnd, msg, wParam, lParam);
+            FlushConsoleQueueNow();
+            POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+            if (lParam == -1) {
+                RECT rc = {};
+                GetClientRect(hwnd, &rc);
+                pt.x = (rc.left + rc.right) / 2;
+                pt.y = (rc.top + rc.bottom) / 2;
+                ClientToScreen(hwnd, &pt);
+            }
+            HMENU menu = CreatePopupMenu();
+            if (!menu) return 0;
+            const bool canCopy = !g_LogLines.empty();
+            const bool canUpdate = !g_Compiling && !g_UpdateBusy && !g_UpdateThread.joinable();
+            AppendMenuW(menu, MF_STRING | (canCopy ? 0 : MF_GRAYED), IDC_LOG_COPY, L"Copia output\tCtrl+C");
+            AppendMenuW(menu, MF_STRING, IDC_LOG_CLEAR, L"Pulisci output");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | (canUpdate ? 0 : MF_GRAYED), IDC_CHECK_UPDATES, L"Controlla aggiornamenti");
+            SetForegroundWindow(hwnd);
+            const int cmd = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                                  pt.x, pt.y, hwnd, nullptr);
+            DestroyMenu(menu);
+            if (cmd) SendMessageW(hwnd, WM_COMMAND, (WPARAM)cmd, 0);
+            return 0;
+        }
+
         case WM_APP_APPEND_LOG: {
             FlushConsoleQueueNow();
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
 
@@ -1698,8 +1915,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_UpdateAvailable) choice = ChooseStudioUpdate(hwnd);
             else MessageBoxW(hwnd, g_UpdateResult.c_str(), L"Aggiornamenti Studio", MB_ICONINFORMATION | MB_OK);
             if (choice == 201) {
-                SetWindowTextW(g_hBtnUpdate, L"Download...");
-                UpdateUiState();
+                g_StatusText = L"Download...";
+                g_StatusKind = StatusKind::Info;
+                InvalidateRect(hwnd, nullptr, FALSE);
                 g_UpdateThread = std::thread(DownloadStudioUpdate, hwnd, g_UpdateTag);
                 return 0;
             }
@@ -1708,14 +1926,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 nullptr, nullptr, SW_SHOWNORMAL) <= 32)
                 MessageBoxW(hwnd, L"Impossibile aprire la pagina della release.", L"Aggiornamenti Studio", MB_ICONERROR | MB_OK);
             g_UpdateBusy = false;
-            SetWindowTextW(g_hBtnUpdate, L"Controlla aggiornamenti");
+            g_StatusText = DefaultStatusText();
+            g_StatusKind = StatusKind::Info;
             UpdateUiState();
             return 0;
         }
 
         case WM_APP_UPDATE_PROGRESS: {
-            const std::wstring text = L"Download " + std::to_wstring((unsigned)wParam) + L"%";
-            SetWindowTextW(g_hBtnUpdate, text.c_str());
+            g_StatusText = L"Download " + std::to_wstring((unsigned)wParam) + L"%";
+            g_StatusKind = StatusKind::Info;
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
 
@@ -1729,7 +1949,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             MessageBoxW(hwnd, wParam ? L"Impossibile avviare l'installer scaricato." : g_UpdateResult.c_str(),
                 L"Aggiornamenti Studio", MB_ICONERROR | MB_OK);
             g_UpdateBusy = false;
-            SetWindowTextW(g_hBtnUpdate, L"Controlla aggiornamenti");
+            g_StatusText = DefaultStatusText();
+            g_StatusKind = StatusKind::Info;
             UpdateUiState();
             return 0;
         }
@@ -1741,6 +1962,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, IDT_MARQUEE);
                 g_MarqueeTimer = 0;
             }
+            SetWindowTextW(g_hBtnCompile, L"Ricompila in EXE");
             if (ok) {
                 g_LastBuiltExe = g_ProjectRoot / "build" / "Release" / "Game_Native.exe";
                 g_RunReady = true;
@@ -1791,8 +2013,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     g_hInstance = hInstance;
     g_ProjectRoot = FindProjectRoot(g_HasRepoSources);
-    AppendConsoleLog(L"[BOOT] WiiRecomp Studio commit=" + AsciiToWide(WiiPort::BuildCommit()));
-    AppendConsoleLog(L"[GUI] Radice progetto=" + g_ProjectRoot.wstring() + L" sorgentiRepo=" + (g_HasRepoSources ? L"si" : L"no"));
 
     // Rendi visibili gli strumenti del percorso tipico (scoop/MinGW) anche quando
     // l'exe viene lanciato da Explorer con un PATH minimo: servono a CMake e al compilatore.
@@ -1853,7 +2073,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     RegisterClassW(&wc);
 
-    const std::wstring windowTitle = L"WiiRecomp Studio " + AsciiToWide(kStudioVersion);
+    const std::wstring windowTitle = L"WiiRecomp Studio";
     HWND hwnd = CreateWindowExW(
         WS_EX_ACCEPTFILES,
         CLASS_NAME,
@@ -1871,11 +2091,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
 
+    ACCEL accel = { FVIRTKEY | FCONTROL, 'C', IDC_LOG_COPY };
+    HACCEL hAccel = CreateAcceleratorTableW(&accel, 1);
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        if (!hAccel || !TranslateAcceleratorW(hwnd, hAccel, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
+    if (hAccel) DestroyAcceleratorTable(hAccel);
 
     if (classBrush) DeleteObject(classBrush);
     return (int)msg.wParam;

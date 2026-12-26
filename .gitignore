@@ -6,6 +6,7 @@
 
 # Build & Binary Directories
 build/
+build-clangd/
 build-linux/
 bin/
 out/
@@ -46,6 +47,8 @@ nand/
 run_diag/
 run_out/
 channel-test/
+sd.img
+tools/scratch/boot2_recompiled*
 dummy.cpp
 test.cpp
 test_out.cpp

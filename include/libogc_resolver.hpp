@@ -403,6 +403,30 @@ inline LibogcResolveResult ResolveLibogcSymbols(const DolExecutable& dol) {
         }
     }
 
+    // 6b. Fallback euristico universale per __lwp_heap_free: lil r9,0 / mr r10,r9 /
+    //     mfmsr r9 / rlwinm r10,r9,0,17,15 / mtmsr r10 / rlwinm r9,r9,17,31,31 /
+    //     lwz r10,-4(r4) / lwz r8,0(r3)
+    if (!res.Has("lwp_heap_free")) {
+        static constexpr uint32_t freeSig[] = {
+            0x7D2A4B78, 0x7D2000A6, 0x552A045E, 0x7D400124,
+            0x55298FFE, 0x8144FFFC, 0x81030000
+        };
+        uint32_t match = 0;
+        size_t count = 0;
+        for (const auto& sc : secs) {
+            if (sc.w.size() < 8) continue;
+            for (size_t i = 0; i + 8 <= sc.w.size(); ++i) {
+                if ((sc.w[i] & 0xFFFF0000u) != 0x39200000u) continue;
+                bool ok = true;
+                for (size_t j = 0; j < std::size(freeSig); ++j) {
+                    if (sc.w[i + 1 + j] != freeSig[j]) { ok = false; break; }
+                }
+                if (ok) { match = sc.base + (uint32_t)(i * 4); ++count; }
+            }
+        }
+        if (count == 1) MarkResolved("lwp_heap_free", match);
+    }
+
     // 7. Fallback euristico universale per sys_init (0x3D20DEAD, 0x6129BEEF)
     if (!res.Has("sys_init")) {
         for (const auto& sc : secs) {

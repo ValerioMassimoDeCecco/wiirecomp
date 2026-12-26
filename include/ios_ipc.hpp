@@ -284,6 +284,12 @@ class DeviceSysconfFile : public IOSDevice {
         std::memcpy(&btDinf[1 + 6], wName, std::strlen(wName));
         items.push_back({ 1, "BT.DINF", std::move(btDinf) });
 
+        // BT.CDIF (big array: 1 byte num_guests + 6 * (6+64+16=86) byte guest records = 517 byte).
+        // Senza questa voce CONF_GetPadGuestDevices fallisce e WPAD_Init (tuxedo) esce con BADCONF
+        // prima di BTE_Init, lasciando WPAD_Probe/WPAD_Data non inizializzati.
+        std::vector<uint8_t> btCdif(1 + 6 * 86, 0);
+        items.push_back({ 1, "BT.CDIF", std::move(btCdif) });
+
         // IPL.SADR (small array region info: Italy country code = 0x53)
         std::vector<uint8_t> sadr(16, 0);
         sadr[0] = 83; // Italy
@@ -1195,16 +1201,12 @@ public:
                 break;
             case 0x0C37: // Write_Automatic_Flush_Timeout
                 PushCmdComplete(opcode, { 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8) });
-                if (aclConnected && !l2capCtlReqSent) {
-                    l2capCtlReqSent = true;
-                    SendL2capSig(0x02, l2capSigId++, {
-                        0x11, 0x00, (uint8_t)(ctrlScid & 0xFF), (uint8_t)(ctrlScid >> 8)
-                    });
-                }
+                MaybeStartCtrlChannel();
                 break;
             case 0x080D: // Write_Link_Policy_Settings
             case 0x080F: // Write_Link_Supervision_Timeout
                 PushCmdComplete(opcode, { 0x00, (uint8_t)(connHandle & 0xFF), (uint8_t)(connHandle >> 8) });
+                MaybeStartCtrlChannel();
                 break;
             default:
                 PushCmdComplete(opcode, { 0x00 });
@@ -1212,9 +1214,20 @@ public:
         }
     }
 
+    void MaybeStartCtrlChannel() {
+        if (aclConnected && !l2capCtlReqSent) {
+            l2capCtlReqSent = true;
+            PushLog("[BT-L2CAP] Wiimote CONN_REQ psm=0x0011");
+            SendL2capSig(0x02, l2capSigId++, {
+                0x11, 0x00, (uint8_t)(ctrlScid & 0xFF), (uint8_t)(ctrlScid >> 8)
+            });
+        }
+    }
+
     void MaybeStartIntrChannel() {
         if (aclConnected && ctrlOpen && !l2capIntrReqSent) {
             l2capIntrReqSent = true;
+            PushLog("[BT-L2CAP] Wiimote CONN_REQ psm=0x0013");
             SendL2capSig(0x02, l2capSigId++, {
                 0x13, 0x00, (uint8_t)(intrScid & 0xFF), (uint8_t)(intrScid >> 8)
             });
@@ -3387,40 +3400,77 @@ public:
     int32_t Write(int32_t, const uint8_t*, uint32_t) override { return -1; }
     int32_t Seek(int32_t, int32_t, int32_t) override { return -1; }
 
+    static int& SdioLogCount() { static int n = 0; return n; }
+    void SdioLog(const std::string& s) {
+        if (SdioLogCount() >= 400) return;
+        ++SdioLogCount();
+        Log("[SDIO] " + s);
+    }
+
     int32_t IOCtl(int32_t, uint32_t cmd, const uint8_t* in, uint32_t inLen, uint8_t* out, uint32_t outLen) override {
         if (out && outLen > 0) std::memset(out, 0, outLen);
         switch (cmd) {
             case 0x01: { // WRITEHCR
+                if (!in || inLen < 24) return -1;
                 uint32_t reg = SysRd32(in);
-                uint32_t val = SysRd32(in ? in + 16 : nullptr);
+                uint32_t val = SysRd32(in + 16);
                 if (reg >= 0x80u) return 0;
                 if (reg == 0x2C && (val & 1u)) regs[reg] = val | 2u;
                 else if (reg == 0x2F && val) regs[reg] = 0;
                 else regs[reg] = val;
+                SdioLog("WRITEHCR reg=" + HexStr(reg) + " size=" + std::to_string(SysRd32(in + 12)) +
+                        " val=" + HexStr(val) + " -> stored=" + HexStr(regs[reg]));
                 return 0;
             }
             case 0x02: { // READHCR
+                if (!in || inLen < 24) return -1;
                 uint32_t reg = SysRd32(in);
                 if (reg < 0x80u) SysWr32(out, regs[reg]);
+                SdioLog("READHCR reg=" + HexStr(reg) + " -> " + HexStr(reg < 0x80u ? regs[reg] : 0));
                 return 0;
             }
-            case 0x04: SysWr32(out, ComputeStatus()); return 0; // RESETCARD
-            case 0x06: return 0;                                // SETCLK
+            case 0x04: { // RESETCARD
+                uint32_t st = ComputeStatus();
+                SysWr32(out, st);
+                SdioLog("RESETCARD -> status=" + HexStr(st));
+                return 0;
+            }
+            case 0x06: { // SETCLK
+                SdioLog("SETCLK val=" + std::to_string(in ? SysRd32(in) : 0));
+                return 0;
+            }
             case 0x07: {                                        // SENDCMD
                 int32_t r = ExecuteCommand(in, inLen, nullptr, 0, out, outLen);
                 // Come Dolphin: reply immediata con l'evento (1/2); gli errori
                 // di comando viaggiano nella response word, non nel ret IPC.
                 return (r == 1 || r == 2) ? r : 0;
             }
-            case 0x0B: SysWr32(out, ComputeStatus()); return 0; // GETSTATUS
-            case 0x0C: SysWr32(out, GetOCR()); return 0;        // GETOCR
-            default: return 0;
+            case 0x0B: { // GETSTATUS
+                uint32_t st = ComputeStatus();
+                SysWr32(out, st);
+                SdioLog("GETSTATUS -> status=" + HexStr(st));
+                return 0;
+            }
+            case 0x0C: { // GETOCR
+                uint32_t ocr = GetOCR();
+                SysWr32(out, ocr);
+                SdioLog("GETOCR -> ocr=" + HexStr(ocr));
+                return 0;
+            }
+            default:
+                SdioLog("IOCtl cmd=" + HexStr(cmd) + " inLen=" + std::to_string(inLen) +
+                        " outLen=" + std::to_string(outLen) + " (default 0)");
+                return 0;
         }
     }
 
     int32_t IOCtlV(int32_t, uint32_t cmd, uint32_t inCount, uint32_t outCount,
                    const std::vector<uint8_t*>& ptrs, const std::vector<uint32_t>& lens) override {
-        if (cmd != 0x07) return 0;
+        if (cmd != 0x07) {
+            SdioLog("IOCtlV cmd=" + HexStr(cmd) + " in=" + std::to_string(inCount) +
+                    " out=" + std::to_string(outCount) + " (default 0)");
+            return 0;
+        }
         if (inCount < 1 || outCount < 1 || ptrs.size() < inCount + outCount) return 0;
         uint8_t* out = ptrs[inCount];
         uint32_t outLen = lens[inCount];
@@ -3467,15 +3517,32 @@ private:
     int32_t ExecuteCommand(const uint8_t* in, uint32_t inLen, uint8_t* rw, uint32_t rwLen, uint8_t* out, uint32_t outLen) {
         if (!in || inLen < 36) return -1;
         const uint32_t command = SysRd32(in + 0);
+        const uint32_t cmdType = SysRd32(in + 4);
+        const uint32_t rspType = SysRd32(in + 8);
         const uint32_t arg = SysRd32(in + 12);
         const uint32_t blocks = SysRd32(in + 16);
         const uint32_t bsize = SysRd32(in + 20);
         const uint32_t addrField = SysRd32(in + 24);
+        const uint32_t isDma = SysRd32(in + 28);
 
         auto resp = [&](uint32_t v, int word) {
             if (out && outLen >= (uint32_t)(word + 1) * 4u) SysWr32(out + word * 4, v);
         };
+        auto logCmd = [&](const char* tag, int32_t r) {
+            uint32_t r0 = (out && outLen >= 4) ? SysRd32(out) : 0;
+            uint32_t r1 = (out && outLen >= 8) ? SysRd32(out + 4) : 0;
+            uint32_t r2 = (out && outLen >= 12) ? SysRd32(out + 8) : 0;
+            uint32_t r3 = (out && outLen >= 16) ? SysRd32(out + 12) : 0;
+            SdioLog(std::string(tag) + " cmd=" + HexStr(command) + " type=" + std::to_string(cmdType) +
+                    " rsp=" + std::to_string(rspType) + " arg=" + HexStr(arg) +
+                    " blk=" + std::to_string(blocks) + " bsz=" + std::to_string(bsize) +
+                    " addr=" + HexStr(addrField) + " dma=" + std::to_string(isDma) +
+                    " rwLen=" + std::to_string(rwLen) + " outLen=" + std::to_string(outLen) +
+                    " -> ret=" + std::to_string(r) + " rsp=[" + HexStr(r0) + "," + HexStr(r1) + "," +
+                    HexStr(r2) + "," + HexStr(r3) + "]");
+        };
 
+        int32_t ret = 0;
         switch (command) {
             case 0x00: resp(0x00, 0); break;                                   // GO_IDLE_STATE
             case 0x03: resp(0x9F62, 0); break;                                 // SEND_RELATIVE_ADDR
@@ -3497,30 +3564,30 @@ private:
                 const uint32_t size = bsize * blocks;
                 uint8_t* dst = rw;
                 if (!dst && addrField) dst = TranslateGuest(addrField, size);
-                (void)rwLen;
-                if (!card || !dst) return -1;
-                if (std::fseek(card, (long)AddressFromRequest(arg), SEEK_SET) != 0) return -1;
-                if (std::fread(dst, 1, size, card) != size) return -1;
+                if (!card || !dst) { ret = -1; break; }
+                if (std::fseek(card, (long)AddressFromRequest(arg), SEEK_SET) != 0) { ret = -1; break; }
+                if (std::fread(dst, 1, size, card) != size) { ret = -1; break; }
                 resp(0x900, 0);
                 break;
             }
             case 0x19: {                                                       // WRITE_MULTIPLE_BLOCK
-                if (!allowWrites) { resp(0x900, 0); return -10; }
+                if (!allowWrites) { resp(0x900, 0); ret = -10; break; }
                 const uint32_t size = bsize * blocks;
                 const uint8_t* src = rw;
                 if (!src && addrField) src = TranslateGuest(addrField, size);
-                if (!card || !src) return -1;
-                if (std::fseek(card, (long)AddressFromRequest(arg), SEEK_SET) != 0) return -1;
-                if (std::fwrite(src, 1, size, card) != size) return -1;
+                if (!card || !src) { ret = -1; break; }
+                if (std::fseek(card, (long)AddressFromRequest(arg), SEEK_SET) != 0) { ret = -1; break; }
+                if (std::fwrite(src, 1, size, card) != size) { ret = -1; break; }
                 std::fflush(card);
                 resp(0x900, 0);
                 break;
             }
-            case 0x40: return inserted ? 1 : 2;                                // EVENT_REGISTER
-            case 0x41: return 0;                                               // EVENT_UNREGISTER
-            default: break;
+            case 0x40: ret = inserted ? 1 : 2; logCmd("SENDCMD", ret); return ret; // EVENT_REGISTER
+            case 0x41: ret = 0; logCmd("SENDCMD", ret); return ret;                // EVENT_UNREGISTER
+            default: logCmd("SENDCMD?", ret); return 0;
         }
-        return 0;
+        logCmd("SENDCMD", ret);
+        return ret;
     }
 };
 
@@ -4487,11 +4554,66 @@ private:
 };
 
 // =============================================================================
+// Traduzione di un puntatore guest (MEM1/MEM2) in puntatore host.
+inline uint8_t* TranslatePtr(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint32_t addr, size_t len = 1) {
+    if (addr == 0) return nullptr;
+    uint8_t top1 = (addr >> 24) & 0xF8;
+    if (top1 == 0x00 || top1 == 0x80 || top1 == 0xC0 || top1 == 0xE0) {
+        uint32_t off = addr & (uint32_t)(m1Sz - 1);
+        return (mem1 && off + len <= m1Sz) ? (mem1 + off) : nullptr;
+    }
+    uint8_t top2 = (addr >> 24) & 0xFC;
+    if (top2 == 0x10 || top2 == 0x90 || top2 == 0xD0) {
+        uint32_t off = addr & (uint32_t)(m2Sz - 1);
+        return (mem2 && off + len <= m2Sz) ? (mem2 + off) : nullptr;
+    }
+    return nullptr;
+}
+
 // Base comune USBv5 (/dev/usb/hid e /dev/usb/ven dal resource manager).
 // =============================================================================
 class DeviceUsbV5Base : public IOSDevice {
 public:
     std::function<std::array<uint8_t, 8>()> pollKeyboard;
+    // GETDEVICECHANGE (ioctl 1) e' asincrono, come in Dolphin
+    // (USBV5ResourceManager::GetDeviceChange): risponde subito solo se ci sono
+    // cambi pendenti (all'avvio i device presenti), altrimenti la richiesta resta
+    // in attesa di un cambio device. Senza questo, libogc riarma subito
+    // GETDEVICECHANGE dopo ATTACHFINISH e il ping-pong esaurisce l'heap IPC.
+    bool hasPendingDeviceChanges = true;
+    bool deviceChangeHookActive = false;
+    uint32_t deviceChangeHookReq = 0;
+
+    bool HasDeviceChangeHook() const { return deviceChangeHookActive; }
+    void ArmDeviceChangeHook(uint32_t reqAddr) {
+        deviceChangeHookActive = true;
+        deviceChangeHookReq = reqAddr;
+    }
+    int32_t FillDeviceChange(uint8_t* out, uint32_t outLen) {
+        if (!out || outLen != 0x180) return -4;
+        std::memset(out, 0, outLen);
+        if (!HasKeyboard()) return 0;
+        out[0] = 0; // reserved = interface number (HID) / 0xE7 (VEN, qui assente)
+        out[1] = 0; // index
+        SysWr16(out + 2, 0x21);
+        SysWr16(out + 4, VirtualUsbKeyboard::VID);
+        SysWr16(out + 6, VirtualUsbKeyboard::PID);
+        SysWr16(out + 8, 0x21);
+        out[10] = 0; // interface number
+        out[11] = 1; // num altsettings
+        return 1;
+    }
+    uint32_t CompleteDeviceChangeHook(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, int32_t result) {
+        if (!deviceChangeHookActive) return 0;
+        uint32_t reqAddr = deviceChangeHookReq;
+        deviceChangeHookActive = false;
+        deviceChangeHookReq = 0;
+        if (IPCRequest* req = reinterpret_cast<IPCRequest*>(
+                TranslatePtr(mem1, m1Sz, mem2, m2Sz, reqAddr, sizeof(IPCRequest)))) {
+            req->ret = (int32_t)WII_BYTESWAP32((uint32_t)result);
+        }
+        return reqAddr;
+    }
 
     int32_t Open(const std::string&, uint32_t) override { return 0; }
     int32_t Close(int32_t) override { return 0; }
@@ -4517,20 +4639,8 @@ protected:
                 SysWr32(out, 0x50001u);
                 return 0;
             }
-            case 1: { // GETDEVICECHANGE
-                if (!out || outLen != 0x180) return -4;
-                std::memset(out, 0, outLen);
-                if (!HasKeyboard()) return 0;
-                out[0] = 0; // reserved = interface number (HID) / 0xE7 (VEN, qui assente)
-                out[1] = 0; // index
-                SysWr16(out + 2, 0x21);
-                SysWr16(out + 4, VirtualUsbKeyboard::VID);
-                SysWr16(out + 6, VirtualUsbKeyboard::PID);
-                SysWr16(out + 8, 0x21);
-                out[10] = 0; // interface number
-                out[11] = 1; // num altsettings
-                return 1;
-            }
+            case 1: // GETDEVICECHANGE (la parte asincrona e' gestita in ProcessRequest)
+                return FillDeviceChange(out, outLen);
             case 2: // SHUTDOWN
                 return (inLen == 0 && outLen == 0) ? 0 : -4;
             case 6: return 0; // ATTACHFINISH
@@ -4797,21 +4907,6 @@ private:
     std::unordered_map<int32_t, std::shared_ptr<IOSDevice>> openHandles;
     int32_t nextFd = 10;
 
-    static uint8_t* TranslatePtr(uint8_t* mem1, size_t m1Sz, uint8_t* mem2, size_t m2Sz, uint32_t addr, size_t len = 1) {
-        if (addr == 0) return nullptr;
-        uint8_t top1 = (addr >> 24) & 0xF8;
-        if (top1 == 0x00 || top1 == 0x80 || top1 == 0xC0 || top1 == 0xE0) {
-            uint32_t off = addr & (uint32_t)(m1Sz - 1);
-            return (mem1 && off + len <= m1Sz) ? (mem1 + off) : nullptr;
-        }
-        uint8_t top2 = (addr >> 24) & 0xFC;
-        if (top2 == 0x10 || top2 == 0x90 || top2 == 0xD0) {
-            uint32_t off = addr & (uint32_t)(m2Sz - 1);
-            return (mem2 && off + len <= m2Sz) ? (mem2 + off) : nullptr;
-        }
-        return nullptr;
-    }
-
 public:
     WiiBtPadInput btPadInput[4]{};
 
@@ -4878,6 +4973,7 @@ public:
             usbBtDevice->hciEventQueue.pop_front();
             auto preq = usbBtDevice->pendingIntr.front();
             usbBtDevice->pendingIntr.pop_front();
+            usbBtDevice->PushLog("[BT-FLUSH] intr req=" + HexStr(preq.reqAddr) + " len=" + std::to_string(pkt.size()) + " outLen=" + std::to_string(preq.outLen));
             uint8_t* dst = TranslatePtr(mem1, m1Sz, mem2, m2Sz, preq.outGuestAddr, preq.outLen);
             uint32_t copied = (uint32_t)std::min<size_t>(pkt.size(), preq.outLen);
             if (dst && copied > 0) std::memcpy(dst, pkt.data(), copied);
@@ -4971,6 +5067,8 @@ public:
                 bool isNandFile = false;
                 if (it != devices.end()) {
                     dev = it->second;
+                } else if (path.rfind("/dev/sdio/", 0) == 0) {
+                    dev = sdioDevice;
                 } else if (path.rfind("/dev/usb/oh0/", 0) == 0) {
                     dev = usbOh0Device;
                 } else if (path.rfind("/title/", 0) == 0 || path.rfind("/shared2/", 0) == 0 ||
@@ -5069,6 +5167,32 @@ public:
                             return true;
                         }
                     }
+                    if (it->second == usbHidDevice || it->second == usbVenDevice) {
+                        auto* v5 = static_cast<DeviceUsbV5Base*>(it->second.get());
+                        if (ioctlCode == 1) { // GETDEVICECHANGE asincrono: pending fino a un cambio device
+                            if (inLen != 0 || !outBuf || outLen != 0x180 || v5->HasDeviceChangeHook()) {
+                                req->ret = (int32_t)WII_BYTESWAP32((uint32_t)-4);
+                                return true;
+                            }
+                            if (v5->hasPendingDeviceChanges) {
+                                v5->hasPendingDeviceChanges = false;
+                                req->ret = (int32_t)WII_BYTESWAP32((uint32_t)v5->FillDeviceChange(outBuf, outLen));
+                                return true;
+                            }
+                            v5->ArmDeviceChangeHook(requestAddr);
+                            return false;
+                        }
+                        if (ioctlCode == 2) { // SHUTDOWN: completa l'eventuale GETDEVICECHANGE pendente
+                            if (inLen != 0 || outLen != 0) {
+                                req->ret = (int32_t)WII_BYTESWAP32((uint32_t)-4);
+                                return true;
+                            }
+                            uint32_t pending = v5->CompleteDeviceChangeHook(mem1, m1Sz, mem2, m2Sz, 0);
+                            if (pending != 0 && outExtraCompleted) outExtraCompleted->push_back(pending);
+                            req->ret = 0;
+                            return true;
+                        }
+                    }
                     it->second->ioctlInGuestAddr = inPtr;
                     it->second->ioctlOutGuestAddr = outPtr;
                     it->second->guestMem1 = mem1; it->second->guestMem1Size = m1Sz;
@@ -5104,9 +5228,13 @@ public:
                         }
                     }
                     if (it->second == usbBtDevice) {
+                        usbBtDevice->PushLog("[BT-IOCTLV] req=" + HexStr(requestAddr) + " ioctl=" + std::to_string(ioctlCode) +
+                            " in=" + std::to_string(inCnt) + " out=" + std::to_string(outCnt) + " ptrs=" + std::to_string(ptrs.size()) +
+                            (ptrs.size() > 0 && ptrs[0] ? (" ep0=" + HexStr(ptrs[0][0])) : std::string()));
                         if (ioctlCode == 2 && inCnt >= 2 && outCnt >= 1 && ptrs.size() >= 3) {
                             if (usbBtDevice->hciEventQueue.empty()) {
                                 usbBtDevice->pendingIntr.push_back({ requestAddr, addrs[inCnt], lens[inCnt] });
+                                usbBtDevice->PushLog("[BT-INTR] pending queued req=" + HexStr(requestAddr) + " out=" + HexStr(addrs[inCnt]) + " len=" + std::to_string(lens[inCnt]));
                                 return false;
                             }
                             auto pkt = std::move(usbBtDevice->hciEventQueue.front());
@@ -5121,6 +5249,7 @@ public:
                             if (ep == 0x82) {
                                 if (usbBtDevice->aclInQueue.empty()) {
                                     usbBtDevice->pendingAcl.push_back({ requestAddr, addrs[inCnt], lens[inCnt] });
+                                    usbBtDevice->PushLog("[BT-ACL] pending queued req=" + HexStr(requestAddr) + " out=" + HexStr(addrs[inCnt]) + " len=" + std::to_string(lens[inCnt]));
                                     return false;
                                 }
                                 auto pkt = std::move(usbBtDevice->aclInQueue.front());
@@ -5142,6 +5271,8 @@ public:
                             if (outExtraCompleted) FlushUsbBt(mem1, m1Sz, mem2, m2Sz, *outExtraCompleted);
                             return true;
                         }
+                        usbBtDevice->PushLog("[BT-IOCTLV] FALLTHROUGH ioctl=" + std::to_string(ioctlCode) +
+                            " in=" + std::to_string(inCnt) + " out=" + std::to_string(outCnt) + " ptrs=" + std::to_string(ptrs.size()));
                     }
                     it->second->ioctlvGuestAddrs = addrs;
                     it->second->guestMem1 = mem1; it->second->guestMem1Size = m1Sz;

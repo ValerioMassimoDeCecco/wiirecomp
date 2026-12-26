@@ -4,6 +4,40 @@
 
 - **CodeGraph (mandatory):** `.codegraph/` is present and must be used. Before grep/find or reading files to understand or locate code, run `codegraph explore "<symbol names or question>"` (or use the `codegraph_codegraph_explore` MCP tool when available). Name files/symbols in the query to get verbatim source with line numbers. Skip CodeGraph only if `.codegraph/` is missing.
 - **Ponytail (mandatory):** Follow `.agents/rules/ponytail.md` on every task. Default to the smallest complete change, prefer the smallest clear fix over broad refactors, and in replies name what was skipped and any risk. Use ponytail skills (`/ponytail`, `/ponytail-review`, `/ponytail-audit`, etc.) when applicable.
+- **Subagents (only when they save time):** Use parallel `subagent` calls for two or more independent, long-running pieces (broad analysis, large logs, independent verification). Do small lookups and edits directly. Give each subagent absolute paths, the exact question and the expected output, require file:line evidence, and never let two edit the same file.
+- **LSP:** After editing C++, check clangd diagnostics before building. CodeGraph stays the first tool for locating code.
+- **RTK:** Command output may be compressed. Use `rtk proxy <cmd>` when you need the full output.
+- **Reverse engineering:** Ghidra tools are available only to the `reverse` agent. Use it when the original DOL/REL behavior matters.
+- **Build and run:** Use the `build-run-log` skill.
+
+## Build and test
+
+Verified on Windows 11 (2026-12-25) with the installed LLVM-MinGW toolchain and `MinGW Makefiles`; binaries land in `<build-dir>/Release/`:
+
+```powershell
+cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DWII_BUILD_TESTS=OFF
+cmake --build build --parallel --target WiiRecomp_Studio   # also verified: wiirecomp, Game_Native
+```
+
+Tests (same toolchain; 13/14 passed on 2026-12-25, `system_ios` fails at `tests/test_system_ios.cpp:166`):
+
+```powershell
+cmake -S . -B build-tests -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DWII_BUILD_TESTS=ON
+cmake --build build-tests --parallel --target WiiRecomp_Tests
+ctest --test-dir build-tests --output-on-failure
+```
+
+- MSVC / Visual Studio generator: `Game_Native` Release build verified; `WiiRecomp_Studio` and `wiirecomp` currently fail on MSVC at `src/recompiler/main.cpp(70,73)` with `error C2589`/`C2059` (`std::max` vs `windows.h` min/max macros), so use the MinGW commands above on this machine.
+- Linux: **not verified on this Windows machine.** CI commands from `.github/workflows/windows-build.yml` (Ubuntu job):
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  cmake g++ pkg-config qt6-base-dev libsdl2-dev libssl-dev xvfb
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DWII_BUILD_TESTS=ON
+cmake --build build-linux --parallel
+ctest --test-dir build-linux --output-on-failure
+```
 
 ## Project layout
 

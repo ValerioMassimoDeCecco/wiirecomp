@@ -531,7 +531,10 @@ public:
         // allora in assembly si tratta di un fallthrough naturale verso la funzione successiva!
         if (termPc == 0 && nextFuncAddr != 0 && dol.IsCodeAddress(nextFuncAddr)) {
             uint32_t lastOp = (lastInstr >> 26) & 0x3F;
-            bool isTerminator = (lastInstr == 0x4E800020) || (lastInstr == 0x4E800420) || (lastInstr == 0x4C000064) || (lastOp == 18 && !(lastInstr & 1)) || (lastInstr == 0x7FE00008);
+            // Considera terminatore anche bl (op 18 con LK=1): funzioni come Func_0x800A5CCC
+            // finiscono con una chiamata a __PPCContextJump e non devono cadere nella funzione
+            // successiva (nessuna chiamata bogus a Func_0x800A5D08).
+            bool isTerminator = (lastInstr == 0x4E800020) || (lastInstr == 0x4E800420) || (lastInstr == 0x4C000064) || (lastOp == 18) || (lastInstr == 0x7FE00008);
             if (!isTerminator) {
                 if (isLongjmpFn) {
                     out << "    throw WiiPort::PPCLongJmpException{ctx->lr};\n";
