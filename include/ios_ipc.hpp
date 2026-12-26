@@ -3411,7 +3411,7 @@ public:
         if (out && outLen > 0) std::memset(out, 0, outLen);
         switch (cmd) {
             case 0x01: { // WRITEHCR
-                if (!in || inLen < 24) return -1;
+                if (!in || inLen < 20) return -1;
                 uint32_t reg = SysRd32(in);
                 uint32_t val = SysRd32(in + 16);
                 if (reg >= 0x80u) return 0;
@@ -3423,7 +3423,7 @@ public:
                 return 0;
             }
             case 0x02: { // READHCR
-                if (!in || inLen < 24) return -1;
+                if (!in || inLen < 4) return -1;
                 uint32_t reg = SysRd32(in);
                 if (reg < 0x80u) SysWr32(out, regs[reg]);
                 SdioLog("READHCR reg=" + HexStr(reg) + " -> " + HexStr(reg < 0x80u ? regs[reg] : 0));
